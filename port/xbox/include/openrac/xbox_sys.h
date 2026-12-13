@@ -49,7 +49,8 @@ unsigned long OPENRAC_XAPI XGetVideoFlags(void);
 #define XBOX_VIDEO_FLAGS_PAL_60HZ 0x40u
 
 /* Returns to the dashboard (both arguments null). */
-unsigned long OPENRAC_XAPI XLaunchNewImage(const char* image, void* launch_data);
+unsigned long OPENRAC_XAPI XLaunchNewImageA(const char* image, void* launch_data);
+#define XLaunchNewImage XLaunchNewImageA
 
 #ifdef __cplusplus
 }

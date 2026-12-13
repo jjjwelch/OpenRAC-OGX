@@ -1,0 +1,23 @@
+/* The original Xbox build's on-screen console (port/xbox/platform/console.c). */
+#ifndef OPENRAC_XBOX_CONSOLE_H
+#define OPENRAC_XBOX_CONSOLE_H
+
+#include <stddef.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* Starts the console's thread, which owns Direct3D and draws the latest lines. */
+void openrac_xbox_console_start(void);
+/* Adds `length` bytes of text (one or more lines) to the screen and to the debug channel. */
+void openrac_xbox_console_line(const char* text, size_t length);
+/* Shows `why` (or that the program ended) and waits for BACK or START, then goes back to the
+ * dashboard. Never returns. */
+__attribute__((noreturn)) void openrac_xbox_console_hold(const char* why);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

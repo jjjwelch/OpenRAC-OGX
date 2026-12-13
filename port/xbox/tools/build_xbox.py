@@ -1,0 +1,176 @@
+#!/usr/bin/env python3
+"""Build OpenRAC's Ratchet & Clank (PAL) for the original Xbox with RXDK.
+
+    RXDK_LLVM=<xbox-linux-x64> RXDK_SDK=<rxdk sdk> RXDK_TOOLS=<rxdk tools dir> \
+        python3 port/xbox/tools/build_xbox.py [--jobs N] [--compile-only]
+
+Inputs (see docs/port/XBOX.md):
+  * hostgen's C for rac1-pal in build/hostgen/rac1-pal (port/tools/hostgen)
+  * the files CMake generates, from one headless configure in port/build/headless
+  * port/xbox/rac1-pal.sources: OpenRAC's own sources, paths under port/
+
+Output: build/xbox/rac1-pal/openrac-rac1-pal.exe and default.xbe. Objects are rebuilt only when
+their source or a flag changed (headers are not tracked: --clean after a header change).
+"""
+import argparse
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+PORT = ROOT / "port"
+GEN = ROOT / "build/hostgen/rac1-pal"
+GENERATED = PORT / "build/headless/generated"
+OUT = ROOT / "build/xbox/rac1-pal"
+
+LLVM = Path(os.environ.get("RXDK_LLVM", "/opt/rxdk/llvm/xbox-linux-x64"))
+SDK = Path(os.environ.get("RXDK_SDK", Path.home() / ".local/share/rxdk/sdk"))
+TOOLS = Path(os.environ.get("RXDK_TOOLS", Path.home() / ".local/share/rxdk/tools"))
+CLANG = LLVM / "bin/clang"
+RESOURCE = next((LLVM / "lib/clang").glob("*/include"))
+BUILTINS = next((LLVM / "lib/clang").glob("*/lib/windows/libclang_rt.builtins-i386.a"))
+
+# RXDK's compile recipe (Rxdk.Engine XboxBuild.ComposeCompileArgs) and OpenRAC's game flags.
+# _WIN32 is undefined: OpenRAC's code must take neither its desktop-Windows paths nor assume a
+# POSIX system without asking for OPENRAC_XBOX.
+COMMON = [
+    "-target", "i686-pc-windows-gnu", "-march=pentium3", "-mlong-double-64", "-O2", "-g0",
+    "-ffreestanding", "-fno-builtin", "-nostdinc", "-isystem", str(RESOURCE),
+    "-include", "picolibc.h", "-include", str(PORT / "xbox/include/openrac_xbox_compat.h"),
+    "-fms-extensions", "-fno-stack-protector", "-femulated-tls", "-fno-sanitize=undefined",
+    "-D_XBOX", "-DXBOX", "-DOPENRAC_XBOX=1", "-U_WIN32", "-U__MINGW32__", "-U_WIN64",
+    "-DOPENRAC_HAS_DISC=1", "-DNDEBUG",
+    "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off", "-w",
+]
+INCLUDES = [
+    PORT / "xbox/include", PORT, PORT / "runtime/include", PORT / "game/common/include",
+    PORT / "game/common", PORT / "game/rac1/host", PORT / "game/rac1-pal/host", GENERATED,
+    GEN, ROOT / "sdk/include", SDK / "include",
+]
+CXX = ["-std=c++23", "-nostdinc++", "-fexceptions", "-frtti", "-I", str(SDK / "include/c++/v1"),
+       "-fms-compatibility", "-fms-compatibility-version=19.20", "-D_GNU_SOURCE",
+       "-D_LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR"]
+C = ["-std=gnu11"]
+# Per-file extras: the port's main() becomes openrac_main, called by the Xbox entry point.
+EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
+         # Platform C that includes <xtl.h> sees the SDK's Windows (and links its device libraries).
+         "xbox/platform/console.c": ["-D_WIN32=1"]}
+
+# RXDK's link (Rxdk.Engine XdkLink): libcompat whole first, the device libraries, xapi, the C and
+# C++ runtimes, the kernel last, then compiler-rt.
+LIBS_WHOLE = ["libcompat.lib"]
+LIBS = ["libd3d8.lib", "libxgraphics.lib", "libxapi.lib", "libc.lib", "libcpp.lib", "libkernel.lib"]
+
+
+def sources():
+    own = [line.strip() for line in (PORT / "xbox/rac1-pal.sources").read_text().splitlines()
+           if line.strip() and not line.startswith("#")]
+    result = [(PORT / s, s) for s in own]
+    result += [(GENERATED / n, "generated/" + n) for n in ("build_info.cpp", "openrac_fixes_rac1_pal.cpp")]
+    gen = sorted(p for p in GEN.rglob("*.c") if "prep" not in p.relative_to(GEN).parts)
+    result += [(p, "gen/" + str(p.relative_to(GEN))) for p in gen]
+    return result
+
+
+def command(src, key, obj):
+    lang = CXX if src.suffix == ".cpp" else C
+    inc = [a for d in INCLUDES for a in ("-I", str(d))]
+    return [str(CLANG), *lang, *COMMON, *inc, *EXTRA.get(key, []), "-c", str(src), "-o", str(obj)]
+
+
+def compile_one(src, key):
+    obj = OUT / "objs" / (key.replace("/", "__") + ".o")
+    cmd = command(src, key, obj)
+    stamp = obj.with_suffix(".cmd")
+    digest = hashlib.sha1(" ".join(cmd).encode()).hexdigest()
+    if obj.exists() and stamp.exists() and stamp.read_text() == digest \
+            and obj.stat().st_mtime >= src.stat().st_mtime:
+        return obj, None
+    obj.parent.mkdir(parents=True, exist_ok=True)
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        return None, f"=== {key}\n{r.stderr}"
+    stamp.write_text(digest)
+    return obj, None
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
+    ap.add_argument("--compile-only", action="store_true")
+    ap.add_argument("--clean", action="store_true")
+    args = ap.parse_args()
+
+    if args.clean and (OUT / "objs").exists():
+        for p in (OUT / "objs").iterdir():
+            p.unlink()
+    for need in (GEN / "units.txt", GENERATED / "build_info.cpp"):
+        if not need.exists():
+            sys.exit(f"missing {need}: run hostgen / the headless configure first (docs/port/XBOX.md)")
+
+    srcs = sources()
+    objs, errors = [], []
+    with cf.ThreadPoolExecutor(args.jobs) as pool:
+        for obj, err in pool.map(lambda s: compile_one(*s), srcs):
+            (errors.append(err) if err else objs.append(obj))
+    print(f"compiled: {len(objs)} ok, {len(errors)} failed (of {len(srcs)})")
+    if errors:
+        (OUT / "compile_errors.log").write_text("\n".join(errors))
+        print(f"errors in {OUT / 'compile_errors.log'}")
+        sys.exit(1)
+    if args.compile_only:
+        return
+
+    # C++ exceptions: RXDK's .eh_frame markers, one before every other object and one after.
+    marks = []
+    for name in ("eh_frame_begin", "eh_frame_end"):
+        o = OUT / "objs" / f"{name}.o"
+        r = subprocess.run([str(CLANG), "-target", "i686-pc-windows-gnu", "-march=pentium3", "-c",
+                            str(PORT / f"xbox/runtime/{name}.S"), "-o", str(o)], capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.exit(r.stderr)
+        marks.append(o)
+    objs = [marks[0], *objs]
+
+    exe = OUT / "openrac-rac1-pal.exe"
+    lib = SDK / "lib"
+    rsp = OUT / "link.rsp"
+    rsp.write_text("\n".join(f'"{o}"' for o in objs))
+    link = [str(CLANG), f"@{rsp}",
+            "-Wl,--whole-archive", *[str(lib / l) for l in LIBS_WHOLE], "-Wl,--no-whole-archive",
+            *[str(lib / l) for l in LIBS], str(BUILTINS), str(marks[1]),
+            "-target", "i686-pc-windows-gnu", "-march=pentium3", "-nostdlib", "-nostartfiles",
+            "-Wl,--image-base=0x10000", "-fuse-ld=lld", "-e", "XapiTitleStartup",
+            "-Wl,--stack,0x100000", "-o", str(exe)]
+    r = subprocess.run(link, capture_output=True, text=True)
+    (OUT / "link.log").write_text(r.stdout + r.stderr)
+    if r.returncode != 0:
+        undefined = sorted({l.split("undefined symbol: ", 1)[1].strip()
+                            for l in r.stderr.splitlines() if "undefined symbol: " in l})
+        (OUT / "undefined.txt").write_text("\n".join(undefined) + "\n")
+        print(f"link failed: {len(undefined)} undefined symbols (build/xbox/rac1-pal/undefined.txt), "
+              f"log in link.log")
+        sys.exit(1)
+    print(f"linked {exe} ({exe.stat().st_size // 1024} KB)")
+
+    ib = OUT / "imagebuild.json"
+    ib.write_text(json.dumps({"stackSize": 0x100000, "debug": False, "noLogo": True, "noLibWarn": True}))
+    xbe = OUT / "default.xbe"
+    env = dict(os.environ, DOTNET_ROOT=os.environ.get("DOTNET_ROOT", "/opt/dotnet"))
+    r = subprocess.run([str(TOOLS / "Rxdk.Cli"), "make-xbe", "--exe", str(exe), "--image-build", str(ib),
+                        "--title-name", "Ratchet & Clank (OpenRAC)", "--title-id", "0x4F524331",
+                        ], capture_output=True, text=True, env=env)
+    built = exe.with_suffix(".xbe")
+    if r.returncode != 0 or not built.exists():
+        print(r.stdout + r.stderr)
+        sys.exit("make-xbe failed")
+    built.replace(xbe)
+    print(f"wrote {xbe} ({xbe.stat().st_size // 1024} KB)")
+
+
+if __name__ == "__main__":
+    main()

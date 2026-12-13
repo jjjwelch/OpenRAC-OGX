@@ -17,6 +17,10 @@
 #include "common/env.h"
 #include "common/line_ring.h"
 
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_console.h"
+#endif
+
 #if defined(__ANDROID__)
 #include <android/log.h>
 #endif
@@ -283,6 +287,17 @@ void write(Level level, std::string_view message) {
     __android_log_print(
         priority, "OpenRAC", "%.*s", static_cast<int>(message.size()), message.data()
     );
+#endif
+#if defined(OPENRAC_XBOX)
+    // The original Xbox has no terminal: its on-screen console shows the lines, and sends them to
+    // the debug channel (port/xbox/platform/console.c).
+    {
+        std::string shown = "[";
+        shown += prefix(level);
+        shown += "] ";
+        shown += message;
+        openrac_xbox_console_line(shown.data(), shown.size());
+    }
 #endif
     // The line kept in memory and written to the file has the home folder as ~.
     std::string line = "[";

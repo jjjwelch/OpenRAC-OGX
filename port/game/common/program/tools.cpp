@@ -32,7 +32,7 @@
 #include "frontend.h"
 #endif
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(OPENRAC_XBOX)
 #include <csignal>
 #include <pthread.h>
 #endif
@@ -191,7 +191,7 @@ struct StuckWatch {
     // The seconds with no vertical blank before the run counts as stuck; 0 until OPENRAC_STUCK is
     // read.
     long seconds = 0;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(OPENRAC_XBOX)
     // The game's thread, which the watcher signals so that the report's backtrace is the game's.
     pthread_t game_thread{};
 #endif
@@ -206,7 +206,7 @@ std::int64_t now_ms() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(OPENRAC_XBOX)
 // On the game's thread, wherever it spins: the report's backtrace is the function that does.
 void on_stuck(int) {
     crash::Text reason;
@@ -221,7 +221,7 @@ void on_stuck(int) {
 // Starts the watch over the blanks, once, from the game's thread. A pause (F5) holds the game
 // inside a blank, which looks the same: the switch is for scripted runs.
 void watch_blanks() {
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(OPENRAC_XBOX)
     g_stuck.game_thread = pthread_self();
     // SIGUSR2 runs on_stuck on the game's thread; on the alternate stack, which a spin may need.
     struct sigaction action{};

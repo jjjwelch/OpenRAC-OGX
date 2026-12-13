@@ -1,0 +1,190 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 the OpenRAC contributors
+ *
+ * The original Xbox build's on-screen console: the port's log on the TV, for a console with no
+ * debugger attached. A thread of its own owns Direct3D and draws the latest lines a few times a
+ * second; every line also goes to the debug channel. When the program ends (normally, through
+ * std::exit, or a crash report) the screen stays up with the reason until BACK or START is
+ * pressed, then the console goes back to the dashboard.
+ *
+ * Compiled with the SDK's own view of Windows (_WIN32 defined): port/xbox/tools/build_xbox.py.
+ * Once the Direct3D 8 renderer exists, this becomes its overlay instead of owning the device.
+ */
+#include <xtl.h>
+#include <xfont.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "openrac/xbox_console.h"
+
+#define LINES 18
+#define WIDTH 92
+
+static CRITICAL_SECTION g_lock;
+static char g_lines[LINES][WIDTH + 1];
+static int g_next;
+static int g_count;
+static char g_final[WIDTH + 1];
+static volatile LONG g_finished;
+static volatile LONG g_started;
+static DWORD g_start_ticks;
+
+static void push_line(const char *text, size_t length) {
+    size_t n = length < WIDTH ? length : WIDTH;
+
+    EnterCriticalSection(&g_lock);
+    memcpy(g_lines[g_next], text, n);
+    g_lines[g_next][n] = 0;
+    g_next = (g_next + 1) % LINES;
+    if (g_count < LINES)
+        ++g_count;
+    LeaveCriticalSection(&g_lock);
+}
+
+void openrac_xbox_console_line(const char *text, size_t length) {
+    char debug[WIDTH + 2];
+    size_t start = 0, i;
+
+    if (!g_started)
+        return;
+    /* One screen line per text line; long lines are cut. */
+    for (i = 0; i <= length; ++i) {
+        if (i == length || text[i] == '\n') {
+            if (i > start) {
+                size_t n = i - start < WIDTH ? i - start : WIDTH;
+                push_line(text + start, i - start);
+                memcpy(debug, text + start, n);
+                debug[n] = '\n';
+                debug[n + 1] = 0;
+                OutputDebugStringA(debug);
+            }
+            start = i + 1;
+        }
+    }
+}
+
+static void to_wide(WCHAR *out, const char *in, size_t cap) {
+    size_t i;
+    for (i = 0; i + 1 < cap && in[i]; ++i)
+        out[i] = (WCHAR)(unsigned char)in[i];
+    out[i] = 0;
+}
+
+static DWORD WINAPI render_thread(LPVOID unused) {
+    D3DPRESENT_PARAMETERS pp;
+    D3DDevice *dev = NULL;
+    XFONT *font = NULL;
+    WCHAR wide[WIDTH + 1];
+    char text[WIDTH + 1];
+    (void)unused;
+
+    ZeroMemory(&pp, sizeof(pp));
+    pp.BackBufferWidth = 640;
+    pp.BackBufferHeight = 480;
+    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    pp.BackBufferCount = 1;
+    pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
+    pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    Direct3D_SetPushBufferSize(256 * 1024, (256 * 1024) / 16);
+    if (FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
+                                     D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)))
+        return 1;
+    if (FAILED(XFONT_OpenDefaultFont(&font)))
+        font = NULL;
+
+    for (;;) {
+        D3DSurface *bb = NULL;
+        MEMORYSTATUS ms;
+        int i, k, y;
+
+        D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET,
+                        g_finished ? D3DCOLOR_XRGB(40, 12, 12) : D3DCOLOR_XRGB(12, 16, 40), 1.0f, 0);
+        D3DDevice_BeginScene();
+        if (font) {
+            D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb);
+            GlobalMemoryStatus(&ms);
+            _snprintf(text, sizeof(text), "OpenRAC  Ratchet & Clank (PAL)  -  %lus  -  %lu MB free",
+                      (unsigned long)((GetTickCount() - g_start_ticks) / 1000),
+                      (unsigned long)(ms.dwAvailPhys >> 20));
+            text[WIDTH] = 0;
+            to_wide(wide, text, WIDTH + 1);
+            XFONT_SetTextColor(font, 0xFFFFD060u);
+            XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 30);
+
+            EnterCriticalSection(&g_lock);
+            y = 64;
+            for (k = 0; k < g_count; ++k) {
+                i = (g_next - g_count + k + LINES) % LINES;
+                to_wide(wide, g_lines[i], WIDTH + 1);
+                XFONT_SetTextColor(font, (g_lines[i][1] == 'E' || g_lines[i][1] == 'W' || g_lines[i][1] == 'F')
+                                             ? 0xFFFF9080u : 0xFFD8D8D8u);
+                XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, y);
+                y += 20;
+            }
+            if (g_finished) {
+                to_wide(wide, g_final, WIDTH + 1);
+                XFONT_SetTextColor(font, 0xFFFFFFFFu);
+                XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 430);
+            }
+            LeaveCriticalSection(&g_lock);
+            D3DSurface_Release(bb);
+        }
+        D3DDevice_EndScene();
+        D3DDevice_Swap(0);
+        Sleep(g_finished ? 30 : 150);
+    }
+}
+
+void openrac_xbox_console_start(void) {
+    HANDLE thread;
+
+    if (InterlockedExchange((LONG *)&g_started, 1))
+        return;
+    g_start_ticks = GetTickCount();
+    InitializeCriticalSection(&g_lock);
+    XInitDevices(0, NULL);
+    thread = CreateThread(NULL, 64 * 1024, render_thread, NULL, 0, NULL);
+    if (thread)
+        CloseHandle(thread);
+}
+
+void openrac_xbox_console_hold(const char *why) {
+    HANDLE pads[4] = {0};
+    DWORD seen;
+    int i;
+
+    if (!g_started)
+        openrac_xbox_console_start();
+    if (InterlockedExchange((LONG *)&g_finished, 1) == 0) {
+        EnterCriticalSection(&g_lock);
+        _snprintf(g_final, WIDTH, "%s  -  press BACK or START", why ? why : "the program ended");
+        g_final[WIDTH] = 0;
+        LeaveCriticalSection(&g_lock);
+        if (why) {
+            OutputDebugStringA(why);
+            OutputDebugStringA("\n");
+        }
+    }
+
+    /* Wait for a button on any controller, then go back to the dashboard. */
+    seen = XGetDevices(XDEVICE_TYPE_GAMEPAD);
+    for (i = 0; i < 4; ++i)
+        if (seen & (1u << i))
+            pads[i] = XInputOpen(XDEVICE_TYPE_GAMEPAD, i, XDEVICE_NO_SLOT, NULL);
+    for (;;) {
+        DWORD in, out;
+        if (XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &in, &out))
+            for (i = 0; i < 4; ++i) {
+                if ((out & (1u << i)) && pads[i]) { XInputClose(pads[i]); pads[i] = NULL; }
+                if ((in & (1u << i)) && !pads[i])
+                    pads[i] = XInputOpen(XDEVICE_TYPE_GAMEPAD, i, XDEVICE_NO_SLOT, NULL);
+            }
+        for (i = 0; i < 4; ++i) {
+            XINPUT_STATE s;
+            if (pads[i] && XInputGetState(pads[i], &s) == ERROR_SUCCESS
+                && (s.Gamepad.wButtons & (XINPUT_GAMEPAD_BACK | XINPUT_GAMEPAD_START)))
+                XLaunchNewImage(NULL, NULL);
+        }
+        Sleep(30);
+    }
+}

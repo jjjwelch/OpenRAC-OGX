@@ -15,6 +15,7 @@
 #include <exception>
 
 #include "common/crash.h"
+#include "openrac/xbox_console.h"
 
 namespace openrac::runtime {
 namespace {
@@ -37,12 +38,12 @@ namespace {
     }
 
     crash::report(reason.c_str(), crash::Kind::Exception);
-    std::_Exit(3);
+    openrac_xbox_console_hold(reason.c_str());
 }
 
 void on_abort(int) {
     crash::report("the program aborted", crash::Kind::Signal);
-    std::_Exit(3);
+    openrac_xbox_console_hold("the program aborted");
 }
 
 }  // namespace
