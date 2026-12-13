@@ -1,11 +1,10 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (c) 2026 the OpenRAC contributors
  *
- * Where the game's thread is: a sampling profiler for a console with no debugger. A kernel timer
- * runs a DPC every 10 ms; a DPC runs right after the clock interrupt, so the interrupted
- * instruction's address is in the interrupt's frame (EIP, CS 0x08, EFLAGS with IF) on the stack:
- * the interrupted thread's own, or, when the kernel moved to a stack of its own for DPCs, the one
- * the saved stack pointer leads back to. Only samples of the game's thread are kept.
+ * Where the game's thread is: a sampling profiler for a console with no debugger. A stub in front
+ * of the kernel's clock interrupt handler (every millisecond) records the interrupted address
+ * whenever the game's thread was the one running. (A timer DPC cannot see it: the Xbox kernel runs
+ * DPCs on a stack of their own, KPRCB.DpcStack.)
  *
  * The console (console.c) reads the samples when the game's frames stop: the addresses most often
  * seen are where it is stuck. They are this XBE's addresses; build/xbox/sent/<build>.syms names
@@ -17,69 +16,39 @@
 
 #include "openrac/xbox_console.h"
 
-/* The kernel timer and DPC calls (KeInitializeDpc, KeInitializeTimerEx, KeSetTimerEx,
- * KeGetCurrentThread) are declared by the SDK's xboxkrnl headers, through <xtl.h>. */
-
+/* The clock interrupt: IRQ 0 is vector 0x30 (PRIMARY_VECTOR_BASE, nti386.h). A stub in front of
+ * the kernel's handler records the interrupted address, which is at the top of the stack when an
+ * interrupt enters at the kernel's own privilege, when the current thread (KPCR.PrcbData.
+ * CurrentThread, fs:[0x28]) is the game's; then it goes on to the kernel's handler. */
+#define CLOCK_VECTOR 0x30
 #define SAMPLES 1024
 
-static KDPC g_dpc;
-static KTIMER g_timer;
-static PKTHREAD g_game_thread;
-static DWORD g_stack_low, g_stack_high;
+volatile DWORD openrac_xbox_hook_thread;
+volatile DWORD openrac_xbox_hook_original;
+volatile DWORD openrac_xbox_hook_next;
+volatile DWORD openrac_xbox_hook_samples[SAMPLES];
+
+void openrac_xbox_clock_hook(void);
+__asm__(
+    ".text\n"
+    ".globl _openrac_xbox_clock_hook\n"
+    "_openrac_xbox_clock_hook:\n"
+    "    pushl %eax\n"
+    "    pushl %ecx\n"
+    "    movl %fs:0x28, %eax\n"
+    "    cmpl _openrac_xbox_hook_thread, %eax\n"
+    "    jne 1f\n"
+    "    movl 8(%esp), %eax\n"
+    "    movl _openrac_xbox_hook_next, %ecx\n"
+    "    andl $1023, %ecx\n"
+    "    movl %eax, _openrac_xbox_hook_samples(,%ecx,4)\n"
+    "    incl _openrac_xbox_hook_next\n"
+    "1:\n"
+    "    popl %ecx\n"
+    "    popl %eax\n"
+    "    jmp *_openrac_xbox_hook_original\n");
+
 static DWORD g_code_low, g_code_high;
-static volatile DWORD g_samples[SAMPLES];
-static volatile LONG g_next;
-static volatile LONG g_taken, g_missed;
-
-static int in_code(DWORD v) {
-    return v >= g_code_low && v < g_code_high;
-}
-
-/* Finds an interrupt frame (EIP in the code, CS 0x08, EFLAGS with IF) in `count` words from `at`. */
-static DWORD find_frame(const DWORD *at, int count) {
-    int i;
-    for (i = 0; i + 2 < count; ++i)
-        if (in_code(at[i]) && at[i + 1] == 0x08u && (at[i + 2] & 0x200u) && at[i + 2] < 0x400000u)
-            return at[i];
-    return 0;
-}
-
-static VOID __attribute__((stdcall)) on_tick(PKDPC dpc, PVOID context, PVOID arg1, PVOID arg2) {
-    DWORD esp, eip = 0;
-    const DWORD *stack;
-    int i;
-    (void)dpc;
-    (void)context;
-    (void)arg1;
-    (void)arg2;
-
-    if (KeGetCurrentThread() != g_game_thread)
-        return;
-    __asm__ __volatile__("movl %%esp, %0" : "=r"(esp));
-    stack = (const DWORD *)esp;
-
-    /* On the game thread's own stack: the frame is a little above this DPC's. */
-    if (esp >= g_stack_low && esp < g_stack_high) {
-        int words = (int)((g_stack_high - esp) / 4);
-        eip = find_frame(stack, words < 512 ? words : 512);
-    } else {
-        /* On a DPC stack: a saved stack pointer leads back to the game thread's. */
-        for (i = 0; i < 256 && !eip; ++i) {
-            DWORD v = stack[i];
-            if (v >= g_stack_low && v < g_stack_high && (v & 3) == 0) {
-                int words = (int)((g_stack_high - v) / 4);
-                eip = find_frame((const DWORD *)v, words < 256 ? words : 256);
-            }
-        }
-    }
-
-    if (eip) {
-        g_samples[(DWORD)InterlockedIncrement(&g_next) % SAMPLES] = eip;
-        InterlockedIncrement(&g_taken);
-    } else {
-        InterlockedIncrement(&g_missed);
-    }
-}
 
 /* The XBE's executable sections, from its header in memory (the image starts at 0x10000). */
 static void find_code(void) {
@@ -108,20 +77,28 @@ static void find_code(void) {
 }
 
 void openrac_xbox_sampler_start(void) {
-    LARGE_INTEGER due;
-    DWORD esp;
+    struct {
+        unsigned short limit;
+        unsigned long base;
+    } __attribute__((packed)) idtr;
+    unsigned short *gate;
+    DWORD hook = (DWORD)openrac_xbox_clock_hook, cr0, thread;
 
     find_code();
-    g_game_thread = KeGetCurrentThread();
-    __asm__ __volatile__("movl %%esp, %0" : "=r"(esp));
-    /* The game thread's stack: the stack set in the XBE (1 MB) lies below this point. */
-    g_stack_low = esp - 0x110000u;
-    g_stack_high = esp + 0x4000u;
+    __asm__ __volatile__("movl %%fs:0x28, %0" : "=r"(thread));
+    openrac_xbox_hook_thread = thread;
 
-    KeInitializeDpc(&g_dpc, on_tick, NULL);
-    KeInitializeTimerEx(&g_timer, SynchronizationTimer);
-    due.QuadPart = -100000; /* 10 ms from now */
-    KeSetTimerEx(&g_timer, due, 10, &g_dpc);
+    /* The clock's gate in the interrupt table: its handler's address is in words 0 and 3. */
+    __asm__ __volatile__("sidt %0" : "=m"(idtr));
+    gate = (unsigned short *)(idtr.base + CLOCK_VECTOR * 8);
+    openrac_xbox_hook_original = (DWORD)gate[0] | ((DWORD)gate[3] << 16);
+
+    /* Interrupts off and the table writable (CR0.WP off) while the gate changes. */
+    __asm__ __volatile__("cli\n\tmovl %%cr0, %0" : "=r"(cr0));
+    __asm__ __volatile__("movl %0, %%cr0" : : "r"(cr0 & ~0x10000u));
+    gate[0] = (unsigned short)(hook & 0xFFFF);
+    gate[3] = (unsigned short)(hook >> 16);
+    __asm__ __volatile__("movl %0, %%cr0\n\tsti" : : "r"(cr0) : "memory");
 }
 
 /* The most frequent addresses in the latest samples, most frequent first, as text. */
@@ -129,12 +106,12 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
     DWORD copy[SAMPLES];
     DWORD top_addr[6] = {0};
     unsigned top_count[6] = {0};
-    LONG taken = g_taken, missed = g_missed;
+    DWORD taken = openrac_xbox_hook_next;
     int n = taken < SAMPLES ? (int)taken : SAMPLES, i, j, k;
     size_t at = 0;
 
     for (i = 0; i < n; ++i)
-        copy[i] = g_samples[i];
+        copy[i] = openrac_xbox_hook_samples[i];
     /* Count each distinct address (n is small: a plain count is enough). */
     for (i = 0; i < n; ++i) {
         unsigned c = 0;
@@ -155,7 +132,7 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
                 break;
             }
     }
-    at += _snprintf(out + at, size - at, "samples %ld (missed %ld):", (long)taken, (long)missed);
+    at += _snprintf(out + at, size - at, "samples %lu:", (unsigned long)taken);
     for (k = 0; k < 6 && top_count[k] && at < size; ++k)
         at += _snprintf(out + at, size - at, " %08lx x%u", (unsigned long)top_addr[k], top_count[k]);
     if (at >= size)

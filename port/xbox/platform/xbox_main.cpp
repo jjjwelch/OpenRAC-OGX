@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 
+#include "common/log.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_sys.h"
 
@@ -32,6 +33,11 @@ extern "C" [[noreturn]] void __wrap_exit(int status) {
 }
 
 int openrac_main(int argc, char** argv);
+
+// The platform's C files log through the port's log (its file, the screen, the debug channel).
+extern "C" void openrac_xbox_log_info(const char* text) {
+    openrac::log::info("{}", text);
+}
 
 int main() {
     // The first argument names the program; the rest are as on PC. Headless for now: the first

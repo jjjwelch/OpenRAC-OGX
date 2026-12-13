@@ -17,6 +17,8 @@
 
 #include "openrac/xbox_console.h"
 
+void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
+
 #define LINES 17
 /* XFONT's default font is proportional: about 60 characters fill the 560 pixels a line has. */
 #define WIDTH 60
@@ -45,7 +47,6 @@ static void check_stall(void) {
     DWORD now = GetTickCount();
     unsigned long f = g_frame;
     char line[200];
-    FILE *file;
 
     if (g_level == -2)
         return;
@@ -64,12 +65,8 @@ static void check_stall(void) {
         openrac_xbox_sampler_report(line + at, sizeof(line) - at);
     }
     line[sizeof(line) - 1] = 0;
-    openrac_xbox_console_line(line, strlen(line));
-    file = fopen("D:\\data\\logs\\stall.txt", "a");
-    if (file) {
-        fprintf(file, "%s\n", line);
-        fclose(file);
-    }
+    /* Into the session log (and so onto the screen too). */
+    openrac_xbox_log_info(line);
 }
 
 void openrac_xbox_console_status(unsigned long frame, int level) {
