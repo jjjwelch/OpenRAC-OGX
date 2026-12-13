@@ -16,16 +16,28 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
 | Part | State |
 |---|---|
 | hostgen for rac1-pal | runs unchanged: 383 units, 6,043 functions translated (127 from assembly), 1 stub, 350 without C (library code `game/common` replaces), ~100 s |
-| hostgen's C for Xbox | **all 397 files compile** with RXDK clang `-O2` (`port/xbox/tools/compile_gen.sh`); 6.3 MB code + 1.1 MB data for the whole game, every level included |
-| `game/rac1/host`, `game/rac1-pal/host` | all 66 files compile |
-| `runtime/`, `game/common/lib`, `common/` | syntax check: 7 errors left, all OS-specific (crash backtraces, memory reservation, memory-card folders, process/system info) |
-| `audio/`, `assets/`, `renderer/`, `platform/` | not tried yet; `platform/` (SDL3) and the renderer (OpenGL 4.1/Vulkan) are replaced for Xbox |
+| Xbox build (`port/xbox/tools/build_xbox.py`) | **compiles all 621 files and links one XBE**: the headless program (no window, no renderer), 18.9 MB, image 0x10000-0x1265000 |
+| On hardware | first boot test sent (`boot1`): on-screen log console, game memory at 0x08000000 |
+| Renderer, sound, pads | not yet: the headless program draws and plays nothing |
 
-### What needed changing so far
+### What the Xbox build changes
 
-- **`__int128`**: x86-32 has none. `port/xbox/include/openrac_xbox_compat.h`, force-included in
-  every Xbox compile, maps it to `_BitInt(128)` (16 bytes, arithmetic inline, no helper calls).
-  No upstream file changes.
+- **`__int128`**: x86-32 has none; `port/xbox/include/openrac_xbox_compat.h` (force-included) maps
+  it to `_BitInt(128)`.
+- **`_WIN32` is undefined** for OpenRAC's code: it takes neither desktop-Windows paths nor POSIX
+  ones without asking for `OPENRAC_XBOX`.
+- **Game memory** (`runtime/memory.cpp`, `OPENRAC_XBOX`): base 0x08000000, each region committed on
+  its own; no uncached aliases (as on Windows before 10 1803). `GUEST_PORT` moves to 0x5C000000
+  (`guest.h`), below 2 GB - base.
+- **Replaced for Xbox** (`port/xbox/`): `runtime/crash.cpp`, `common/process.cpp`,
+  `common/system_info.cpp`, `game/common/mod_library.cpp` and `mod_scripts.cpp` (no library or
+  script mods; no Luau), `<execinfo.h>`, `<dlfcn.h>`.
+- **Small upstream edits, guarded**: `common/log.cpp` sends lines to the on-screen console;
+  `game/common/program/tools.cpp` skips its POSIX stuck-run watchdog.
+- **Entry point** (`port/xbox/platform/xbox_main.cpp`): XAPI calls `main()` with no arguments; it
+  runs the port's main (compiled as `openrac_main`) with `--data D:\data`.
+- **On-screen console** (`port/xbox/platform/console.c`): the log on the TV; on exit or crash it
+  keeps the reason up until BACK or START.
 
 ## Memory
 
@@ -63,6 +75,17 @@ Planned: `port/xbox/platform/` (entry point, video modes, XInput, DirectSound, H
 `runtime/crash.cpp`, `common/crash.cpp`, `common/process.cpp`, `common/system_info.cpp`,
 `game/common/lib/mc.c`.
 
+## Data on the console
+
+```
+<folder>\default.xbe
+<folder>\data\iso_data\rac1\{SCES_509.16, SYSTEM.CNF, IOPRP243.IMG, sectors.tsv, buildinfo.json, lumps\}
+```
+
+Made with `python3 tools/extractor.py <your disc>.iso -g rac1 --proj-path out --extract` (about
+4 GB of lumps, at most 669 files in one folder, well inside FATX's limits). The port reads the disc
+through `sectors.tsv`, so `disc.iso` is not copied.
+
 ## Reproduce
 
 ```sh
@@ -70,9 +93,15 @@ python3 tools/sources.py apply rac1/pal          # after: git submodule update -
 python3 tools/openrac.py setup rac1/pal          # with the disc image in baserom/
 python3 port/tools/hostgen/hostgen.py --game port/game/rac1-pal/hostgen.json \
     --source games/rac1/decomp --out build/hostgen/rac1-pal
-RXDK_LLVM=<xbox-linux-x64> RXDK_SDK=<rxdk sdk> \
-    port/xbox/tools/compile_gen.sh build/hostgen/rac1-pal build/xbox/rac1-pal
+# the files CMake generates (build info, the fixes table): a headless configure, then one target
+cmake --preset headless -DOPENRAC_ENHANCED_RENDERING=OFF -DOPENRAC_BAKE_LZ4=OFF   # in port/
+ninja -C port/build/headless openrac_build_info
+RXDK_LLVM=<xbox-linux-x64> RXDK_SDK=<rxdk sdk> RXDK_TOOLS=<rxdk tools> \
+    python3 port/xbox/tools/build_xbox.py          # build/xbox/rac1-pal/default.xbe
 ```
+
+The two enhanced-rendering switches only skip dependencies the Xbox never uses (Compressonator,
+LZ4); they are needed where those archives cannot be downloaded.
 
 ## Next
 
