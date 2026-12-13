@@ -204,3 +204,96 @@ void openrac_xbox_console_hold(const char *why) {
         Sleep(30);
     }
 }
+
+/* ---- Hard faults ----------------------------------------------------------------------------
+ * On the Xbox a title runs with the kernel's privileges: a fault with no handler (a bad pointer,
+ * an instruction the Pentium III lacks) stops the whole console with nothing on screen. The port's
+ * main runs inside an exception handler of its own, registered on the thread's handler list
+ * (fs:[0], as Win32's structured exception handling does), which puts the fault on the screen and
+ * keeps it there. */
+
+typedef struct openrac_seh_record {
+    struct openrac_seh_record *next;
+    void *handler;
+} openrac_seh_record;
+
+static const char *exception_name(DWORD code) {
+    switch (code) {
+    case 0xC0000005u: return "access violation";
+    case 0xC000001Du: return "illegal instruction";
+    case 0xC0000096u: return "privileged instruction";
+    case 0xC0000094u: return "integer divide by zero";
+    case 0xC00000FDu: return "stack overflow";
+    case 0x80000003u: return "breakpoint";
+    case 0xC000008Eu: case 0xC000008Fu: case 0xC0000090u: case 0xC0000091u:
+    case 0xC0000092u: case 0xC0000093u: case 0xC00002B4u: case 0xC00002B5u:
+        return "floating-point exception";
+    default: return "exception";
+    }
+}
+
+static int __cdecl on_exception(EXCEPTION_RECORD *record, void *frame, CONTEXT *context, void *dispatcher) {
+    char line[160];
+    static volatile LONG inside;
+    (void)frame;
+    (void)dispatcher;
+
+    /* A fault inside this handler goes on to the system's. */
+    if (InterlockedExchange((LONG *)&inside, 1))
+        return 1; /* ExceptionContinueSearch */
+
+    _snprintf(line, sizeof(line), "[fatal] %s %08lx at eip %08lx", exception_name(record->ExceptionCode),
+              (unsigned long)record->ExceptionCode, (unsigned long)context->Eip);
+    line[sizeof(line) - 1] = 0;
+    openrac_xbox_console_line(line, strlen(line));
+    if (record->ExceptionCode == 0xC0000005u && record->NumberParameters >= 2) {
+        _snprintf(line, sizeof(line), "[fatal] %s address %08lx",
+                  record->ExceptionInformation[0] ? "writing" : "reading",
+                  (unsigned long)record->ExceptionInformation[1]);
+        line[sizeof(line) - 1] = 0;
+        openrac_xbox_console_line(line, strlen(line));
+    }
+    _snprintf(line, sizeof(line), "[fatal] eax %08lx ebx %08lx ecx %08lx edx %08lx",
+              (unsigned long)context->Eax, (unsigned long)context->Ebx,
+              (unsigned long)context->Ecx, (unsigned long)context->Edx);
+    line[sizeof(line) - 1] = 0;
+    openrac_xbox_console_line(line, strlen(line));
+    _snprintf(line, sizeof(line), "[fatal] esi %08lx edi %08lx ebp %08lx esp %08lx",
+              (unsigned long)context->Esi, (unsigned long)context->Edi,
+              (unsigned long)context->Ebp, (unsigned long)context->Esp);
+    line[sizeof(line) - 1] = 0;
+    openrac_xbox_console_line(line, strlen(line));
+    /* The return addresses on the stack: the callers, newest first (the map file names them). */
+    {
+        DWORD *sp = (DWORD *)context->Esp;
+        int shown = 0, k;
+        size_t at = 0;
+        at += _snprintf(line, sizeof(line), "[fatal] stack:");
+        for (k = 0; k < 256 && shown < 6; ++k) {
+            DWORD v = sp[k];
+            if (v >= 0x00011000u && v < 0x00930000u) { /* the code section */
+                at += _snprintf(line + at, sizeof(line) - at, " %08lx", (unsigned long)v);
+                ++shown;
+            }
+        }
+        line[sizeof(line) - 1] = 0;
+        openrac_xbox_console_line(line, strlen(line));
+    }
+    _snprintf(line, sizeof(line), "%s at %08lx", exception_name(record->ExceptionCode),
+              (unsigned long)context->Eip);
+    line[sizeof(line) - 1] = 0;
+    openrac_xbox_console_hold(line);
+    return 1;
+}
+
+int openrac_xbox_guarded_main(int (*body)(int, char **), int argc, char **argv) {
+    openrac_seh_record record;
+    int result;
+
+    __asm__ __volatile__("movl %%fs:0, %0" : "=r"(record.next));
+    record.handler = (void *)on_exception;
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(&record) : "memory");
+    result = body(argc, argv);
+    __asm__ __volatile__("movl %0, %%fs:0" : : "r"(record.next) : "memory");
+    return result;
+}

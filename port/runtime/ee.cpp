@@ -25,6 +25,27 @@
 
 using openrac::log::warn;
 
+#if defined(OPENRAC_EE_SSE)
+namespace {
+// True when the processor takes MXCSR's denormals-are-zero bit (6). FXSAVE stores the bits MXCSR
+// accepts at byte 28 of its area (0 there means the default mask, 0xFFBF, which lacks the bit).
+bool denormals_are_zero_supported() {
+#if defined(__x86_64__) || defined(_M_X64)
+    return true;
+#elif defined(__GNUC__) || defined(__clang__)
+    alignas(16) unsigned char area[512] = {};
+    std::uint32_t mask = 0;
+
+    __asm__ __volatile__("fxsave %0" : "=m"(area));
+    __builtin_memcpy(&mask, area + 28, sizeof mask);
+    return (mask & 0x40u) != 0;
+#else
+    return true;
+#endif
+}
+}  // namespace
+#endif
+
 // The EE's FPU and VU0 round every operation toward zero (they have no other mode) and have no
 // denormals: one is read as zero and none is made. The game's code relies on both (a counter
 // stepped by 0.1, the animation code's 12582912.0 that removes the fraction), so its thread runs
@@ -41,7 +62,15 @@ extern "C" void openrac_ee_float_mode(int round_nearest, int keep_denormals) {
         return;
     }
 #if defined(OPENRAC_EE_SSE)
-    _mm_setcsr(_mm_getcsr() | 0x8040u);  // flush to zero (bit 15) and denormals are zero (bit 6)
+    // Flush to zero (bit 15), and denormals are zero (bit 6) where the processor has it: the
+    // first SSE processors (the original Xbox's Pentium III) fault on the bit, so it is set only
+    // when FXSAVE's MXCSR mask lists it. Every x86-64 processor has it.
+    std::uint32_t mode = 0x8000u;
+
+    if (denormals_are_zero_supported()) {
+        mode |= 0x0040u;
+    }
+    _mm_setcsr(_mm_getcsr() | mode);
 #elif defined(__aarch64__) || defined(_M_ARM64)
     std::uint64_t fpcr;
     __asm__ __volatile__("mrs %0, fpcr" : "=r"(fpcr));
