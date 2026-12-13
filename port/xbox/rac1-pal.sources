@@ -221,3 +221,4 @@ xbox/runtime/execinfo_xbox.c
 xbox/platform/xbox_main.cpp
 xbox/platform/console.c
 xbox/platform/pad_xbox.c
+xbox/platform/sampler.c

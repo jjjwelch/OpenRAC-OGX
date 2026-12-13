@@ -19,6 +19,10 @@ __attribute__((noreturn)) void openrac_xbox_console_hold(const char* why);
 /* The game's progress for the status line: frames run, and the loaded level (-1: the menus). */
 void openrac_xbox_console_status(unsigned long frame, int level);
 
+/* The sampling profiler (sampler.c): started on the game's thread, reported when frames stop. */
+void openrac_xbox_sampler_start(void);
+int openrac_xbox_sampler_report(char* out, size_t size);
+
 /* Runs body(argc, argv) under the hard-fault handler: a fault shows its code, address, registers
  * and callers on the screen and waits there, instead of stopping the console silently. */
 int openrac_xbox_guarded_main(int (*body)(int, char**), int argc, char** argv);

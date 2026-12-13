@@ -46,6 +46,7 @@ int main() {
     static const char hello[] = "openrac-xbox: starting Ratchet & Clank (PAL), data in D:\\data";
     openrac_xbox_console_line(hello, sizeof hello - 1);
 
+    openrac_xbox_sampler_start();
     const int status = openrac_xbox_guarded_main(openrac_main, 4, argv);
 
     char line[64];

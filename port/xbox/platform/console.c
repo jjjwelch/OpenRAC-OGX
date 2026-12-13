@@ -35,6 +35,42 @@ static volatile LONG g_level = -2; /* -2: no frame yet */
 static unsigned long g_fps_frame;
 static DWORD g_fps_ticks;
 static unsigned g_fps_tenths;
+/* When the frames stop: the frame they stopped at, since when, and when it was last reported. */
+static unsigned long g_stall_frame = (unsigned long)-1;
+static DWORD g_stall_since, g_stall_reported;
+
+/* Frames that stop for 3 s are reported from the samples (sampler.c), again every 10 s, on the
+ * screen and in data\logs\stall.txt. */
+static void check_stall(void) {
+    DWORD now = GetTickCount();
+    unsigned long f = g_frame;
+    char line[200];
+    FILE *file;
+
+    if (g_level == -2)
+        return;
+    if (f != g_stall_frame) {
+        g_stall_frame = f;
+        g_stall_since = now;
+        g_stall_reported = 0;
+        return;
+    }
+    if (now - g_stall_since < 3000 || (g_stall_reported && now - g_stall_reported < 10000))
+        return;
+    g_stall_reported = now;
+    {
+        size_t at = (size_t)_snprintf(line, sizeof(line), "[stall] frame %lu for %lus, ", f,
+                                      (unsigned long)((now - g_stall_since) / 1000));
+        openrac_xbox_sampler_report(line + at, sizeof(line) - at);
+    }
+    line[sizeof(line) - 1] = 0;
+    openrac_xbox_console_line(line, strlen(line));
+    file = fopen("D:\\data\\logs\\stall.txt", "a");
+    if (file) {
+        fprintf(file, "%s\n", line);
+        fclose(file);
+    }
+}
 
 void openrac_xbox_console_status(unsigned long frame, int level) {
     g_frame = frame;
@@ -121,6 +157,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         MEMORYSTATUS ms;
         int i, k, y;
 
+        check_stall();
         D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET,
                         g_finished ? D3DCOLOR_XRGB(40, 12, 12) : D3DCOLOR_XRGB(12, 16, 40), 1.0f, 0);
         D3DDevice_BeginScene();
