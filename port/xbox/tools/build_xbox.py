@@ -58,7 +58,8 @@ C = ["-std=gnu11"]
 # Per-file extras: the port's main() becomes openrac_main, called by the Xbox entry point.
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Platform C that includes <xtl.h> sees the SDK's Windows (and links its device libraries).
-         "xbox/platform/console.c": ["-D_WIN32=1"]}
+         "xbox/platform/console.c": ["-D_WIN32=1"],
+         "xbox/platform/pad_xbox.c": ["-D_WIN32=1"]}
 
 # RXDK's link (Rxdk.Engine XdkLink): libcompat whole first, the device libraries, xapi, the C and
 # C++ runtimes, the kernel last, then compiler-rt.

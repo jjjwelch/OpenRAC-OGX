@@ -23,6 +23,9 @@
 // for which game_host.h says none. The game's C goes on as it would without the window's answer.
 // openrac_game_crash ends the program even then.
 
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_pad.h"
+#endif
 #include "openrac/game_host.h"
 
 #include <algorithm>
@@ -1138,6 +1141,11 @@ int openrac_game_pad(int port, uint16_t* buttons, uint8_t analog[4]) {
         // A window with the pad connected gives its state; anything else reads as no pad.
         if (g_window && frontend::pad(port, buttons, analog)) {
             log_pad(port, buttons, analog);
+            return 1;
+        }
+#elif defined(OPENRAC_XBOX)
+        // The original Xbox's controllers (port/xbox/platform/pad_xbox.c).
+        if (openrac_xbox_pad(port, buttons, analog)) {
             return 1;
         }
 #endif

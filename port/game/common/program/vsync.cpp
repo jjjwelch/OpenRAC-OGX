@@ -23,6 +23,9 @@
 #include <string_view>
 #include <vector>
 
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_console.h"
+#endif
 #include "common/breadcrumbs.h"
 #include "common/crash.h"
 #include "common/env.h"
@@ -538,6 +541,10 @@ void frame_work() {
     moby_states::tick();
     control::tick();
     say_level_and_bolts();
+#if defined(OPENRAC_XBOX)
+    // The original Xbox's console shows the frame and the level (port/xbox/platform/console.c).
+    openrac_xbox_console_status(static_cast<unsigned long>(g_frame), openrac_game_loaded_overlay());
+#endif
 
     // The game's own per-frame work, when it has any.
     if (openrac_game_on_frame != nullptr) {

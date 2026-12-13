@@ -17,7 +17,7 @@
 
 #include "openrac/xbox_console.h"
 
-#define LINES 18
+#define LINES 17
 /* XFONT's default font is proportional: about 60 characters fill the 560 pixels a line has. */
 #define WIDTH 60
 #define CAPACITY 92
@@ -30,6 +30,16 @@ static char g_final[CAPACITY + 1];
 static volatile LONG g_finished;
 static volatile LONG g_started;
 static DWORD g_start_ticks;
+static volatile unsigned long g_frame;
+static volatile LONG g_level = -2; /* -2: no frame yet */
+static unsigned long g_fps_frame;
+static DWORD g_fps_ticks;
+static unsigned g_fps_tenths;
+
+void openrac_xbox_console_status(unsigned long frame, int level) {
+    g_frame = frame;
+    g_level = level;
+}
 
 static void push_line(const char *text, size_t length) {
     size_t n = length < CAPACITY ? length : CAPACITY;
@@ -125,8 +135,34 @@ static DWORD WINAPI render_thread(LPVOID unused) {
             XFONT_SetTextColor(font, 0xFFFFD060u);
             XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 30);
 
+            /* Frames a second, over at least two seconds. */
+            {
+                DWORD now = GetTickCount();
+                unsigned long f = g_frame;
+                if (g_fps_ticks == 0) {
+                    g_fps_ticks = now;
+                    g_fps_frame = f;
+                } else if (now - g_fps_ticks >= 2000) {
+                    g_fps_tenths = (unsigned)(((f - g_fps_frame) * 10000ul) / (now - g_fps_ticks));
+                    g_fps_ticks = now;
+                    g_fps_frame = f;
+                }
+            }
+            if (g_level == -2)
+                _snprintf(text, sizeof(text), "game: no frame yet");
+            else if (g_level < 0)
+                _snprintf(text, sizeof(text), "game: frame %lu  %u.%u fps  menus", g_frame,
+                          g_fps_tenths / 10, g_fps_tenths % 10);
+            else
+                _snprintf(text, sizeof(text), "game: frame %lu  %u.%u fps  level %ld", g_frame,
+                          g_fps_tenths / 10, g_fps_tenths % 10, (long)g_level);
+            text[CAPACITY] = 0;
+            to_wide(wide, text, CAPACITY + 1);
+            XFONT_SetTextColor(font, 0xFF80FF80u);
+            XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 52);
+
             EnterCriticalSection(&g_lock);
-            y = 64;
+            y = 82;
             for (k = 0; k < g_count; ++k) {
                 i = (g_next - g_count + k + LINES) % LINES;
                 to_wide(wide, g_lines[i], CAPACITY + 1);
