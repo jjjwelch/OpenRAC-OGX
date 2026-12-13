@@ -18,19 +18,21 @@
 #include "openrac/xbox_console.h"
 
 #define LINES 18
-#define WIDTH 92
+/* XFONT's default font is proportional: about 60 characters fill the 560 pixels a line has. */
+#define WIDTH 60
+#define CAPACITY 92
 
 static CRITICAL_SECTION g_lock;
-static char g_lines[LINES][WIDTH + 1];
+static char g_lines[LINES][CAPACITY + 1];
 static int g_next;
 static int g_count;
-static char g_final[WIDTH + 1];
+static char g_final[CAPACITY + 1];
 static volatile LONG g_finished;
 static volatile LONG g_started;
 static DWORD g_start_ticks;
 
 static void push_line(const char *text, size_t length) {
-    size_t n = length < WIDTH ? length : WIDTH;
+    size_t n = length < CAPACITY ? length : CAPACITY;
 
     EnterCriticalSection(&g_lock);
     memcpy(g_lines[g_next], text, n);
@@ -42,21 +44,33 @@ static void push_line(const char *text, size_t length) {
 }
 
 void openrac_xbox_console_line(const char *text, size_t length) {
-    char debug[WIDTH + 2];
     size_t start = 0, i;
 
     if (!g_started)
         return;
-    /* One screen line per text line; long lines are cut. */
+    /* Every line goes whole to the debug channel, and wrapped to the screen's width. */
     for (i = 0; i <= length; ++i) {
         if (i == length || text[i] == '\n') {
-            if (i > start) {
-                size_t n = i - start < WIDTH ? i - start : WIDTH;
-                push_line(text + start, i - start);
-                memcpy(debug, text + start, n);
-                debug[n] = '\n';
-                debug[n + 1] = 0;
-                OutputDebugStringA(debug);
+            size_t n = i - start, at = 0;
+            char debug[512];
+            size_t d = n < sizeof(debug) - 2 ? n : sizeof(debug) - 2;
+
+            memcpy(debug, text + start, d);
+            debug[d] = '\n';
+            debug[d + 1] = 0;
+            OutputDebugStringA(debug);
+            while (at < n) {
+                size_t piece = n - at < WIDTH ? n - at : WIDTH;
+                /* A wrapped line breaks at its last space, when there is one. */
+                if (n - at > WIDTH) {
+                    size_t k = piece;
+                    while (k > WIDTH / 2 && text[start + at + k] != ' ')
+                        --k;
+                    if (k > WIDTH / 2)
+                        piece = k + 1;
+                }
+                push_line(text + start + at, piece);
+                at += piece;
             }
             start = i + 1;
         }
@@ -74,8 +88,8 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     D3DPRESENT_PARAMETERS pp;
     D3DDevice *dev = NULL;
     XFONT *font = NULL;
-    WCHAR wide[WIDTH + 1];
-    char text[WIDTH + 1];
+    WCHAR wide[CAPACITY + 1];
+    char text[CAPACITY + 1];
     (void)unused;
 
     ZeroMemory(&pp, sizeof(pp));
@@ -103,11 +117,11 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         if (font) {
             D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb);
             GlobalMemoryStatus(&ms);
-            _snprintf(text, sizeof(text), "OpenRAC  Ratchet & Clank (PAL)  -  %lus  -  %lu MB free",
+            _snprintf(text, sizeof(text), "OpenRAC  R&C (PAL)  %lus  %lu MB free",
                       (unsigned long)((GetTickCount() - g_start_ticks) / 1000),
                       (unsigned long)(ms.dwAvailPhys >> 20));
-            text[WIDTH] = 0;
-            to_wide(wide, text, WIDTH + 1);
+            text[CAPACITY] = 0;
+            to_wide(wide, text, CAPACITY + 1);
             XFONT_SetTextColor(font, 0xFFFFD060u);
             XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 30);
 
@@ -115,16 +129,18 @@ static DWORD WINAPI render_thread(LPVOID unused) {
             y = 64;
             for (k = 0; k < g_count; ++k) {
                 i = (g_next - g_count + k + LINES) % LINES;
-                to_wide(wide, g_lines[i], WIDTH + 1);
+                to_wide(wide, g_lines[i], CAPACITY + 1);
                 XFONT_SetTextColor(font, (g_lines[i][1] == 'E' || g_lines[i][1] == 'W' || g_lines[i][1] == 'F')
                                              ? 0xFFFF9080u : 0xFFD8D8D8u);
                 XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, y);
-                y += 20;
+                y += 19;
             }
             if (g_finished) {
-                to_wide(wide, g_final, WIDTH + 1);
+                to_wide(wide, g_final, CAPACITY + 1);
                 XFONT_SetTextColor(font, 0xFFFFFFFFu);
-                XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 430);
+                XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, 418);
+                XFONT_SetTextColor(font, 0xFFFFD060u);
+                XFONT_TextOut(font, bb, L"Press BACK or START for the dashboard", (unsigned)-1, 40, 442);
             }
             LeaveCriticalSection(&g_lock);
             D3DSurface_Release(bb);
@@ -157,7 +173,7 @@ void openrac_xbox_console_hold(const char *why) {
         openrac_xbox_console_start();
     if (InterlockedExchange((LONG *)&g_finished, 1) == 0) {
         EnterCriticalSection(&g_lock);
-        _snprintf(g_final, WIDTH, "%s  -  press BACK or START", why ? why : "the program ended");
+        _snprintf(g_final, WIDTH, "%s", why ? why : "the program ended");
         g_final[WIDTH] = 0;
         LeaveCriticalSection(&g_lock);
         if (why) {

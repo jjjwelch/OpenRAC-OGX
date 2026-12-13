@@ -19,12 +19,17 @@
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_sys.h"
 
-namespace {
-// std::exit (log::fatal, a finished run) ends here: the screen keeps the last lines and the reason.
-void hold_at_exit() {
-    openrac_xbox_console_hold("the program ended (std::exit)");
+// std::exit from anywhere in the port (log::fatal, a finished run, the program's own quit) arrives
+// here: the link redirects OpenRAC's calls of exit to __wrap_exit (build_xbox.py, --wrap=exit).
+// RXDK's exit ends in _exit, which on the Xbox spins forever, so the screen would freeze on its last
+// lines; this flushes the log files instead and keeps the reason up until BACK or START.
+extern "C" [[noreturn]] void __wrap_exit(int status) {
+    char line[64];
+
+    std::fflush(nullptr);
+    std::snprintf(line, sizeof line, "the program stopped (exit %d)", status);
+    openrac_xbox_console_hold(line);
 }
-}  // namespace
 
 int openrac_main(int argc, char** argv);
 
@@ -40,7 +45,6 @@ int main() {
     openrac_xbox_console_start();
     static const char hello[] = "openrac-xbox: starting Ratchet & Clank (PAL), data in D:\\data";
     openrac_xbox_console_line(hello, sizeof hello - 1);
-    std::atexit(hold_at_exit);
 
     const int status = openrac_main(4, argv);
 

@@ -145,7 +145,10 @@ def main():
             *[str(lib / l) for l in LIBS], str(BUILTINS), str(marks[1]),
             "-target", "i686-pc-windows-gnu", "-march=pentium3", "-nostdlib", "-nostartfiles",
             "-Wl,--image-base=0x10000", "-fuse-ld=lld", "-e", "XapiTitleStartup",
-            "-Wl,--stack,0x100000", "-o", str(exe)]
+            "-Wl,--stack,0x100000",
+            # exit on the Xbox spins forever (RXDK's _exit): OpenRAC's calls go to the platform's
+            # __wrap_exit, which keeps the reason on screen (xbox/platform/xbox_main.cpp).
+            "-Wl,--wrap=exit", "-o", str(exe)]
     r = subprocess.run(link, capture_output=True, text=True)
     (OUT / "link.log").write_text(r.stdout + r.stderr)
     if r.returncode != 0:
