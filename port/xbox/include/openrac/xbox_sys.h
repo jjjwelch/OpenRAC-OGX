@@ -1,0 +1,58 @@
+/* The few XAPI calls OpenRAC's own C and C++ make on the original Xbox, declared here so that
+ * those files need not include <xtl.h> (which pulls in the whole Win32-style SDK and conflicts with
+ * libc++'s view of the C library). Names and stdcall decorations are those of RXDK's libxapi.lib.
+ * Files of port/xbox/platform that need more of the SDK include <xtl.h> themselves.
+ */
+#ifndef OPENRAC_XBOX_SYS_H
+#define OPENRAC_XBOX_SYS_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define OPENRAC_XAPI __attribute__((stdcall))
+
+/* VirtualAlloc / VirtualFree (allocation type and protection values as in winnt.h). */
+#define XBOX_MEM_COMMIT 0x1000u
+#define XBOX_MEM_RESERVE 0x2000u
+#define XBOX_MEM_RELEASE 0x8000u
+#define XBOX_PAGE_READWRITE 0x04u
+#define XBOX_PAGE_EXECUTE_READWRITE 0x40u
+void* OPENRAC_XAPI VirtualAlloc(void* address, unsigned long size, unsigned long type,
+                                unsigned long protect);
+int OPENRAC_XAPI VirtualFree(void* address, unsigned long size, unsigned long type);
+
+/* The debug channel (xbdm / a debugger), and time. */
+void OPENRAC_XAPI OutputDebugStringA(const char* text);
+unsigned long OPENRAC_XAPI GetTickCount(void);
+int OPENRAC_XAPI QueryPerformanceCounter(int64_t* count);
+int OPENRAC_XAPI QueryPerformanceFrequency(int64_t* frequency);
+void OPENRAC_XAPI Sleep(unsigned long milliseconds);
+
+/* Memory and video facts. */
+typedef struct xbox_memory_status {
+    unsigned long length;
+    unsigned long memory_load;
+    unsigned long total_phys;
+    unsigned long avail_phys;
+    unsigned long total_page_file;
+    unsigned long avail_page_file;
+    unsigned long total_virtual;
+    unsigned long avail_virtual;
+} xbox_memory_status;
+void OPENRAC_XAPI GlobalMemoryStatus(xbox_memory_status* status);
+unsigned long OPENRAC_XAPI XGetVideoStandard(void);
+unsigned long OPENRAC_XAPI XGetVideoFlags(void);
+#define XBOX_VIDEO_STANDARD_PAL_I 3u
+#define XBOX_VIDEO_FLAGS_PAL_60HZ 0x40u
+
+/* Returns to the dashboard (both arguments null). */
+unsigned long OPENRAC_XAPI XLaunchNewImage(const char* image, void* launch_data);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

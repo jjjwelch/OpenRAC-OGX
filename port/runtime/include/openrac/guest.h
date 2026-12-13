@@ -58,7 +58,15 @@ __extension__ typedef unsigned __int128 openrac_u128;
 #define GUEST_GS_REGS_SIZE 0x00002000u
 #define GUEST_SCRATCHPAD 0x70000000u
 #define GUEST_SCRATCHPAD_SIZE 0x00004000u /* 16 KB */
+#if defined(OPENRAC_XBOX)
+/* The original Xbox has a 2 GB user address space and maps game memory at a base
+ * (port/xbox/README.md), so the port's region moves below 0x80000000 - base: into
+ * the free 0x5Cxxxxxx, past GUEST_PORT_WORLDS, where address checks that tell the
+ * port's regions by their top nibble (0x5, ee_ops.h) still see it. */
+#define GUEST_PORT 0x5C000000u
+#else
 #define GUEST_PORT 0xE0000000u
+#endif
 #define GUEST_PORT_SIZE 0x00800000u /* 8 MB */
 /* The port's data the game reads as its own and adds to its addresses as signed words, so below
  * 0x80000000 (imported moby classes, rac1/host/foreign_class.c). */

@@ -22,7 +22,9 @@
 
 #include "common/log.h"
 
-#if defined(_WIN32)
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_sys.h"
+#elif defined(_WIN32)
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -81,7 +83,9 @@ Memory* g_memory = nullptr;
 // Returns the unit a region is mapped in: the allocation granularity on Windows, the page size
 // elsewhere.
 std::uint32_t page_size() {
-#if defined(_WIN32)
+#if defined(OPENRAC_XBOX)
+    return 4096;
+#elif defined(_WIN32)
     SYSTEM_INFO info;
 
     GetSystemInfo(&info);
@@ -98,7 +102,50 @@ std::uint32_t round_up(std::uint32_t size, std::uint32_t page) {
 
 }  // namespace
 
-#if defined(_WIN32)
+#if defined(OPENRAC_XBOX)
+
+// The original Xbox: a 32-bit, 2 GB user address space, so there is no 4 GB reservation. Game
+// memory is placed at a fixed base and each region of guest.h's map is committed at base + its
+// game address on its own; everything else under the base is left unmapped. Measured on hardware
+// (port/xbox/README.md): addresses from 0x04000000 up are free when the title starts, the low ones
+// are not. Main RAM has no uncached aliases: as on Windows before 10 1803, those addresses are not
+// mapped.
+namespace {
+constexpr std::uintptr_t kXboxGuestBase = 0x08000000u;
+
+// Commits `size` bytes at `at`, read and write. False when the system places them elsewhere.
+bool commit_at(std::uint8_t* at, std::uint32_t size) {
+    void* p = VirtualAlloc(at, size, XBOX_MEM_RESERVE | XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE);
+
+    if (p != nullptr && p != at) {
+        VirtualFree(p, 0, XBOX_MEM_RELEASE);
+        return false;
+    }
+
+    return p == at;
+}
+}  // namespace
+
+void Memory::map_all() {
+    m_base = reinterpret_cast<std::uint8_t*>(kXboxGuestBase);
+
+    // Without main RAM the game cannot run.
+    if (!commit_at(m_base + GUEST_RAM, m_ram_size)) {
+        log::fatalf("could not commit game RAM at {:#x}", kXboxGuestBase + GUEST_RAM);
+    }
+
+    // Each plain region is committed at base + its address.
+    for (const Region& r : kPlainRegions) {
+        // Without any one of them the game cannot run.
+        if (!commit_at(m_base + r.address, round_up(r.size, page_size()))) {
+            log::fatalf("could not commit game memory at {:#x}", r.address);
+        }
+    }
+
+    m_aliases = false;
+}
+
+#elif defined(_WIN32)
 
 namespace {
 

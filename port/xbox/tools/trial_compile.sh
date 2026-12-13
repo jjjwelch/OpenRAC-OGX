@@ -12,10 +12,10 @@ COMMON=(-target i686-pc-windows-gnu -march=pentium3 -mlong-double-64 -O2
         -ffreestanding -fno-builtin -nostdinc -isystem "$RES" -include picolibc.h
         -include "$PORT/xbox/include/openrac_xbox_compat.h"
         -fms-extensions -fno-stack-protector -femulated-tls -fno-sanitize=undefined
-        -D_XBOX -DXBOX -DOPENRAC_XBOX=1 -DOPENRAC_HAS_DISC=1
+        -D_XBOX -DXBOX -DOPENRAC_XBOX=1 -U_WIN32 -U__MINGW32__ -U_WIN64 -DOPENRAC_HAS_DISC=1
         -fno-strict-aliasing -fwrapv -fsigned-char -ffp-contract=off
         -Wno-everything
-        -I "$PORT" -I "$PORT/runtime/include" -I "$PORT/game/common/include" -I "$PORT/game/common"
+        -I "$PORT" -I "$PORT/xbox/include" -I "$PORT/runtime/include" -I "$PORT/game/common/include" -I "$PORT/game/common"
         -I "$PORT/game/rac1/host" -I "$PORT/game/rac1-pal/host" -I "$GEN" -I "$PORT/../sdk/include"
         -I "$SDK/include")
 CXX=(-std=c++23 -nostdinc++ -fexceptions -frtti -I "$SDK/include/c++/v1"
