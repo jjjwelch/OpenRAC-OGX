@@ -48,6 +48,12 @@ unsigned long OPENRAC_XAPI XGetVideoFlags(void);
 #define XBOX_VIDEO_STANDARD_PAL_I 3u
 #define XBOX_VIDEO_FLAGS_PAL_60HZ 0x40u
 
+/* Physically contiguous memory (kernel exports). The result is the memory's kernel address. */
+void* OPENRAC_XAPI MmAllocateContiguousMemoryEx(unsigned long size, unsigned long lowest_physical,
+                                               unsigned long highest_physical, unsigned long alignment,
+                                               unsigned long protect);
+unsigned long OPENRAC_XAPI MmGetPhysicalAddress(void* address);
+
 /* Returns to the dashboard (both arguments null). */
 unsigned long OPENRAC_XAPI XLaunchNewImageA(const char* image, void* launch_data);
 #define XLaunchNewImage XLaunchNewImageA

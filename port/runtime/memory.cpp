@@ -105,13 +105,23 @@ std::uint32_t round_up(std::uint32_t size, std::uint32_t page) {
 #if defined(OPENRAC_XBOX)
 
 // The original Xbox: a 32-bit, 2 GB user address space, so there is no 4 GB reservation. Game
-// memory is placed at a fixed base and each region of guest.h's map is committed at base + its
-// game address on its own; everything else under the base is left unmapped. Measured on hardware
-// (port/xbox/README.md): addresses from 0x04000000 up are free when the title starts, the low ones
-// are not. Main RAM has no uncached aliases: as on Windows before 10 1803, those addresses are not
-// mapped.
+// memory is placed at a fixed base; each region of guest.h's map is at base + its game address.
+// Measured on hardware (docs/port/XBOX.md): addresses from 0x04000000 up are free when the title
+// starts, the low ones are not.
+//
+// Main RAM must be seen at its uncached addresses too (0x20000000, 0x30000000): the game reads and
+// writes through them. The Xbox has no call that maps pages twice, but a title runs with the
+// kernel's privileges, so main RAM is one physically contiguous, 4 MB aligned block mapped by
+// 4 MB pages written straight into the page directory, once per view: no page tables, no memory
+// spent, and a write through one view is read through the others. The kernel uses 4 MB pages for
+// its own memory, so the processor has them turned on.
 namespace {
 constexpr std::uintptr_t kXboxGuestBase = 0x08000000u;
+// The page directory as the Xbox kernel maps it (ntos/i386.h, PDE_BASE).
+constexpr std::uintptr_t kXboxPdeBase = 0xC0300000u;
+constexpr std::uint32_t kLargePage = 0x400000u;
+// Present, writable, accessed, dirty, 4 MB page.
+constexpr std::uint32_t kLargePageFlags = 0x001u | 0x002u | 0x020u | 0x040u | 0x080u;
 
 // Commits `size` bytes at `at`, read and write. False when the system places them elsewhere.
 bool commit_at(std::uint8_t* at, std::uint32_t size) {
@@ -124,14 +134,57 @@ bool commit_at(std::uint8_t* at, std::uint32_t size) {
 
     return p == at;
 }
+
+// Maps `size` bytes (a multiple of 4 MB) of physical memory from `physical` at `at` with 4 MB
+// pages. The address range is reserved first so the system hands none of it out. False when the
+// range is taken or a directory entry is already in use.
+bool map_large_pages(std::uintptr_t at, std::uint32_t physical, std::uint32_t size) {
+    // The memory manager keeps the range for the title.
+    if (VirtualAlloc(reinterpret_cast<void*>(at), size, XBOX_MEM_RESERVE, XBOX_PAGE_READWRITE)
+        != reinterpret_cast<void*>(at)) {
+        return false;
+    }
+
+    volatile std::uint32_t* pde = reinterpret_cast<volatile std::uint32_t*>(kXboxPdeBase) + (at >> 22);
+    const std::uint32_t count = size / kLargePage;
+
+    // An entry already present holds a page table the system made: nothing is overwritten.
+    for (std::uint32_t i = 0; i < count; ++i) {
+        if ((pde[i] & 1u) != 0) {
+            return false;
+        }
+    }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        pde[i] = (physical + i * kLargePage) | kLargePageFlags;
+    }
+
+    // The processor forgets the old translations.
+    std::uint32_t cr3 = 0;
+    __asm__ __volatile__("movl %%cr3, %0\n\tmovl %0, %%cr3" : "=r"(cr3) : : "memory");
+    return true;
+}
 }  // namespace
 
 void Memory::map_all() {
     m_base = reinterpret_cast<std::uint8_t*>(kXboxGuestBase);
 
+    // Main RAM: physically contiguous and 4 MB aligned, anywhere in the console's memory.
+    const std::uint32_t ram_bytes = round_up(m_ram_size, kLargePage);
+    void* block = MmAllocateContiguousMemoryEx(ram_bytes, 0, 0xFFFFFFFFu, kLargePage, XBOX_PAGE_READWRITE);
+
     // Without main RAM the game cannot run.
-    if (!commit_at(m_base + GUEST_RAM, m_ram_size)) {
-        log::fatalf("could not commit game RAM at {:#x}", kXboxGuestBase + GUEST_RAM);
+    if (block == nullptr) {
+        log::fatalf("could not allocate {} MB of contiguous memory for game RAM", ram_bytes >> 20);
+    }
+
+    const std::uint32_t physical = MmGetPhysicalAddress(block);
+
+    // The cached view and the two uncached ones see the same memory.
+    for (const std::uint32_t view : {GUEST_RAM, GUEST_RAM_UNCACHED, GUEST_RAM_UNCACHED_ACCEL}) {
+        // Without any one view the game cannot run.
+        if (!map_large_pages(kXboxGuestBase + view, physical, ram_bytes)) {
+            log::fatalf("could not map game RAM at {:#x}", kXboxGuestBase + view);
+        }
     }
 
     // Each plain region is committed at base + its address.
@@ -142,7 +195,23 @@ void Memory::map_all() {
         }
     }
 
-    m_aliases = false;
+    // The views must agree: a word written through the cached one is read through the others.
+    volatile std::uint32_t* cached = reinterpret_cast<volatile std::uint32_t*>(m_base + GUEST_RAM + 0x100000u);
+    volatile std::uint32_t* uncached = reinterpret_cast<volatile std::uint32_t*>(m_base + GUEST_RAM_UNCACHED + 0x100000u);
+    volatile std::uint32_t* accel = reinterpret_cast<volatile std::uint32_t*>(m_base + GUEST_RAM_UNCACHED_ACCEL + 0x100000u);
+
+    *cached = 0x5241C131u;
+    if (*uncached != 0x5241C131u || *accel != 0x5241C131u) {
+        log::fatalf("game RAM's views disagree (physical {:#x})", physical);
+    }
+    *cached = 0;
+    std::memset(m_base + GUEST_RAM, 0, m_ram_size);
+    log::info(
+        "game memory: base {:#x}, RAM {} MB at physical {:#x}, cached and uncached views agree",
+        kXboxGuestBase, ram_bytes >> 20, physical
+    );
+
+    m_aliases = true;
 }
 
 #elif defined(_WIN32)
