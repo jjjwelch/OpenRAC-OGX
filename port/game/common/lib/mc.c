@@ -127,8 +127,26 @@ static void trace(const char* name, int arg) {
     traced_arg = arg;
 }
 
+#if defined(OPENRAC_XBOX)
+void openrac_xbox_log_info(const char* text); /* xbox/platform/xbox_main.cpp */
+#endif
+
 /* Ends command `cmd` with `result` for sceMcSync to report; 0, the library's "command started". */
 static int finish(int cmd, int result) {
+#if defined(OPENRAC_XBOX)
+    /* On the Xbox (no environment, no terminal) every command but the card polls goes to the log:
+     * how the game finds its saves on the console's save area. */
+    if (cmd != MC_GET_INFO) {
+        char line[200];
+        snprintf(line, sizeof line, "card: %02x %s %d -> %d", cmd,
+                 traced_name != NULL ? traced_name : "", traced_arg, result);
+        openrac_xbox_log_info(line);
+    }
+    if (!tracing()) {
+        traced_name = NULL;
+        traced_arg = 0;
+    }
+#endif
     /* With OPENRAC_TRACE_MC set, the command and its result go to stderr. */
     if (tracing()) {
         fprintf(
