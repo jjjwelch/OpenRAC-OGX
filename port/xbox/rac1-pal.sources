@@ -227,3 +227,8 @@ renderer/textures/texture.cpp
 xbox/gfx/gs_view.cpp
 xbox/gfx/gs_hooks.cpp
 xbox/platform/gs_d3d.c
+xbox/gfx/world.cpp
+game/rac1/game_state.cpp
+game/common/moby_proc.cpp
+game/common/draw_distance_list.cpp
+xbox/platform/world_d3d.c

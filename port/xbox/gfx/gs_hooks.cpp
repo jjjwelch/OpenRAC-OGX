@@ -16,7 +16,9 @@
 #include <vector>
 
 #include "common/log.h"
+#include "openrac/game_host.h"
 #include "xbox/gfx/gs_view.h"
+#include "xbox/gfx/world.h"
 
 #if defined(OPENRAC_XBOX)
 #include "openrac/xbox_gs.h"
@@ -34,8 +36,10 @@ struct State {
     Frame frame;
     std::unordered_map<std::uint32_t, std::uint32_t> sent;  // texture id -> version sent
     std::uint64_t frames = 0;
+    long world_frame = -1000;  // the frame the game last drew its world in (openrac_frame_world)
 #if !defined(OPENRAC_XBOX)
     std::vector<long> dump;
+    Level level;  // the world's level file, for the dumps (OPENRAC_XLV_DIR)
 #endif
 };
 
@@ -62,6 +66,7 @@ State& state() {
 #if defined(OPENRAC_XBOX)
 static_assert(sizeof(openrac_gs_vertex) == sizeof(Vertex), "the mailbox's vertex is gs_view's");
 std::vector<openrac_gs_draw> g_draws;
+openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
 
 void hand_over(State& s) {
@@ -127,7 +132,7 @@ void hand_over(State& s) {
         reinterpret_cast<const openrac_gs_vertex*>(s.frame.vertices.data()),
         static_cast<std::uint32_t>(s.frame.vertices.size()), g_draws.data(),
         static_cast<std::uint32_t>(g_draws.size()), g_targets.data(),
-        static_cast<std::uint32_t>(g_targets.size())
+        static_cast<std::uint32_t>(g_targets.size()), &g_world
     );
 }
 #endif
@@ -149,12 +154,34 @@ extern "C" void openrac_gsview_forget(std::uint32_t bp) {
     state().translator.forget(bp);
 }
 
+extern "C" void openrac_gsview_world_drawn(long frame_number) {
+    state().world_frame = frame_number;
+}
+
+// A frame of a level that drew its world: the world goes after the frame's clear, the untextured
+// opaque fills its 2D path starts with on the screen (the port's world marker places it
+// exactly when the frame carries one).
+static void place_world(Frame& f) {
+    if (f.world_at >= 0) {
+        return;
+    }
+    std::size_t i = 0;
+    while (i < f.draws.size() && f.draws[i].target == 0 && f.draws[i].state.texture == 0
+           && !f.draws[i].state.blend) {
+        ++i;
+    }
+    f.world_at = static_cast<int>(i);
+}
+
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 ) {
     State& s = state();
     s.translator.frame(ram, ram_size, tag, s.frame);
     ++s.frames;
+    if (frame_number - s.world_frame <= 3) {
+        place_world(s.frame);
+    }
     if (s.frames % 600 == 0) {
         const FrameStats& st = s.frame.stats;
         openrac::log::info(
@@ -165,13 +192,46 @@ extern "C" void openrac_gsview_frame(
         );
     }
 #if defined(OPENRAC_XBOX)
-    (void)frame_number;
+    // The world: the level the game has loaded and its camera, when the frame has one.
+    g_world.level = openrac_game_loaded_overlay();
+    g_world.world_at = s.frame.world_at;
+    g_world.valid = 0;
+    if (g_world.level >= 0 && s.frame.world_at >= 0) {
+        const Camera cam = read_camera(ram, ram_size, g_world.level);
+        g_world.valid = cam.valid ? 1 : 0;
+        for (int i = 0; i < 3; ++i) {
+            g_world.eye[i] = cam.eye[i];
+            g_world.forward[i] = cam.forward[i];
+            g_world.left[i] = cam.left[i];
+            g_world.up[i] = cam.up[i];
+        }
+        g_world.tan_x = cam.tan_x;
+        g_world.tan_y = cam.tan_y;
+    }
     hand_over(s);
 #else
     for (long f : s.dump) {
         if (f == frame_number) {
-            std::vector<std::uint32_t> rgb;
-            render_soft(s.frame, s.translator, rgb);
+            std::vector<std::uint32_t> rgb, world;
+            const std::vector<std::uint32_t>* under = nullptr;
+            const int lv = openrac_game_loaded_overlay();
+            const char* dir = std::getenv("OPENRAC_XLV_DIR");
+            if (dir != nullptr && lv >= 0 && s.frame.world_at >= 0) {
+                if (s.level.number != lv) {
+                    char p[512];
+                    std::snprintf(p, sizeof p, "%s/level_%02d.xlv", dir, lv);
+                    s.level.load(p);
+                }
+                const Camera cam = read_camera(ram, ram_size, lv);
+                render_world_soft(s.level, cam, s.frame.width, s.frame.height, world);
+                under = &world;
+                openrac::log::info(
+                    "world: level {} loaded {}, camera {} at {:.1f} {:.1f} {:.1f} looking {:.2f} {:.2f} {:.2f}",
+                    lv, s.level.loaded(), cam.valid, cam.eye[0], cam.eye[1], cam.eye[2], cam.forward[0],
+                    cam.forward[1], cam.forward[2]
+                );
+            }
+            render_soft(s.frame, s.translator, rgb, under);
             char path[64];
             std::snprintf(path, sizeof(path), "/tmp/gsview_%ld.ppm", frame_number);
             write_ppm(path, rgb, s.frame.width, s.frame.height);

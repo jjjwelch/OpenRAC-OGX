@@ -105,6 +105,10 @@ struct Frame {
     std::vector<Vertex> vertices;
     std::vector<Draw> draws;
     std::vector<Target> targets;  // The off-screen targets drawn into this frame.
+    // Where the game drew its world (the port's world marker, kWorldMarker, in the 2D path): the
+    // draws before this index go under the world (the frame's clear), the rest over it; -1 when
+    // the frame has no world.
+    int world_at = -1;
     FrameStats stats;
 };
 

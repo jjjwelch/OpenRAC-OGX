@@ -31,6 +31,7 @@ typedef struct Frame {
     uint32_t nd, capd;
     openrac_gs_target t[16];
     uint32_t nt;
+    openrac_gs_world world;
 } Frame;
 
 typedef struct Upload {
@@ -106,7 +107,8 @@ void openrac_xbox_gs_evict(uint32_t id) {
 
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
-                            const openrac_gs_target *targets, uint32_t target_count) {
+                            const openrac_gs_target *targets, uint32_t target_count,
+                            const openrac_gs_world *world) {
     box_init();
     EnterCriticalSection(&g_box);
     if (grow((void **)&g_next.v, &g_next.capv, vertex_count, sizeof(openrac_gs_vertex))
@@ -119,6 +121,10 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         g_next.nd = draw_count;
         g_next.nt = target_count < 16 ? target_count : 16;
         memcpy(g_next.t, targets, g_next.nt * sizeof(openrac_gs_target));
+        if (world)
+            g_next.world = *world;
+        else
+            g_next.world.world_at = -1;
         g_next_fresh = 1;
         g_last_submit = GetTickCount();
     }
@@ -478,8 +484,19 @@ int openrac_xbox_gs_render(void *device) {
     D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
-    for (i = 0; i < g_now.nd; ++i) {
-        const openrac_gs_draw *d = &g_now.d[i];
+    for (i = 0; i <= g_now.nd; ++i) {
+        const openrac_gs_draw *d;
+        /* The world, where the frame's draws put it (after its clear). */
+        if (g_now.world.world_at >= 0 && (uint32_t)g_now.world.world_at == i) {
+            if (cur_target != 0) {
+                D3DDevice_SetRenderTarget(back, depth);
+                cur_target = 0;
+            }
+            openrac_xbox_world_render(&g_now.world);
+        }
+        if (i == g_now.nd)
+            break;
+        d = &g_now.d[i];
         const int on_screen = d->target == 0;
         float vx = on_screen ? sx : 1.0f, vy = on_screen ? sy : 1.0f;
         float tu = 1.0f, tv = 1.0f;

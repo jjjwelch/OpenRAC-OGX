@@ -574,6 +574,10 @@ function(openrac_add_game config)
       target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_view.cpp"
                                        "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_hooks.cpp"
                                        "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_soft.cpp"
+                                       "${PROJECT_SOURCE_DIR}/xbox/gfx/world.cpp"
+                                       "${PROJECT_SOURCE_DIR}/game/rac1/game_state.cpp"
+                                       "${PROJECT_SOURCE_DIR}/game/common/moby_proc.cpp"
+                                       "${PROJECT_SOURCE_DIR}/game/common/draw_distance_list.cpp"
                                        "${PROJECT_SOURCE_DIR}/renderer/textures/texture.cpp")
       target_compile_definitions(${target} PRIVATE OPENRAC_GS_VIEW=1)
       target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}")

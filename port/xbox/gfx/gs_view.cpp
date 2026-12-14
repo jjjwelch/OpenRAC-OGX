@@ -338,6 +338,7 @@ struct Translator::Impl {
     std::vector<std::uint32_t> screen_pages;
 
     Frame* out = nullptr;
+    bool split_next = false;  // the next primitive starts a draw of its own (after a marker)
 
     // ---- Uploads ----
 
@@ -670,7 +671,8 @@ struct Translator::Impl {
     void emit(const DrawState& st, bool lines, const Vertex* v, int n) {
         Frame& f = *out;
         if (f.draws.empty() || !(f.draws.back().state == st) || f.draws.back().lines != lines
-            || f.draws.back().target != target_now) {
+            || f.draws.back().target != target_now || split_next) {
+            split_next = false;
             Draw d;
             d.target = target_now;
             d.state = st;
@@ -883,8 +885,14 @@ struct Translator::Impl {
                 }
                 break;
             }
+            case 0x7F:  // NOP: the port's markers
+                if ((v >> 48) == 0x574C && out->world_at < 0) {  // kWorldMarker: the world goes here
+                    out->world_at = static_cast<int>(out->draws.size());
+                    split_next = true;
+                }
+                break;
             default:
-                break;  // the port's markers and registers that change nothing drawn here
+                break;  // registers that change nothing drawn here
         }
     }
 
@@ -1188,6 +1196,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     out.vertices.clear();
     out.draws.clear();
     out.targets.clear();
+    out.world_at = -1;
     out.stats = FrameStats{};
     ++m->frame_no;
     if ((m->frame_no & 63) == 0) {
@@ -1195,6 +1204,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     }
     m->out = &out;
     m->gif = Impl::Gif{};
+    m->split_next = false;
     m->queued = 0;
     m->walk_chain(ram, ram_size, tag);
     m->run_vif();

@@ -40,6 +40,18 @@ typedef struct openrac_gs_target {
     int32_t width, height;
 } openrac_gs_target;
 
+/* A frame's world: the level the game has loaded (-1 none), where in the frame's draws it goes
+ * (-1: the frame has none), and the game's camera. */
+typedef struct openrac_gs_world {
+    int32_t level, world_at, valid;
+    float eye[3], forward[3], left[3], up[3];
+    float tan_x, tan_y;
+} openrac_gs_world;
+
+/* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
+ * the level loaded first when it changed. */
+void openrac_xbox_world_render(const openrac_gs_world *world);
+
 /* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);
 /* The game thread: a texture no frame uses any more. */
@@ -47,7 +59,8 @@ void openrac_xbox_gs_evict(uint32_t id);
 /* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
-                            const openrac_gs_target *targets, uint32_t target_count);
+                            const openrac_gs_target *targets, uint32_t target_count,
+                            const openrac_gs_world *world);
 
 /* The render thread: draws the newest frame into the back buffer (between BeginScene and
  * EndScene, which it calls). Returns 0 when the game has drawn no frame in the last 2 seconds,

@@ -1,0 +1,347 @@
+#!/usr/bin/env python3
+"""Convert the port's level export for the original Xbox.
+
+    python3 port/xbox/tools/make_levels.py EXPORT OUT [--level N ...]
+
+EXPORT is what `extractor/extract.py port ISO EXPORT` wrote (level_NN/ folders: manifest.json,
+placements.json, terrain.glb, sky.glb, ties/, shrubs/, textures/). Each level becomes OUT/level_NN.xlv,
+one file the Xbox reads whole at level load (port/xbox/platform/world_d3d.c). Copy OUT to the
+Xbox as D:\\data\\xbox\\. Needs numpy and Pillow. Like the export, the files hold the game's own
+data: they stay on the player's machines and are never committed (docs/policy/SOURCING.md).
+
+What it keeps of the export, and how:
+
+  - textures: every PNG a drawn mesh uses, as 16-bit texels (R5G6B5 when opaque, A4R4G4B4 when
+    not), in raster order (the Xbox swizzles them at load), with the sampler's clamping;
+  - meshes: the terrain's fragments, the tie and shrub classes and the sky's shells; vertices of
+    24 bytes (position, a colour in the chip's units where 0x80 is 1.0, texture coordinates) and
+    16-bit indices, split into submeshes by material;
+  - instances: the terrain's fragments where they are, each tie and shrub with its matrix and its
+    draw distance, the sky's shells; a tie's or a shrub's colours (the game's lighting at level
+    load, a palette per instance indexed by each vertex's light slot) resolved per vertex into a
+    colour stream of its own.
+
+Mobys (the characters and objects the game moves) are not in the file: their places are the
+running game's.
+
+The file, little-endian (version 1):
+
+  header   "OXLV", u32 version, u32 level, u32 background (0xAARRGGBB),
+           then for textures, vertices, indices, meshes, submeshes, instances, colours: u32 count,
+           u32 offset (from the start of the file)
+  texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4), u8 flags (1 clamp u,
+           2 clamp v), u16 pad, u32 offset, u32 bytes
+  vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
+  index    u16
+  mesh     u32 first submesh, u32 submeshes, f32 centre x, y, z, radius (its own space)
+  submesh  u32 first vertex, u32 vertices, u32 first index, u32 indices, i16 texture (-1 none),
+           u8 alpha (0 opaque, 1 cut out at 0.5, 2 blended), u8 pad
+  instance u32 mesh, u8 kind (0 terrain, 1 tie, 2 shrub, 3 sky), u8 pad[3], f32 matrix[16]
+           (column-major, game units, Z up), f32 centre x, y, z, radius (world), f32 draw
+           distance (0 none), u32 first colour (0xFFFFFFFF: the mesh's own)
+  colour   u32 (0xAARRGGBB), one per vertex of the instance's mesh, in its submeshes' order
+"""
+
+import argparse
+import json
+import struct
+import sys
+from pathlib import Path
+
+import numpy as np
+from PIL import Image
+
+VERSION = 1
+KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
+CLAMP_TO_EDGE = 33071
+MAX_TEXTURE = 512
+
+
+class Glb:
+    """A binary glTF file: its JSON and its buffer, and its accessors as numpy arrays."""
+
+    def __init__(self, path):
+        data = path.read_bytes()
+        length = struct.unpack_from("<I", data, 12)[0]
+        self.json = json.loads(data[20 : 20 + length])
+        self.bin = data[20 + length + 8 :]
+        self.path = path
+
+    def accessor(self, index):
+        a = self.json["accessors"][index]
+        view = self.json["bufferViews"][a["bufferView"]]
+        dtype = {5120: np.int8, 5121: np.uint8, 5122: np.int16, 5123: np.uint16, 5125: np.uint32, 5126: np.float32}[
+            a["componentType"]
+        ]
+        width = {"SCALAR": 1, "VEC2": 2, "VEC3": 3, "VEC4": 4, "MAT4": 16}[a["type"]]
+        start = view.get("byteOffset", 0) + a.get("byteOffset", 0)
+        item = np.dtype(dtype).itemsize * width
+        stride = view.get("byteStride", item)
+        count = a["count"]
+        raw = np.frombuffer(self.bin, dtype=np.uint8, count=stride * (count - 1) + item, offset=start)
+        rows = np.lib.stride_tricks.as_strided(raw, shape=(count, item), strides=(stride, 1))
+        out = np.ascontiguousarray(rows).view(dtype).reshape(count, width)
+        if a.get("normalized") and dtype != np.float32:
+            out = out.astype(np.float32) / float(np.iinfo(dtype).max)
+        return out
+
+
+class Writer:
+    def __init__(self, level_dir):
+        self.dir = level_dir
+        self.textures = []  # (path, flags)
+        self.texture_index = {}
+        self.vertices = []  # numpy arrays of the vertex dtype
+        self.vertex_count = 0
+        self.indices = []
+        self.index_count = 0
+        self.meshes = []
+        self.submeshes = []
+        self.instances = []
+        self.colours = []
+        self.colour_count = 0
+        self.mesh_files = {}  # path -> (mesh index, slots per submesh vertex)
+
+    def texture(self, glb, material):
+        """The texture index a glTF material samples, -1 for none."""
+        info = material.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+        if info is None:
+            return -1
+        tex = glb.json["textures"][info["index"]]
+        uri = glb.json["images"][tex["source"]]["uri"]
+        sampler = glb.json.get("samplers", [{}])[tex.get("sampler", 0)] if "sampler" in tex else {}
+        flags = (1 if sampler.get("wrapS") == CLAMP_TO_EDGE else 0) | (2 if sampler.get("wrapT") == CLAMP_TO_EDGE else 0)
+        path = (glb.path.parent / uri).resolve()
+        if not path.exists():
+            path = (self.dir / uri).resolve()
+        key = (str(path), flags)
+        if key not in self.texture_index:
+            self.texture_index[key] = len(self.textures)
+            self.textures.append(key)
+        return self.texture_index[key]
+
+    def add_mesh(self, glb, mesh, colour_of=None):
+        """Adds one glTF mesh; returns its index and each submesh's light slots (or None)."""
+        first_sub = len(self.submeshes)
+        slots = []
+        points = []
+        for prim in mesh["primitives"]:
+            if prim.get("mode", 4) != 4:
+                continue
+            attrs = prim["attributes"]
+            pos = glb.accessor(attrs["POSITION"]).astype(np.float32)
+            n = len(pos)
+            uv = glb.accessor(attrs["TEXCOORD_0"]).astype(np.float32) if "TEXCOORD_0" in attrs else np.zeros((n, 2), np.float32)
+            if "COLOR_0" in attrs:
+                c = glb.accessor(attrs["COLOR_0"]).astype(np.float32)
+                if c.shape[1] == 3:
+                    c = np.concatenate([c, np.full((n, 1), 0.5, np.float32)], axis=1)
+                else:
+                    c = c.copy()
+                    # An opaque alpha of 1.0 is the chip's 0x80.
+                    c[:, 3] = np.where(c[:, 3] >= 0.999, 0.5, c[:, 3])
+                rgba = np.clip(np.rint(c * 255.0), 0, 255).astype(np.uint32)
+            else:
+                rgba = np.tile(np.array([128, 128, 128, 128], np.uint32), (n, 1))
+            argb = (rgba[:, 3] << 24) | (rgba[:, 0] << 16) | (rgba[:, 1] << 8) | rgba[:, 2]
+            slot = glb.accessor(attrs["_LIGHT_SLOT"]).reshape(-1).astype(np.int32) if "_LIGHT_SLOT" in attrs else None
+            idx = glb.accessor(prim["indices"]).reshape(-1).astype(np.uint32) if "indices" in prim else np.arange(n, dtype=np.uint32)
+            material = glb.json["materials"][prim["material"]] if "material" in prim else {}
+            tex = self.texture(glb, material)
+            mode = material.get("alphaMode", "OPAQUE")
+            alpha = 1 if mode == "MASK" else 2 if mode == "BLEND" else 0
+            # 16-bit indices: a primitive past 65536 vertices is cut into pieces.
+            for start in range(0, len(idx), 3 * 21000) if n > 65535 else [0]:
+                piece = idx[start : start + 3 * 21000] if n > 65535 else idx
+                if n > 65535:
+                    used, local = np.unique(piece, return_inverse=True)
+                else:
+                    used, local = np.arange(n, dtype=np.uint32), piece
+                verts = np.zeros(len(used), dtype=[("p", "<f4", 3), ("c", "<u4"), ("t", "<f4", 2)])
+                verts["p"] = pos[used]
+                verts["c"] = argb[used]
+                verts["t"] = uv[used]
+                self.submeshes.append((self.vertex_count, len(used), self.index_count, len(local), tex, alpha))
+                self.vertices.append(verts)
+                self.vertex_count += len(used)
+                self.indices.append(local.astype(np.uint16))
+                self.index_count += len(local)
+                slots.append(slot[used] if slot is not None else None)
+                points.append(pos[used])
+        allp = np.concatenate(points) if points else np.zeros((1, 3), np.float32)
+        lo, hi = allp.min(0), allp.max(0)
+        centre = (lo + hi) / 2
+        radius = float(np.sqrt(((allp - centre) ** 2).sum(1).max())) if len(allp) else 0.0
+        self.meshes.append((first_sub, len(self.submeshes) - first_sub, *centre.tolist(), radius))
+        return len(self.meshes) - 1, slots
+
+    def class_mesh(self, rel):
+        """A class's mesh file (all its meshes merged as one), once."""
+        if rel not in self.mesh_files:
+            glb = Glb(self.dir / rel)
+            meshes = glb.json["meshes"]
+            if len(meshes) == 1:
+                self.mesh_files[rel] = self.add_mesh(glb, meshes[0])
+            else:
+                merged = {"primitives": [p for m in meshes for p in m["primitives"]]}
+                self.mesh_files[rel] = self.add_mesh(glb, merged)
+        return self.mesh_files[rel]
+
+    def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None):
+        m = np.array(matrix, np.float32).reshape(4, 4).T  # column-major to a row-major array
+        _, _, cx, cy, cz, r = self.meshes[mesh]
+        world = m @ np.array([cx, cy, cz, 1.0], np.float32)
+        scale = float(np.sqrt((m[:3, :3] ** 2).sum(0)).max())
+        first = 0xFFFFFFFF
+        if colours is not None:
+            first = self.colour_count
+            self.colours.append(colours)
+            self.colour_count += len(colours)
+        self.instances.append((mesh, KINDS[kind], list(np.array(matrix, np.float32)), *world[:3].tolist(), r * scale, draw_distance, first))
+
+    def write(self, out, level, background):
+        textures = []
+        blobs = []
+        for path, flags in self.textures:
+            img = Image.open(path).convert("RGBA")
+            w, h = img.size
+            if w > MAX_TEXTURE or h > MAX_TEXTURE:
+                img = img.resize((min(w, MAX_TEXTURE), min(h, MAX_TEXTURE)), Image.BILINEAR)
+                w, h = img.size
+            a = np.asarray(img).astype(np.uint32)
+            if (a[:, :, 3] < 255).any():
+                texel = ((a[:, :, 3] >> 4) << 12) | ((a[:, :, 0] >> 4) << 8) | ((a[:, :, 1] >> 4) << 4) | (a[:, :, 2] >> 4)
+                fmt = 2
+            else:
+                texel = ((a[:, :, 0] >> 3) << 11) | ((a[:, :, 1] >> 2) << 5) | (a[:, :, 2] >> 3)
+                fmt = 1
+            textures.append((w, h, fmt, flags))
+            blobs.append(texel.astype("<u2").tobytes())
+
+        vertices = np.concatenate(self.vertices).tobytes() if self.vertices else b""
+        indices = np.concatenate(self.indices).astype("<u2").tobytes() if self.indices else b""
+        if len(indices) % 4:
+            indices += b"\0\0"
+        colours = np.concatenate(self.colours).astype("<u4").tobytes() if self.colours else b""
+
+        header_size = 16 + 7 * 8
+        tex_table = header_size
+        tex_size = 16 * len(textures)
+        offset = tex_table + tex_size
+        tex_data_offsets = []
+        for blob in blobs:
+            offset = (offset + 15) & ~15
+            tex_data_offsets.append(offset)
+            offset += len(blob)
+        def align(x):
+            return (x + 15) & ~15
+        v_off = align(offset)
+        i_off = align(v_off + len(vertices))
+        m_off = align(i_off + len(indices))
+        s_off = align(m_off + 24 * len(self.meshes))
+        n_off = align(s_off + 20 * len(self.submeshes))
+        c_off = align(n_off + 96 * len(self.instances))
+        end = c_off + len(colours)
+
+        buf = bytearray(end)
+        struct.pack_into("<4sIII", buf, 0, b"OXLV", VERSION, level, background)
+        for k, (count, off) in enumerate([
+            (len(textures), tex_table), (self.vertex_count, v_off), (self.index_count, i_off),
+            (len(self.meshes), m_off), (len(self.submeshes), s_off), (len(self.instances), n_off),
+            (self.colour_count, c_off),
+        ]):
+            struct.pack_into("<II", buf, 16 + 8 * k, count, off)
+        for k, ((w, h, fmt, flags), blob, off) in enumerate(zip(textures, blobs, tex_data_offsets)):
+            struct.pack_into("<HHBBHII", buf, tex_table + 16 * k, w, h, fmt, flags, 0, off, len(blob))
+            buf[off : off + len(blob)] = blob
+        buf[v_off : v_off + len(vertices)] = vertices
+        buf[i_off : i_off + len(indices)] = indices
+        for k, m in enumerate(self.meshes):
+            struct.pack_into("<II4f", buf, m_off + 24 * k, *m)
+        for k, s in enumerate(self.submeshes):
+            struct.pack_into("<IIIIhBB", buf, s_off + 20 * k, *s[:4], s[4], s[5], 0)
+        for k, n in enumerate(self.instances):
+            mesh, kind, matrix, cx, cy, cz, r, dd, first = n
+            struct.pack_into("<IB3x16f4ffI", buf, n_off + 96 * k, mesh, kind, *matrix, cx, cy, cz, r, dd, first)
+        buf[c_off : c_off + len(colours)] = colours
+        out.write_bytes(bytes(buf))
+        return end
+
+
+def palette_colours(slots, palette):
+    """An instance's colour per vertex: its palette's entry for each vertex's light slot, from the
+    game's 0xAABBGGRR to 0xAARRGGBB."""
+    pal = np.array(palette, np.uint32)
+    pal = (pal & 0xFF00FF00) | ((pal & 0xFF) << 16) | ((pal >> 16) & 0xFF)
+    parts = []
+    for s in slots:
+        if s is None:
+            continue
+        parts.append(pal[np.clip(s, 0, len(pal) - 1)])
+    return np.concatenate(parts) if parts else None
+
+
+def convert(level_dir, out_dir):
+    manifest = json.loads((level_dir / "manifest.json").read_text())
+    placements = json.loads((level_dir / "placements.json").read_text())
+    level = int(manifest["level"])
+    w = Writer(level_dir)
+
+    # The terrain: one mesh per fragment, where it is.
+    terrain = Glb(level_dir / manifest["terrain"])
+    for node in terrain.json["nodes"]:
+        if "mesh" not in node:
+            continue
+        mesh, _ = w.add_mesh(terrain, terrain.json["meshes"][node["mesh"]])
+        matrix = node.get("matrix", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *node.get("translation", [0, 0, 0]), 1])
+        w.instance(mesh, "terrain", matrix)
+
+    # The ties and the shrubs, each with its palette resolved per vertex.
+    for kind, key in (("tie", "ties"), ("shrub", "shrubs")):
+        classes = manifest["classes"].get(kind, {})
+        for inst in placements.get(key, []):
+            cls = classes.get(str(inst["class"]))
+            if not cls or not cls.get("mesh"):
+                continue
+            mesh, slots = w.class_mesh(cls["mesh"])
+            colours = palette_colours(slots, inst["colours"]) if inst.get("colours") else None
+            w.instance(mesh, kind, inst["matrix"], float(inst.get("draw_distance", 0) or 0), colours)
+
+    # The sky's shells, in drawing order.
+    sky = manifest.get("sky") or {}
+    if sky.get("mesh") and (level_dir / sky["mesh"]).exists():
+        glb = Glb(level_dir / sky["mesh"])
+        for node in glb.json["nodes"]:
+            if "mesh" in node:
+                mesh, _ = w.add_mesh(glb, glb.json["meshes"][node["mesh"]])
+                w.instance(mesh, "sky", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
+    r, g, b = (sky.get("background") or [0, 0, 0])[:3]
+    background = 0xFF000000 | (r << 16) | (g << 8) | b
+
+    out = out_dir / f"level_{level:02d}.xlv"
+    size = w.write(out, level, background)
+    print(
+        f"level {level:02d}: {len(w.textures)} textures, {w.vertex_count} vertices, {w.index_count} indices, "
+        f"{len(w.meshes)} meshes, {len(w.instances)} instances, {w.colour_count} instance colours: "
+        f"{out} ({size / 2**20:.1f} MB)"
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("export", type=Path)
+    parser.add_argument("out", type=Path)
+    parser.add_argument("--level", type=int, action="append", help="a level to convert (repeatable; default: all)")
+    args = parser.parse_args()
+    args.out.mkdir(parents=True, exist_ok=True)
+    dirs = sorted(p for p in args.export.glob("level_*") if (p / "manifest.json").exists())
+    if args.level:
+        dirs = [p for p in dirs if int(p.name.split("_")[1]) in args.level]
+    if not dirs:
+        sys.exit(f"no exported levels in {args.export}")
+    for d in dirs:
+        convert(d, args.out)
+
+
+if __name__ == "__main__":
+    main()

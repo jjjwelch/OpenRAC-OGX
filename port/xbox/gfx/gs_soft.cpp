@@ -48,11 +48,18 @@ struct Buf {
     std::vector<std::uint32_t> as_texture;  // its picture as a texture's texels, when sampled
 };
 
-void render_soft(const Frame& f, const Translator& t, std::vector<std::uint32_t>& rgb) {
+void render_soft(const Frame& f, const Translator& t, std::vector<std::uint32_t>& rgb,
+                 const std::vector<std::uint32_t>* under) {
     Buf screen;
     screen.w = f.width;
     screen.h = f.height;
     screen.px.assign(static_cast<std::size_t>(screen.w) * screen.h, Px{0, 0, 0, 0});
+    if (under != nullptr && under->size() == screen.px.size()) {
+        for (std::size_t i = 0; i < screen.px.size(); ++i) {
+            const std::uint32_t c = (*under)[i];
+            screen.px[i] = Px{(c & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, ((c >> 16) & 0xFF) / 255.0f, 1.0f};
+        }
+    }
     screen.z.assign(screen.px.size(), 0.0f);
     std::vector<std::pair<std::uint32_t, Buf>> targets;
     for (const Target& tg : f.targets) {
@@ -72,7 +79,12 @@ void render_soft(const Frame& f, const Translator& t, std::vector<std::uint32_t>
         return nullptr;
     };
 
-    for (const Draw& d : f.draws) {
+    for (std::size_t di = 0; di < f.draws.size(); ++di) {
+        const Draw& d = f.draws[di];
+        // Under a world: what the frame drew before it (its clear) is under the world already.
+        if (under != nullptr && f.world_at >= 0 && di < static_cast<std::size_t>(f.world_at) && d.target == 0) {
+            continue;
+        }
         const DrawState& s = d.state;
         Buf& out_buf = d.target == 0 ? screen : *target_buf(d.target - 1);
         const int W = out_buf.w, H = out_buf.h;

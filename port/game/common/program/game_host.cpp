@@ -47,6 +47,7 @@ extern "C" void openrac_gsview_upload(
 );
 extern "C" void openrac_gsview_picture(std::uint32_t bp, int w, int h, const std::uint8_t* rgba);
 extern "C" void openrac_gsview_forget(std::uint32_t bp);
+extern "C" void openrac_gsview_world_drawn(long frame_number);
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 );
@@ -1243,6 +1244,10 @@ void openrac_frame_anchor(gaddr list_cursor) {
 
 void openrac_frame_world(unsigned layers) {
     c_boundary::call("openrac_frame_world", [&] {
+#if defined(OPENRAC_GS_VIEW)
+        // The picture's world goes into the frames from here on (xbox/gfx/gs_hooks.cpp).
+        openrac_gsview_world_drawn(static_cast<long>(g_frame));
+#endif
 #ifdef OPENRAC_FRONTEND
         // Only the window records the world.
         if (g_window) {
