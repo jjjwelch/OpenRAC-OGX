@@ -16,6 +16,7 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <new>
 
 #include "common/log.h"
 #include "openrac/xbox_console.h"
@@ -70,3 +71,43 @@ int main() {
     std::snprintf(line, sizeof line, "the program returned %d", status);
     openrac_xbox_console_hold(line);
 }
+
+// operator new for the port: as the library's, but a request the heap cannot meet is logged with
+// its size, the free memory and the caller before std::bad_alloc goes up, since the Xbox has no
+// backtrace to say which allocation failed.
+namespace {
+[[noreturn]] void out_of_memory(std::size_t size, void* caller) {
+    xbox_memory_status status{};
+    status.length = sizeof(status);
+    GlobalMemoryStatus(&status);
+    char text[160];
+    std::snprintf(text, sizeof(text),
+        "out of memory: %lu bytes asked for by code at %p, %lu KB free",
+        static_cast<unsigned long>(size), caller, status.avail_phys / 1024ul);
+    openrac::log::error("{}", text);
+    throw std::bad_alloc();
+}
+
+void* allocate(std::size_t size, void* caller) {
+    if (size == 0) {
+        size = 1;
+    }
+    for (;;) {
+        if (void* p = std::malloc(size)) {
+            return p;
+        }
+        std::new_handler handler = std::get_new_handler();
+        if (handler == nullptr) {
+            out_of_memory(size, caller);
+        }
+        handler();
+    }
+}
+}  // namespace
+
+void* operator new(std::size_t size) { return allocate(size, __builtin_return_address(0)); }
+void* operator new[](std::size_t size) { return allocate(size, __builtin_return_address(0)); }
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete[](void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void* p, std::size_t) noexcept { std::free(p); }

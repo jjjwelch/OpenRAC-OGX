@@ -37,18 +37,14 @@ extern "C" uint32_t openrac_lib_wad_decompress(
             return static_cast<uint32_t>(disc::wad_decompress_into(stream, dst, capacity));
         }
 
-        const std::vector<u8> out = disc::wad_decompress(stream);
-
-        // Output larger than the game's buffer is dropped whole rather than cut short.
-        if (out.size() > capacity) {
-            openrac::log::warn(
-                "a WAD output needs {} bytes but its buffer holds {}", out.size(), capacity
-            );
-            return 0;
-        }
-
-        std::memcpy(dst, out.data(), out.size());
-        return static_cast<uint32_t>(out.size());
+        // A stream decompressed over itself: only the compressed bytes are set aside, and the
+        // output goes straight to the game's buffer. Growing a vector for the output instead
+        // needed its old and new storage at once, some 26 MB for a level, and stopped the Xbox
+        // with std::bad_alloc.
+        const std::vector<u8> copy = stream.to_vector();
+        return static_cast<uint32_t>(
+            disc::wad_decompress_into(copy, dst, capacity)
+        );
     } catch (const AssetError& error) {
         openrac::log::warn("a WAD stream the game decompresses is malformed: {}", error.what());
         return 0;
