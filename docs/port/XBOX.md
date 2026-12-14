@@ -17,9 +17,9 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
 |---|---|
 | hostgen for rac1-pal | runs unchanged: 383 units, 6,043 functions translated (127 from assembly), 1 stub, 350 without C (library code `game/common` replaces), ~100 s |
 | Xbox build (`port/xbox/tools/build_xbox.py`) | **compiles all 621 files and links one XBE**: the headless program (no window, no renderer), 18.9 MB, image 0x10000-0x1265000 |
-| On hardware (`boot10`, 128 MB console) | **boots, runs the menus and plays level 0 at 60 fps** (headless: no picture yet); controller input works; saves in U:, settings/logs in T:; about 7 MB free in a level |
+| On hardware (`boot11`, 128 MB console) | **boots, runs the menus and plays level 0 at 60 fps** (headless: no picture yet); controller input works; saves in U:, settings/logs in T:; **44 MB free in level 0** (7 MB before the memory work) |
 | Renderer, sound | not yet: the headless program draws and plays nothing |
-| Memory | level loads decompress straight into game memory (no large transient buffers); a failed allocation logs its size and caller |
+| Memory | level loads decompress straight into game memory (no large transient buffers); the port's regions (32 MB, ~20 KB used) are committed on first touch by the fault handler; decoded sounds kept 16-bit; the sector map keeps relative names; a failed allocation logs its size and caller. Left on the heap if more is needed: the level program copies (3.5 MB), a whole decoded music track (2.5 MB), bank files kept for snapshots (1.7 MB) |
 
 ### What the Xbox build changes
 
