@@ -123,6 +123,25 @@ constexpr std::uint32_t kLargePage = 0x400000u;
 // Present, writable, accessed, dirty, 4 MB page.
 constexpr std::uint32_t kLargePageFlags = 0x001u | 0x002u | 0x020u | 0x040u | 0x080u;
 
+// The regions whose pages are committed on first touch: the port's, which hold the game stack and
+// statics (a few KB used) and the imported moby classes of mods (none on the Xbox yet).
+constexpr gaddr kOnDemand[][2] = {
+    {GUEST_PORT, GUEST_PORT_SIZE},
+    {GUEST_PORT_LOW, GUEST_PORT_LOW_SIZE},
+    {GUEST_PORT_WORLDS, GUEST_PORT_WORLDS_SIZE},
+};
+// The unit committed at a time: the system's allocation granularity.
+constexpr std::uint32_t kOnDemandChunk = 0x10000u;
+
+bool on_demand(gaddr address) {
+    for (const auto& r : kOnDemand) {
+        if (address == r[0]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Commits `size` bytes at `at`, read and write. False when the system places them elsewhere.
 bool commit_at(std::uint8_t* at, std::uint32_t size) {
     void* p = VirtualAlloc(at, size, XBOX_MEM_RESERVE | XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE);
@@ -165,6 +184,20 @@ bool map_large_pages(std::uintptr_t at, std::uint32_t physical, std::uint32_t si
 }
 }  // namespace
 
+// Commits the chunk holding host address `at` when it lies in a region committed on first touch.
+// Called by the fault handler (xbox/platform/console.c) on an access violation; returns 1 when the
+// access can be retried.
+extern "C" int openrac_xbox_commit_guest_page(std::uintptr_t at) {
+    for (const auto& r : kOnDemand) {
+        const std::uintptr_t start = kXboxGuestBase + r[0];
+        if (at >= start && at < start + r[1]) {
+            void* chunk = reinterpret_cast<void*>(at & ~static_cast<std::uintptr_t>(kOnDemandChunk - 1));
+            return VirtualAlloc(chunk, kOnDemandChunk, XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE) == chunk ? 1 : 0;
+        }
+    }
+    return 0;
+}
+
 void Memory::map_all() {
     m_base = reinterpret_cast<std::uint8_t*>(kXboxGuestBase);
 
@@ -187,11 +220,18 @@ void Memory::map_all() {
         }
     }
 
-    // Each plain region is committed at base + its address.
+    // Each plain region is at base + its address. The port's three large ones are only reserved:
+    // their pages are committed as the game first touches them (openrac_xbox_commit_guest_page,
+    // called by the fault handler), since a level uses a few KB of their 32 MB.
     for (const Region& r : kPlainRegions) {
+        const std::uint32_t size = round_up(r.size, page_size());
+        const bool ok = on_demand(r.address)
+            ? VirtualAlloc(m_base + r.address, size, XBOX_MEM_RESERVE, XBOX_PAGE_READWRITE) == m_base + r.address
+            : commit_at(m_base + r.address, size);
+
         // Without any one of them the game cannot run.
-        if (!commit_at(m_base + r.address, round_up(r.size, page_size()))) {
-            log::fatalf("could not commit game memory at {:#x}", r.address);
+        if (!ok) {
+            log::fatalf("could not set up game memory at {:#x}", r.address);
         }
     }
 
@@ -631,6 +671,14 @@ void Memory::clear() {
     for (const Region& r : kPlainRegions) {
         // A region kept out of snapshots (the port's worlds) keeps its contents too.
         if (r.saved) {
+#if defined(OPENRAC_XBOX)
+            // A region committed on first touch gives its pages back instead: they come back
+            // zeroed, and the memory is free in the meantime.
+            if (on_demand(r.address)) {
+                VirtualFree(m_base + r.address, round_up(r.size, page_size()), XBOX_MEM_DECOMMIT);
+                continue;
+            }
+#endif
             std::memset(m_base + r.address, 0, r.size);
         }
     }

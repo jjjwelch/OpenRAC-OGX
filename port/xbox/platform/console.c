@@ -10,6 +10,7 @@
  * Compiled with the SDK's own view of Windows (_WIN32 defined): port/xbox/tools/build_xbox.py.
  * Once the Direct3D 8 renderer exists, this becomes its overlay instead of owning the device.
  */
+#include <stdint.h>
 #include <xtl.h>
 #include <xfont.h>
 #include <stdio.h>
@@ -302,11 +303,20 @@ static const char *exception_name(DWORD code) {
     }
 }
 
+/* runtime/memory.cpp: commits the page of game memory at a host address when its region is
+ * committed on first touch; 1 when the access can be retried. */
+int openrac_xbox_commit_guest_page(uintptr_t at);
+
 static int __cdecl on_exception(EXCEPTION_RECORD *record, void *frame, CONTEXT *context, void *dispatcher) {
     char line[160];
     static volatile LONG inside;
     (void)frame;
     (void)dispatcher;
+
+    /* The first touch of a page of game memory committed on demand: commit it and go on. */
+    if (record->ExceptionCode == 0xC0000005u && record->NumberParameters >= 2
+        && openrac_xbox_commit_guest_page((uintptr_t)record->ExceptionInformation[1]))
+        return 0; /* ExceptionContinueExecution */
 
     /* A fault inside this handler goes on to the system's. */
     if (InterlockedExchange((LONG *)&inside, 1))

@@ -17,6 +17,7 @@ extern "C" {
 /* VirtualAlloc / VirtualFree (allocation type and protection values as in winnt.h). */
 #define XBOX_MEM_COMMIT 0x1000u
 #define XBOX_MEM_RESERVE 0x2000u
+#define XBOX_MEM_DECOMMIT 0x4000u
 #define XBOX_MEM_RELEASE 0x8000u
 #define XBOX_PAGE_READWRITE 0x04u
 #define XBOX_PAGE_EXECUTE_READWRITE 0x40u
