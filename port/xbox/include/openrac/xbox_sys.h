@@ -25,6 +25,19 @@ void* OPENRAC_XAPI VirtualAlloc(void* address, unsigned long size, unsigned long
                                 unsigned long protect);
 int OPENRAC_XAPI VirtualFree(void* address, unsigned long size, unsigned long type);
 
+/* Files: read in whole blocks (the C library's stdio reads a character at a time on the Xbox). */
+#define XBOX_GENERIC_READ 0x80000000u
+#define XBOX_FILE_SHARE_READ 0x1u
+#define XBOX_OPEN_EXISTING 3u
+#define XBOX_FILE_ATTRIBUTE_NORMAL 0x80u
+#define XBOX_FILE_BEGIN 0u
+#define XBOX_INVALID_HANDLE ((void*)(intptr_t)-1)
+void* OPENRAC_XAPI CreateFileA(const char* name, unsigned long access, unsigned long share, void* security,
+                               unsigned long disposition, unsigned long flags, void* template_file);
+int OPENRAC_XAPI ReadFile(void* file, void* buffer, unsigned long bytes, unsigned long* read, void* overlapped);
+unsigned long OPENRAC_XAPI SetFilePointer(void* file, long distance, long* distance_high, unsigned long method);
+int OPENRAC_XAPI CloseHandle(void* handle);
+
 /* The debug channel (xbdm / a debugger), and time. */
 void OPENRAC_XAPI OutputDebugStringA(const char* text);
 unsigned long OPENRAC_XAPI GetTickCount(void);

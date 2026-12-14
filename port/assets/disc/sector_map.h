@@ -86,6 +86,9 @@ private:
     struct Open {
         std::size_t run = 0;                  // The run's index in `m_runs`.
         std::unique_ptr<std::ifstream> file;  // Its file, open for reading.
+        // On the original Xbox the file is read through the system instead (its C library reads a
+        // stream a character at a time): the handle, closed by its deleter.
+        std::shared_ptr<void> native;
     };
 
     // Returns the index of the run that holds `sector`, which must be inside the map.

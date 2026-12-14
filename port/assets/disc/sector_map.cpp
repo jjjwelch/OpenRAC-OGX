@@ -6,6 +6,10 @@
 
 #include "assets/disc/sector_map.h"
 
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_sys.h"
+#endif
+
 #include <algorithm>
 #include <charconv>
 #include <cstring>
@@ -194,6 +198,19 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
                 m_open.erase(m_open.begin());
             }
 
+#if defined(OPENRAC_XBOX)
+            void* handle = CreateFileA(
+                file_of(r).string().c_str(), XBOX_GENERIC_READ, XBOX_FILE_SHARE_READ, nullptr,
+                XBOX_OPEN_EXISTING, XBOX_FILE_ATTRIBUTE_NORMAL, nullptr
+            );
+
+            // A file the map names but the folder lacks is an error, not zeros.
+            if (handle == XBOX_INVALID_HANDLE) {
+                throw IoError(std::format("cannot open {}", file_of(r).string()));
+            }
+
+            m_open.push_back({run, nullptr, std::shared_ptr<void>(handle, [](void* h) { CloseHandle(h); })});
+#else
             auto file = std::make_unique<std::ifstream>(file_of(r), std::ios::binary);
 
             // A file the map names but the folder lacks is an error, not zeros.
@@ -201,10 +218,29 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
                 throw IoError(std::format("cannot open {}", file_of(r).string()));
             }
 
-            m_open.push_back({run, std::move(file)});
+            m_open.push_back({run, std::move(file), nullptr});
+#endif
             found = m_open.end() - 1;
         }
 
+#if defined(OPENRAC_XBOX)
+        {
+            void* handle = found->native.get();
+            long high = static_cast<long>(at >> 32);
+            unsigned long got = 0;
+            SetFilePointer(handle, static_cast<long>(at & 0xFFFFFFFFu), &high, XBOX_FILE_BEGIN);
+
+            // A short read is a file shorter than the map says.
+            if (ReadFile(handle, dst.data(), static_cast<unsigned long>(from_file), &got, nullptr) == 0
+                || got != from_file) {
+                throw IoError(
+                    std::format(
+                        "cannot read {:#x} bytes at {:#x} of {}", from_file, at, file_of(r).string()
+                    )
+                );
+            }
+        }
+#else
         std::ifstream& file = *found->file;
 
         file.clear();
@@ -220,6 +256,7 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
                 )
             );
         }
+#endif
     }
 
     std::memset(dst.data() + from_file, 0, dst.size() - from_file);
