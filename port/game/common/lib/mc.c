@@ -30,6 +30,7 @@
  * reads Ratchet & Clank's saves for the Barlow vendor's free weapons. Here each game's card is its
  * own folder, so the first card also shows the other games' save folders, read only ("The other
  * games' saves" below). */
+#include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +55,10 @@
 #include "openrac/game_host.h"
 #include "openrac/game_lib.h"
 #include "openrac/host_env.h"
+
+#if defined(OPENRAC_XBOX)
+void openrac_xbox_log_info(const char* text); /* xbox/platform/xbox_main.cpp */
+#endif
 
 /* The command numbers sceMcSync reports. */
 enum {
@@ -126,10 +131,6 @@ static void trace(const char* name, int arg) {
     traced_name = name;
     traced_arg = arg;
 }
-
-#if defined(OPENRAC_XBOX)
-void openrac_xbox_log_info(const char* text); /* xbox/platform/xbox_main.cpp */
-#endif
 
 /* Ends command `cmd` with `result` for sceMcSync to report; 0, the library's "command started". */
 static int finish(int cmd, int result) {
@@ -303,12 +304,30 @@ static int each_name(
 
     _findclose(h);
 #else
+#if defined(OPENRAC_XBOX)
+    /* The Xbox opens no folder named with a separator at its end ("U:\\<save>\\", the card's
+     * root as XCreateSaveGame gives it): the separators go, but not a drive's own ("U:\\"). */
+    char trimmed[1100];
+    snprintf(trimmed, sizeof trimmed, "%s", dir);
+    for (size_t n = strlen(trimmed); n > 3 && (trimmed[n - 1] == '/' || trimmed[n - 1] == '\\'); --n) {
+        trimmed[n - 1] = '\0';
+    }
+    DIR* d = opendir(trimmed);
+
+    if (d == NULL) {
+        char line[1200];
+        snprintf(line, sizeof line, "card: cannot list %s (errno %d)", trimmed, errno);
+        openrac_xbox_log_info(line);
+        return 0;
+    }
+#else
     DIR* d = opendir(dir);
 
     /* A folder that cannot be opened gives 0. */
     if (d == NULL) {
         return 0;
     }
+#endif
 
     struct dirent* ent;
 
