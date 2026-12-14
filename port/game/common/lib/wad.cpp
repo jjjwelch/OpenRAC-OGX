@@ -29,6 +29,14 @@ extern "C" uint32_t openrac_lib_wad_decompress(
     // A malformed stream writes nothing; the game sees 0 bytes.
     try {
         const ByteView stream(src, disc::wad_compressed_size(header));
+
+        // Output that cannot reach the stream is written straight to the game's buffer: no copy
+        // of a level's data (up to some 20 MB) on the side, which a console with 64 or 128 MB
+        // has no room for. A stream decompressed over itself goes the careful way below.
+        if (dst + capacity <= src || src + stream.size() <= dst) {
+            return static_cast<uint32_t>(disc::wad_decompress_into(stream, dst, capacity));
+        }
+
         const std::vector<u8> out = disc::wad_decompress(stream);
 
         // Output larger than the game's buffer is dropped whole rather than cut short.

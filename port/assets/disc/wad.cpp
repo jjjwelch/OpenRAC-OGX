@@ -149,10 +149,25 @@ public:
         m_out.reserve(capacity);
     }
 
+    // Decodes the `end` bytes of packets at `stream` straight into the `capacity` bytes at
+    // `out`, with no buffer of its own (a console with little memory: wad_decompress_into).
+    Decoder(const u8* stream, std::size_t end, u8* out, std::size_t capacity)
+        : m_stream(stream),
+          m_end(end),
+          m_fixed(out),
+          m_fixed_capacity(capacity) {}
+
     // Decodes every packet and returns the output. Throws AssetError on a damaged stream.
     std::vector<u8> run() {
         decode_packets(*this);
         return std::move(m_out);
+    }
+
+    // Decodes every packet into the fixed output and returns its size. Throws AssetError on a
+    // damaged stream or one whose output does not fit.
+    std::size_t run_into() {
+        decode_packets(*this);
+        return m_fixed_size;
     }
 
     // Whether packets remain before the stream's end.
@@ -181,12 +196,31 @@ public:
             fail("WAD: a literal runs past the end of the stream");
         }
 
-        m_out.insert(m_out.end(), m_stream + m_ptr, m_stream + m_ptr + n);
+        if (m_fixed != nullptr) {
+            room(n);
+            std::memcpy(m_fixed + m_fixed_size, m_stream + m_ptr, n);
+            m_fixed_size += n;
+        } else {
+            m_out.insert(m_out.end(), m_stream + m_ptr, m_stream + m_ptr + n);
+        }
         m_ptr += n;
     }
 
     // Copies `length` bytes from `displacement` bytes back in the output.
     void copy_match(std::size_t displacement, std::size_t length) {
+        if (m_fixed != nullptr) {
+            // A match cannot point before the start of the output.
+            if (displacement == 0 || displacement > m_fixed_size) {
+                fail("WAD: a match starts before the output");
+            }
+            room(length);
+            // Byte by byte: a match that overlaps its own output repeats it.
+            for (std::size_t i = 0; i < length; ++i, ++m_fixed_size) {
+                m_fixed[m_fixed_size] = m_fixed[m_fixed_size - displacement];
+            }
+            return;
+        }
+
         // A match cannot point before the start of the output.
         if (displacement == 0 || displacement > m_out.size()) {
             fail("WAD: a match starts before the output");
@@ -239,6 +273,16 @@ private:
     const u8* m_stream;     // the packets, after the header; the caller's buffer
     std::size_t m_end;      // bytes of packets
     std::size_t m_ptr = 0;  // the read point
+    // Throws unless `n` more bytes fit the fixed output.
+    void room(std::size_t n) const {
+        if (m_fixed_capacity - m_fixed_size < n) {
+            fail("WAD: the output needs more than the {:#x} bytes it has", m_fixed_capacity);
+        }
+    }
+
+    u8* m_fixed = nullptr;
+    std::size_t m_fixed_capacity = 0;
+    std::size_t m_fixed_size = 0;
     std::vector<u8> m_out;  // the bytes decoded so far
 };
 
@@ -424,6 +468,17 @@ std::vector<u8> wad_decompress(ByteView bytes) {
     }
 
     return Decoder(bytes.data() + kWadHeaderSize, total - kWadHeaderSize, total * 2).run();
+}
+
+std::size_t wad_decompress_into(ByteView bytes, u8* out, std::size_t capacity) {
+    const std::size_t total = wad_compressed_size(bytes);
+
+    // The size must cover the header and fit the buffer given.
+    if (total < kWadHeaderSize || total > bytes.size()) {
+        fail("WAD: compressed size {:#x} exceeds the {:#x}-byte buffer", total, bytes.size());
+    }
+
+    return Decoder(bytes.data() + kWadHeaderSize, total - kWadHeaderSize, out, capacity).run_into();
 }
 
 GameWadOutput wad_decompress_as_game(ByteView memory, ByteView before) {

@@ -303,11 +303,13 @@ bool level_program_from_disc(int level, std::vector<std::uint8_t>* bytes) {
 
     // A level the disc cannot give is warned about and has no program.
     try {
-        assets::disc::LevelFiles files = disc->level(static_cast<std::uint32_t>(level));
+        // Only the program is read, not the level's whole data (Disc::level_overlay).
+        std::optional<std::vector<std::uint8_t>> overlay =
+            disc->level_overlay(static_cast<std::uint32_t>(level));
 
         // A level with no program of its own gives nothing.
-        if (files.overlay) {
-            *bytes = std::move(*files.overlay);
+        if (overlay) {
+            *bytes = std::move(*overlay);
             return true;
         }
     } catch (const std::exception& e) {

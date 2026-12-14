@@ -112,6 +112,11 @@ public:
     // The level group of level `id`.
     [[nodiscard]] LevelFiles level(u32 id) const;
 
+    // Level `id`'s program (its data's overlay lump), read on its own: none when the level has
+    // none. level() reads the whole data container (some 13 MB) and copies every lump; this reads
+    // the data header and the overlay only.
+    [[nodiscard]] std::optional<std::vector<u8>> level_overlay(u32 id) const;
+
     // The level group's files in plan order (levels/NN/level_header.bin, the
     // data container's members, gameplay and occlusion), without reading them.
     [[nodiscard]] std::vector<DiscFile> level_group_files(u32 id) const;

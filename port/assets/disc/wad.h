@@ -46,6 +46,11 @@ u32 wad_compressed_size(ByteView bytes);
 // compressed size are ignored). Throws AssetError on a malformed stream.
 std::vector<u8> wad_decompress(ByteView bytes);
 
+// wad_decompress straight into the `capacity` bytes at `out`, with no buffer of its own; returns
+// the output's size. Throws AssetError on a damaged stream or an output that does not fit, which
+// may leave `out` partly written. `out` must not overlap the stream.
+std::size_t wad_decompress_into(ByteView bytes, u8* out, std::size_t capacity);
+
 // What wad_decompress_as_game gives.
 struct GameWadOutput {
     std::vector<u8> bytes;  // What the routine writes, the bytes past `size` included.

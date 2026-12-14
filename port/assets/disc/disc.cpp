@@ -407,6 +407,35 @@ LevelFiles Disc::level(u32 id) const {
     return f;
 }
 
+std::optional<std::vector<u8>> Disc::level_overlay(u32 id) const {
+    const LevelHeader& h = toc_level(id).header;
+
+    // A level without a data range has nothing to read.
+    if (h.data.offset <= 0 || h.data.size <= 0) {
+        fail("level {}: empty data range", id);
+    }
+
+    const u64 start = static_cast<u64>(h.data.offset) * kSector;
+    const u64 size = static_cast<u64>(h.data.size) * kSector;
+    const std::vector<u8> head = m_iso.read_bytes(start, std::min<u64>(sizeof(LevelDataHeader), size));
+    const LevelDataHeader dh = parse_level_data_header(head);
+
+    // A level without a program of its own has no overlay.
+    if (!dh.overlay.present()) {
+        return std::nullopt;
+    }
+
+    const u64 offset = static_cast<u64>(dh.overlay.offset);
+    const u64 bytes = static_cast<u64>(dh.overlay.size);
+
+    // The overlay must lie inside the data container.
+    if (offset > size || bytes > size - offset) {
+        fail("level {}: the overlay runs past the data", id);
+    }
+
+    return m_iso.read_bytes(start + offset, bytes);
+}
+
 std::vector<DiscFile> Disc::level_group_files(u32 id) const {
     const TocLevel& lv = toc_level(id);
     const LevelHeader& h = lv.header;
