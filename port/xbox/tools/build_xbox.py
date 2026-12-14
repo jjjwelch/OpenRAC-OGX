@@ -44,6 +44,8 @@ COMMON = [
     "-fms-extensions", "-fno-stack-protector", "-femulated-tls", "-fno-sanitize=undefined",
     "-D_XBOX", "-DXBOX", "-DOPENRAC_XBOX=1", "-U_WIN32", "-U__MINGW32__", "-U_WIN64",
     "-DOPENRAC_HAS_DISC=1", "-DNDEBUG",
+    # The picture: the game's GS packets translated (xbox/gfx, drawn by xbox/platform/gs_d3d.c).
+    "-DOPENRAC_GS_VIEW=1",
     "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off", "-w",
 ]
 INCLUDES = [
@@ -61,7 +63,8 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "xbox/platform/console.c": ["-D_WIN32=1"],
          "xbox/platform/pad_xbox.c": ["-D_WIN32=1"],
          "xbox/platform/sampler.c": ["-D_WIN32=1"],
-         "xbox/platform/storage.c": ["-D_WIN32=1"]}
+         "xbox/platform/storage.c": ["-D_WIN32=1"],
+         "xbox/platform/gs_d3d.c": ["-D_WIN32=1"]}
 
 # RXDK's link (Rxdk.Engine XdkLink): libcompat whole first, the device libraries, xapi, the C and
 # C++ runtimes, the kernel last, then compiler-rt.

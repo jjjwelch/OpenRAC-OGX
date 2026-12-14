@@ -49,6 +49,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 
 option(OPENRAC_ALLOW_32BIT "Build for a 32-bit host (a test build that stands in for the original Xbox)" OFF)
+option(OPENRAC_GS_VIEW "Build the Xbox port's GS translation into the programs (a test build for the Xbox's picture)" OFF)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT OPENRAC_ALLOW_32BIT)
   message(FATAL_ERROR "The port is 64-bit only: game memory is a 4 GB reservation (OPENRAC_ALLOW_32BIT for a 32-bit test build).")
 endif()

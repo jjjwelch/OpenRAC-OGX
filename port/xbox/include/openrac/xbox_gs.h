@@ -1,0 +1,61 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 the OpenRAC contributors
+ *
+ * The Xbox picture's mailbox, between the game thread and the console's render thread. The game
+ * thread translates each frame's GS packets (xbox/gfx/gs_view.h, gs_hooks.cpp) and hands over the
+ * draw list and any texture it has not sent yet; the render thread (xbox/platform/console.c) draws
+ * the newest frame with Direct3D 8 (xbox/platform/gs_d3d.c) at the TV's rate. The layouts match
+ * gs_view.h's Vertex, DrawState and Target field by field (gs_hooks.cpp checks the sizes). */
+
+#ifndef OPENRAC_XBOX_GS_H
+#define OPENRAC_XBOX_GS_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct openrac_gs_vertex {
+    float x, y, z, u, v, q;
+    uint32_t rgba;
+} openrac_gs_vertex;
+
+typedef struct openrac_gs_draw {
+    uint32_t target;  /* 0 the screen, else an off-screen target's FBP + 1 */
+    uint32_t texture; /* 0 none, a texture id, or 0x80000000 | a target's FBP */
+    uint8_t tcc, tfx, linear, clamp_u, clamp_v;
+    uint8_t blend, a, b, c, d, fix;
+    uint8_t alpha_test, atst, aref;
+    uint8_t depth_test, ztst, depth_write;
+    uint8_t lines;
+    uint32_t fbmsk;
+    uint16_t sx0, sy0, sx1, sy1;
+    uint32_t first, count;
+} openrac_gs_draw;
+
+typedef struct openrac_gs_target {
+    uint32_t fbp;
+    int32_t width, height;
+} openrac_gs_target;
+
+/* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
+void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);
+/* The game thread: a texture no frame uses any more. */
+void openrac_xbox_gs_evict(uint32_t id);
+/* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */
+void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
+                            const openrac_gs_draw *draws, uint32_t draw_count,
+                            const openrac_gs_target *targets, uint32_t target_count);
+
+/* The render thread: draws the newest frame into the back buffer (between BeginScene and
+ * EndScene, which it calls). Returns 0 when the game has drawn no frame in the last 2 seconds,
+ * and draws nothing then. */
+int openrac_xbox_gs_render(void *device);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif

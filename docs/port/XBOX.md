@@ -18,7 +18,7 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
 | hostgen for rac1-pal | runs unchanged: 383 units, 6,043 functions translated (127 from assembly), 1 stub, 350 without C (library code `game/common` replaces), ~100 s |
 | Xbox build (`port/xbox/tools/build_xbox.py`) | **compiles all 621 files and links one XBE**: the headless program (no window, no renderer), 18.9 MB, image 0x10000-0x1265000 |
 | On hardware (`boot11`, 128 MB console) | **boots, runs the menus and plays level 0 at 60 fps** (headless: no picture yet); controller input works; saves in U:, settings/logs in T:; **44 MB free in level 0** (7 MB before the memory work) |
-| Renderer, sound | not yet: the headless program draws and plays nothing |
+| Picture (`boot12`) | **the game's 2D path drawn with Direct3D 8**: title, menus, dialogs, text, HUD, fades (`xbox/gfx`, below). The 3D world (VU1 microcode) is not drawn yet. Sound: not yet |
 | Memory | level loads decompress straight into game memory (no large transient buffers); the port's regions (32 MB, ~20 KB used) are committed on first touch by the fault handler; decoded sounds kept 16-bit; the sector map keeps relative names; a failed allocation logs its size and caller. Left on the heap if more is needed: the level program copies (3.5 MB), a whole decoded music track (2.5 MB), bank files kept for snapshots (1.7 MB) |
 
 ### What the Xbox build changes
@@ -138,3 +138,26 @@ LZ4); they are needed where those archives cannot be downloaded.
    of unresolved symbols.
 4. Boot on hardware to the game's main loop with no drawing (log over the debug channel).
 5. Direct3D 8 renderer, sound, pads.
+
+## The picture (xbox/gfx, xbox/platform/gs_d3d.c)
+
+The Xbox draws what the game sends the PS2's GS, translated:
+
+- `xbox/gfx/gs_view.{h,cpp}`: each frame, at `openrac_game_dma_send` to VIF1, the DMA chain is
+  walked (tags, VIF codes with UNPACK sizes by the write cycle, DIRECT data at qword boundaries)
+  and its GIF data (PACKED, REGLIST, IMAGE) run against a model of the chip's registers and its
+  4 MB of memory (texture uploads in the chip's block layout, `renderer/textures/texture.h`).
+  Primitives become a draw list in frame-buffer pixels. Textures are read back by TEX0 as RGBA8
+  (alpha doubled), cached by page generation, with up to 8 versions per address found again by
+  their texels (a font uploaded three times a frame keeps three ids).
+- Targets: full-width frame buffers are the screen; narrower ones (the menu's 128-wide panels)
+  are off-screen targets, sampled when a texture has their address. Draws that sample a full-width
+  frame buffer (the copy of the draw buffer into the display) are left out.
+- `xbox/platform/gs_d3d.c`: the render thread draws the newest frame (mailbox in
+  `openrac/xbox_gs.h`) with fixed-function Direct3D 8: MODULATE2X, the chip's blend as factors,
+  alpha test at AREF x 2, Xbox scissors, linear render-target textures for the panels, 512 x 448
+  stretched to 640 x 480. The log shows over the picture for 8 s after a warning or error, or when
+  both thumbsticks are clicked.
+- Linux check: `cmake -S port -B port/build/headless32 -DOPENRAC_ALLOW_32BIT=ON -DOPENRAC_GS_VIEW=ON`
+  builds the same translation into the 32-bit stand-in; `OPENRAC_GSVIEW_DUMP=600,1500` writes
+  those frames to `/tmp/gsview_<frame>.ppm` through a software rasteriser (`gs_soft.cpp`).

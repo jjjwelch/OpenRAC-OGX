@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "openrac/xbox_console.h"
+#include "openrac/xbox_gs.h"
 
 void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
 
@@ -36,6 +37,9 @@ static DWORD g_start_ticks;
 static volatile unsigned long g_frame;
 static volatile LONG g_level = -2; /* -2: no frame yet */
 static unsigned long g_fps_frame;
+/* The log over the game's picture: shown while toggled on, or for 8 s after a warning or error. */
+static volatile LONG g_overlay_on;
+static volatile DWORD g_overlay_until;
 static DWORD g_fps_ticks;
 static unsigned g_fps_tenths;
 /* When the frames stop: the frame they stopped at, since when, and when it was last reported. */
@@ -70,6 +74,10 @@ static void check_stall(void) {
     openrac_xbox_log_info(line);
 }
 
+void openrac_xbox_console_toggle(void) {
+    InterlockedExchange((LONG *)&g_overlay_on, !g_overlay_on);
+}
+
 void openrac_xbox_console_status(unsigned long frame, int level) {
     g_frame = frame;
     g_level = level;
@@ -78,6 +86,9 @@ void openrac_xbox_console_status(unsigned long frame, int level) {
 static void push_line(const char *text, size_t length) {
     size_t n = length < CAPACITY ? length : CAPACITY;
 
+    /* A warning, an error or a fatal line shows the log over the picture for a while. */
+    if (n > 2 && text[0] == '[' && (text[1] == 'w' || text[1] == 'e' || text[1] == 'f'))
+        g_overlay_until = GetTickCount() + 8000;
     EnterCriticalSection(&g_lock);
     memcpy(g_lines[g_next], text, n);
     g_lines[g_next][n] = 0;
@@ -139,7 +150,10 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     ZeroMemory(&pp, sizeof(pp));
     pp.BackBufferWidth = 640;
     pp.BackBufferHeight = 480;
-    pp.BackBufferFormat = D3DFMT_X8R8G8B8;
+    /* With alpha: the game's blends read the chip's alpha back (gs_d3d.c); and a depth buffer. */
+    pp.BackBufferFormat = D3DFMT_A8R8G8B8;
+    pp.EnableAutoDepthStencil = TRUE;
+    pp.AutoDepthStencilFormat = D3DFMT_D24S8;
     pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
@@ -155,11 +169,17 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         MEMORYSTATUS ms;
         int i, k, y;
 
+        int picture, text_on;
+
         check_stall();
-        D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET,
-                        g_finished ? D3DCOLOR_XRGB(40, 12, 12) : D3DCOLOR_XRGB(12, 16, 40), 1.0f, 0);
+        /* The game's picture while frames come; the log alone before them and after a stop. */
+        picture = !g_finished && openrac_xbox_gs_render(dev);
+        text_on = !picture || g_overlay_on || (LONG)(g_overlay_until - GetTickCount()) > 0;
+        if (!picture)
+            D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET,
+                            g_finished ? D3DCOLOR_XRGB(40, 12, 12) : D3DCOLOR_XRGB(12, 16, 40), 1.0f, 0);
         D3DDevice_BeginScene();
-        if (font) {
+        if (font && text_on) {
             D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb);
             GlobalMemoryStatus(&ms);
             _snprintf(text, sizeof(text), "OpenRAC  R&C (PAL)  %lus  %lu MB free",
@@ -201,7 +221,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
             for (k = 0; k < g_count; ++k) {
                 i = (g_next - g_count + k + LINES) % LINES;
                 to_wide(wide, g_lines[i], CAPACITY + 1);
-                XFONT_SetTextColor(font, (g_lines[i][1] == 'E' || g_lines[i][1] == 'W' || g_lines[i][1] == 'F')
+                XFONT_SetTextColor(font, (g_lines[i][1] == 'e' || g_lines[i][1] == 'w' || g_lines[i][1] == 'f')
                                              ? 0xFFFF9080u : 0xFFD8D8D8u);
                 XFONT_TextOut(font, bb, wide, (unsigned)-1, 40, y);
                 y += 19;
@@ -218,7 +238,9 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         }
         D3DDevice_EndScene();
         D3DDevice_Swap(0);
-        Sleep(g_finished ? 30 : 150);
+        /* The picture follows the TV: Swap waits for its blank. */
+        if (!picture)
+            Sleep(g_finished ? 30 : 150);
     }
 }
 

@@ -39,6 +39,18 @@
 #include <vector>
 
 #include "common/c_boundary.h"
+#if defined(OPENRAC_GS_VIEW)
+// The Xbox port's picture (xbox/gfx/gs_hooks.cpp): the game's GS packets translated.
+extern "C" void openrac_gsview_upload(
+    std::uint32_t bp, std::uint32_t bw, std::uint8_t psm, int x, int y, int w, int h,
+    const std::uint8_t* pixels
+);
+extern "C" void openrac_gsview_picture(std::uint32_t bp, int w, int h, const std::uint8_t* rgba);
+extern "C" void openrac_gsview_forget(std::uint32_t bp);
+extern "C" void openrac_gsview_frame(
+    const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
+);
+#endif
 #include "common/crash.h"
 #include "common/log.h"
 #include "mod_play.h"
@@ -311,6 +323,15 @@ void openrac_game_tick_boundary(void) {
 
 void openrac_game_dma_send(gaddr channel, gaddr tag) {
     c_boundary::call("openrac_game_dma_send", [&] {
+#if defined(OPENRAC_GS_VIEW)
+        // The display list as it is sent: the picture the console would show next.
+        if (channel == 0x10009000u) {
+            openrac_gsview_frame(
+                guest_at<const std::uint8_t>(0), static_cast<std::uint32_t>(openrac_guest_ram_size),
+                tag, static_cast<long>(g_frame)
+            );
+        }
+#endif
         // A frame sent to VIF1 with no vertical blank waited for since the last one: on the console
         // the loop is paced by the DMA and the interrupts (the title loop never calls sceGsSyncV), so
         // the frame ends here, with the vertical blank's handlers, as if the hardware had done it.
@@ -525,6 +546,16 @@ void openrac_game_list_call_uploads(
 
 void openrac_game_load_image(const openrac_game_image* image) {
     c_boundary::call("openrac_game_load_image", [&] {
+#if defined(OPENRAC_GS_VIEW)
+        // The picture's copy of the chip's memory takes every upload.
+        if (image->width > 0 && image->height > 0) {
+            openrac_gsview_upload(
+                static_cast<std::uint32_t>(image->base), static_cast<std::uint32_t>(image->width_units),
+                static_cast<std::uint8_t>(image->psm), image->x, image->y, image->width, image->height,
+                guest_at<const std::uint8_t>(image->pixels)
+            );
+        }
+#endif
         log::debug(
             "texture upload {}x{} format {:#x} to block {}",
             image->width,
@@ -550,6 +581,11 @@ void openrac_game_load_image(const openrac_game_image* image) {
 
 void openrac_game_load_picture(const openrac_game_image* image, const uint8_t* pixels) {
     c_boundary::call("openrac_game_load_picture", [&] {
+#if defined(OPENRAC_GS_VIEW)
+        if (image->width > 0 && image->height > 0) {
+            openrac_gsview_picture(static_cast<std::uint32_t>(image->base), image->width, image->height, pixels);
+        }
+#endif
 #ifdef OPENRAC_FRONTEND
         // An empty picture, or no window, has nothing to upload; the pixels are RGBA, 4 bytes each.
         if (g_window && image->width > 0 && image->height > 0) {
@@ -572,6 +608,9 @@ void openrac_game_load_picture(const openrac_game_image* image, const uint8_t* p
 
 void openrac_game_forget_picture(int base) {
     c_boundary::call("openrac_game_forget_picture", [&] {
+#if defined(OPENRAC_GS_VIEW)
+        openrac_gsview_forget(static_cast<std::uint32_t>(base));
+#endif
 #ifdef OPENRAC_FRONTEND
         // Only the window keeps pictures to forget.
         if (g_window) {

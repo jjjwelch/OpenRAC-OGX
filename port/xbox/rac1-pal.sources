@@ -223,3 +223,7 @@ xbox/platform/console.c
 xbox/platform/pad_xbox.c
 xbox/platform/sampler.c
 xbox/platform/storage.c
+renderer/textures/texture.cpp
+xbox/gfx/gs_view.cpp
+xbox/gfx/gs_hooks.cpp
+xbox/platform/gs_d3d.c

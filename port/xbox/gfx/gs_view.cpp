@@ -1,0 +1,1219 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (c) 2026 the OpenRAC contributors
+//
+// The GS translation of gs_view.h. Facts about the chip (GIF tags, VIF codes, DMA tags, register
+// fields, the memory layout) are from its public documentation, as renderer/direct/gs.h records
+// them.
+
+#include "xbox/gfx/gs_view.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+#include "renderer/direct/gs.h"
+#include "renderer/textures/texture.h"
+
+namespace openrac::gsview {
+namespace gs = openrac::renderer::gs;
+using u64 = std::uint64_t;
+
+namespace {
+
+constexpr std::uint32_t kMemBytes = 4u << 20;  // the chip's local memory
+constexpr std::uint32_t kPages = kMemBytes / 8192;
+
+// The layout a format is stored in: the "H" formats are indices inside 32-bit pixels.
+std::uint8_t layout_of(std::uint8_t psm) {
+    switch (psm) {
+        case gs::kPsmt8h:
+        case gs::kPsmt4hl:
+        case gs::kPsmt4hh:
+            return gs::kPsmct32;
+        case gs::kPsmz32:
+            return gs::kPsmct32;
+        case gs::kPsmz24:
+            return gs::kPsmct24;
+        case gs::kPsmz16:
+            return gs::kPsmct16;
+        case gs::kPsmz16s:
+            return gs::kPsmct16s;
+        default:
+            return psm;
+    }
+}
+
+// Bits a pixel of `psm` holds as it is written and read (an "H" format's index alone).
+int pixel_bits(std::uint8_t psm) {
+    switch (psm) {
+        case gs::kPsmct32:
+        case gs::kPsmz32:
+            return 32;
+        case gs::kPsmct24:
+        case gs::kPsmz24:
+            return 24;
+        case gs::kPsmct16:
+        case gs::kPsmct16s:
+        case gs::kPsmz16:
+        case gs::kPsmz16s:
+            return 16;
+        case gs::kPsmt8:
+        case gs::kPsmt8h:
+            return 8;
+        case gs::kPsmt4:
+        case gs::kPsmt4hl:
+        case gs::kPsmt4hh:
+            return 4;
+        default:
+            return 0;
+    }
+}
+
+// The nibble within a 32-bit pixel where an "H" format's index starts.
+std::uint32_t high_nibble(std::uint8_t psm) {
+    switch (psm) {
+        case gs::kPsmt8h:
+        case gs::kPsmt4hl:
+            return 6;
+        case gs::kPsmt4hh:
+            return 7;
+        default:
+            return 0;
+    }
+}
+
+}  // namespace
+
+// ---- The chip's memory ----
+
+struct Memory {
+    std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(kMemBytes);
+    std::vector<std::uint32_t> page_gen = std::vector<std::uint32_t>(kPages, 1);
+    std::uint32_t gen = 1;
+
+    // The nibble of pixel (x, y) of a `psm` buffer at block `bp`, `bw` wide.
+    static std::uint32_t nibble(std::uint8_t psm, int x, int y, std::uint32_t bp, std::uint32_t bw) {
+        const u64 n = renderer::swizzle::nibble_address(layout_of(psm), x, y, bp, bw) + high_nibble(psm);
+        return static_cast<std::uint32_t>(n % (u64{kMemBytes} * 2));
+    }
+
+    void touch(std::uint32_t nib) {
+        page_gen[(nib / 2) / 8192] = gen;
+    }
+
+    void put(std::uint8_t psm, std::uint32_t nib, std::uint32_t value) {
+        const std::uint32_t at = nib / 2;
+        switch (pixel_bits(psm)) {
+            case 32:
+                std::memcpy(&bytes[at], &value, 4);
+                break;
+            case 24:
+                std::memcpy(&bytes[at], &value, 3);
+                break;
+            case 16: {
+                const std::uint16_t v = static_cast<std::uint16_t>(value);
+                std::memcpy(&bytes[at], &v, 2);
+                break;
+            }
+            case 8:
+                bytes[at] = static_cast<std::uint8_t>(value);
+                break;
+            case 4:
+                if (nib & 1) {
+                    bytes[at] = static_cast<std::uint8_t>((bytes[at] & 0x0F) | ((value & 0xF) << 4));
+                } else {
+                    bytes[at] = static_cast<std::uint8_t>((bytes[at] & 0xF0) | (value & 0xF));
+                }
+                break;
+            default:
+                return;
+        }
+        touch(nib);
+    }
+
+    std::uint32_t get(std::uint8_t psm, std::uint32_t nib) const {
+        const std::uint32_t at = nib / 2;
+        std::uint32_t v = 0;
+        switch (pixel_bits(psm)) {
+            case 32:
+                std::memcpy(&v, &bytes[at], 4);
+                return v;
+            case 24:
+                std::memcpy(&v, &bytes[at], 3);
+                return v;
+            case 16: {
+                std::uint16_t h = 0;
+                std::memcpy(&h, &bytes[at], 2);
+                return h;
+            }
+            case 8:
+                return bytes[at];
+            case 4:
+                return (nib & 1) ? (bytes[at] >> 4) : (bytes[at] & 0xF);
+            default:
+                return 0;
+        }
+    }
+
+    // The newest write to the pages between nibbles `from` and `to` (inclusive, wrapping).
+    std::uint32_t newest(std::uint32_t from, std::uint32_t to) const {
+        std::uint32_t p = (from / 2) / 8192;
+        const std::uint32_t last = (to / 2) / 8192;
+        std::uint32_t g = 0;
+        for (std::uint32_t n = 0; n < kPages; ++n) {
+            g = std::max(g, page_gen[p]);
+            if (p == last) {
+                break;
+            }
+            p = (p + 1) % kPages;
+        }
+        return g;
+    }
+};
+
+// A host-to-local transfer in progress (BITBLTBUF, TRXPOS, TRXREG, then TRXDIR 0 and IMAGE data).
+struct Transfer {
+    bool active = false;
+    std::uint32_t dbp = 0, dbw = 0;
+    std::uint8_t dpsm = 0;
+    int x0 = 0, y0 = 0, w = 0, h = 0;
+    int x = 0, y = 0;
+    std::vector<std::uint8_t> carry;  // bytes of a pixel split across two qwords
+};
+
+// One register context's state (PRIM.CTXT selects).
+struct Context {
+    u64 tex0 = 0, tex1 = 0, clamp = 0, xyoffset = 0, scissor = 0, alpha = 0, test = 0, frame = 0,
+        zbuf = 0;
+};
+
+struct CachedTexture {
+    Texture tex;
+    std::uint32_t id = 0;
+    std::string key;
+    std::uint32_t made_at = 0;    // the memory's generation it was read at
+    std::uint32_t last_used = 0;  // the frame that last drew with it
+    std::uint64_t hash = 0;       // of its texels, to find a version read before
+    std::uint32_t first = 0, last = 0, clut_first = 0, clut_last = 0;
+    bool has_clut = false;
+};
+
+struct Translator::Impl {
+    Memory mem;
+    Transfer trx;
+    u64 bitbltbuf = 0, trxpos = 0, trxreg = 0;
+    Context ctx[2];
+    u64 prim = 0, prmodecont = 1, prmode = 0, texa = 0, fogcol = 0, texclut = 0;
+    // The vertex registers.
+    std::uint32_t rgba = 0x80808080u;
+    float q = 1.0f, pending_q = 1.0f;
+    float s = 0, t = 0;
+    std::uint32_t uv_u = 0, uv_v = 0;
+    std::uint32_t fog = 0;
+
+    struct Queued {
+        std::uint32_t x, y, z;
+        std::uint32_t rgba;
+        float s, t, q;
+        std::uint32_t u, v;
+    };
+    Queued queue[3];
+    int queued = 0;
+
+    // Textures by id, and the ids of each key's versions (what decides the texels), the current one
+    // last: a texture the game rewrites with the same texels again (a font uploaded three times a
+    // frame) cycles through the ids it already has.
+    std::unordered_map<std::uint32_t, CachedTexture> store;
+    std::unordered_map<std::string, std::vector<std::uint32_t>> index;
+    static constexpr std::size_t kVersionsPerKey = 8;
+    std::uint32_t next_id = 1;
+    std::uint32_t frame_no = 1;
+    std::vector<std::uint32_t> evicted;
+
+    // The current entry for `key`, or a new one when there is none.
+    CachedTexture& current(const std::string& key) {
+        std::vector<std::uint32_t>& ids = index[key];
+        if (!ids.empty()) {
+            return store[ids.back()];
+        }
+        CachedTexture c;
+        c.id = next_id++;
+        c.key = key;
+        ids.push_back(c.id);
+        return store[c.id] = std::move(c);
+    }
+
+    // After `key`'s texels were read again into `texels` (hash `h`): the version that holds them.
+    // One read before with the same texels is reused; else the current one is overwritten, unless
+    // a draw of this frame used it (that draw keeps its texels), when a new version is made.
+    CachedTexture& version_for(const std::string& key, std::uint64_t h, std::vector<std::uint32_t>& texels,
+                               int w, int hgt) {
+        std::vector<std::uint32_t>& ids = index[key];
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            CachedTexture& c = store[ids[i]];
+            if (c.made_at != 0 && c.hash == h && c.tex.width == w && c.tex.height == hgt
+                && c.tex.rgba == texels) {
+                // Current again.
+                const std::uint32_t id = ids[i];
+                ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i));
+                ids.push_back(id);
+                return c;
+            }
+        }
+        CachedTexture* target = nullptr;
+        if (!ids.empty() && store[ids.back()].last_used != frame_no) {
+            target = &store[ids.back()];
+        } else {
+            CachedTexture c;
+            c.id = next_id++;
+            c.key = key;
+            if (!ids.empty()) {
+                const CachedTexture& was = store[ids.back()];
+                c.first = was.first;
+                c.last = was.last;
+                c.clut_first = was.clut_first;
+                c.clut_last = was.clut_last;
+                c.has_clut = was.has_clut;
+            }
+            ids.push_back(c.id);
+            target = &(store[c.id] = std::move(c));
+            // Too many versions: the oldest one no draw of this frame uses goes.
+            if (ids.size() > kVersionsPerKey) {
+                for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
+                    auto it = store.find(ids[i]);
+                    if (it != store.end() && it->second.last_used != frame_no) {
+                        evicted.push_back(ids[i]);
+                        store.erase(it);
+                        ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i));
+                        break;
+                    }
+                }
+            }
+        }
+        target->tex.width = w;
+        target->tex.height = hgt;
+        target->tex.rgba.swap(texels);
+        target->hash = h;
+        ++target->tex.version;
+        return *target;
+    }
+
+    // Drops the textures no draw used for a while.
+    void evict() {
+        for (auto it = store.begin(); it != store.end();) {
+            if (it->second.last_used + 120 < frame_no) {
+                auto ix = index.find(it->second.key);
+                if (ix != index.end()) {
+                    auto& ids = ix->second;
+                    ids.erase(std::remove(ids.begin(), ids.end(), it->first), ids.end());
+                    if (ids.empty()) {
+                        index.erase(ix);
+                    }
+                }
+                evicted.push_back(it->first);
+                it = store.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    // Off-screen targets ever drawn into (their FBPs), and the scale of the coordinates of a draw
+    // that samples one (texture size over the target's).
+    std::vector<std::uint32_t> offscreen_pages;
+    float uscale = 1.0f, vscale = 1.0f;
+    std::uint32_t target_now = 0;
+
+    struct Picture {
+        int w, h;
+        std::vector<std::uint32_t> rgba;
+        std::uint32_t version;
+    };
+    std::unordered_map<std::uint32_t, Picture> pictures;
+    std::uint32_t picture_version = 1;
+
+    // Screen targets: frame buffer pages a full-width FRAME draws into this frame.
+    std::vector<std::uint32_t> screen_pages;
+
+    Frame* out = nullptr;
+
+    // ---- Uploads ----
+
+    void write_pixels(const std::uint8_t* data, std::size_t bytes) {
+        const int bits = pixel_bits(trx.dpsm);
+        if (bits == 0 || !trx.active) {
+            return;
+        }
+        std::size_t i = 0;
+        // A pixel split across qwords: finish it first (24-bit pixels).
+        auto next_pixel = [&](std::uint32_t value) {
+            if (trx.y < trx.y0 + trx.h) {
+                mem.put(trx.dpsm, Memory::nibble(trx.dpsm, trx.x, trx.y, trx.dbp, trx.dbw), value);
+            }
+            if (++trx.x >= trx.x0 + trx.w) {
+                trx.x = trx.x0;
+                ++trx.y;
+            }
+        };
+        if (bits == 4) {
+            for (; i < bytes; ++i) {
+                next_pixel(data[i] & 0xF);
+                next_pixel(data[i] >> 4);
+            }
+        } else {
+            const std::size_t step = static_cast<std::size_t>(bits / 8);
+            std::vector<std::uint8_t>& c = trx.carry;
+            for (; i < bytes; ++i) {
+                c.push_back(data[i]);
+                if (c.size() == step) {
+                    std::uint32_t v = 0;
+                    std::memcpy(&v, c.data(), step);
+                    c.clear();
+                    next_pixel(v);
+                }
+            }
+        }
+        if (trx.y >= trx.y0 + trx.h) {
+            trx.active = false;
+        }
+        ++mem.gen;
+    }
+
+    void start_transfer(std::uint32_t dbp, std::uint32_t dbw, std::uint8_t dpsm, int x, int y,
+                        int w, int h) {
+        trx = Transfer{};
+        trx.active = w > 0 && h > 0;
+        trx.dbp = dbp;
+        trx.dbw = dbw;
+        trx.dpsm = dpsm;
+        trx.x0 = trx.x = x;
+        trx.y0 = trx.y = y;
+        trx.w = w;
+        trx.h = h;
+    }
+
+    // A local-to-local copy (TRXDIR 2), pixel by pixel.
+    void copy_local() {
+        const auto b = gs::Bitbltbuf::decode(bitbltbuf);
+        const auto p = gs::Trxpos::decode(trxpos);
+        const auto r = gs::Trxreg::decode(trxreg);
+        for (std::uint32_t yy = 0; yy < r.rrh; ++yy) {
+            for (std::uint32_t xx = 0; xx < r.rrw; ++xx) {
+                const std::uint32_t v = mem.get(
+                    b.spsm, Memory::nibble(b.spsm, p.ssax + xx, p.ssay + yy, b.sbp, b.sbw)
+                );
+                mem.put(b.dpsm, Memory::nibble(b.dpsm, p.dsax + xx, p.dsay + yy, b.dbp, b.dbw), v);
+            }
+        }
+        ++mem.gen;
+    }
+
+    // ---- Textures ----
+
+    std::uint32_t clut_colour(std::uint8_t cpsm, std::uint32_t cbp, std::uint32_t index,
+                              const gs::Texa& tx) const {
+        // A CLUT is a 16-wide image (CSM1: 256 entries with bits 3 and 4 swapped).
+        const std::uint32_t pos = renderer::csm1_position(index & 0xFF);
+        const int x = static_cast<int>(pos % 16), y = static_cast<int>(pos / 16);
+        if (cpsm == gs::kPsmct32 || cpsm == gs::kPsmct24) {
+            return mem.get(gs::kPsmct32, Memory::nibble(gs::kPsmct32, x, y, cbp, 1));
+        }
+        const std::uint32_t c16 = mem.get(cpsm, Memory::nibble(cpsm, x, y, cbp, 1));
+        return renderer::ct16_to_rgba(static_cast<std::uint16_t>(c16), tx);
+    }
+
+    const CachedTexture* texture_for(u64 tex0_bits) {
+        const auto t0 = gs::Tex0::decode(tex0_bits);
+        const int w = 1 << std::min<std::uint32_t>(t0.tw, 10);
+        const int h = 1 << std::min<std::uint32_t>(t0.th, 10);
+        const bool indexed = pixel_bits(t0.psm) <= 8 && pixel_bits(t0.psm) > 0;
+
+        // A picture the port handed over at this block.
+        if (auto p = pictures.find(t0.tbp0); p != pictures.end()) {
+            const std::string key = "pic:" + std::to_string(t0.tbp0);
+            CachedTexture* c = &current(key);
+            if (c->hash != p->second.version) {
+                std::vector<std::uint32_t> texels = p->second.rgba;
+                c = &version_for(key, p->second.version, texels, p->second.w, p->second.h);
+                c->made_at = mem.gen;
+            }
+            c->last_used = frame_no;
+            return c;
+        }
+
+        // The key: what decides the texels.
+        u64 k = tex0_bits & ((u64{1} << 35) - 1);  // TBP0, TBW, PSM, TW, TH
+        u64 k2 = 0;
+        if (indexed) {
+            k2 = (tex0_bits >> 37) & ((u64{1} << 24) - 1);  // CBP, CPSM, CSM, CSA
+        }
+        if (t0.psm == gs::kPsmct24 || t0.psm == gs::kPsmct16 || t0.psm == gs::kPsmct16s || indexed) {
+            k2 |= (texa & 0xFF80FFull) << 24;
+        }
+        char kb[64];
+        std::snprintf(kb, sizeof(kb), "%llx:%llx", static_cast<unsigned long long>(k),
+                      static_cast<unsigned long long>(k2));
+        const std::string key = kb;
+        CachedTexture* c = &current(key);
+        if (c->first == 0 && c->last == 0) {
+            c->first = Memory::nibble(t0.psm, 0, 0, t0.tbp0, t0.tbw);
+            c->last = Memory::nibble(t0.psm, w - 1, h - 1, t0.tbp0, t0.tbw);
+            // The whole rectangle's pages: the corners' nibbles bound a buffer's pages in order.
+            c->last = std::max(c->last, Memory::nibble(t0.psm, w - 1, 0, t0.tbp0, t0.tbw));
+            c->last = std::max(c->last, Memory::nibble(t0.psm, 0, h - 1, t0.tbp0, t0.tbw));
+            c->has_clut = indexed;
+            if (indexed) {
+                c->clut_first = Memory::nibble(gs::kPsmct32, 0, 0, t0.cbp, 1);
+                c->clut_last = Memory::nibble(gs::kPsmct32, 15, 15, t0.cbp, 1);
+            }
+        }
+        std::uint32_t newest = mem.newest(c->first, c->last);
+        if (c->has_clut) {
+            newest = std::max(newest, mem.newest(c->clut_first, c->clut_last));
+        }
+        if (c->made_at != 0 && newest <= c->made_at) {
+            c->last_used = frame_no;
+            return c;
+        }
+
+        // Read it back.
+        const gs::Texa tx = gs::Texa::decode(texa);
+        std::uint32_t palette[256];
+        if (indexed) {
+            const int entries = pixel_bits(t0.psm) == 4 ? 16 : 256;
+            const std::uint32_t base = pixel_bits(t0.psm) == 4 ? t0.csa * 16 : 0;
+            for (int i = 0; i < entries; ++i) {
+                palette[i] = clut_colour(t0.cpsm, t0.cbp, base + i, tx);
+            }
+        }
+        std::vector<std::uint32_t> texels(static_cast<std::size_t>(w) * h, 0);
+        std::uint64_t hash = 1469598103934665603ull;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                const std::uint32_t v = mem.get(t0.psm, Memory::nibble(t0.psm, x, y, t0.tbp0, t0.tbw));
+                std::uint32_t colour;
+                if (indexed) {
+                    colour = palette[v & (pixel_bits(t0.psm) == 4 ? 0xF : 0xFF)];
+                } else if (t0.psm == gs::kPsmct24) {
+                    colour = (v & 0xFFFFFF)
+                             | (tx.aem && (v & 0xFFFFFF) == 0 ? 0u : std::uint32_t{tx.ta0} << 24);
+                } else if (pixel_bits(t0.psm) == 16) {
+                    colour = renderer::ct16_to_rgba(static_cast<std::uint16_t>(v), tx);
+                } else {
+                    colour = v;
+                }
+                // The chip's alpha (0x80 opaque) doubled for the backends.
+                const std::uint32_t a = std::min<std::uint32_t>((colour >> 24) * 2, 255);
+                const std::uint32_t out_texel = (colour & 0xFFFFFF) | (a << 24);
+                texels[static_cast<std::size_t>(y) * w + x] = out_texel;
+                hash = (hash ^ out_texel) * 1099511628211ull;
+            }
+        }
+        const std::uint32_t first = c->first, last = c->last, cf = c->clut_first, cl = c->clut_last;
+        const bool hc = c->has_clut;
+        c = &version_for(key, hash, texels, w, h);
+        c->first = first;
+        c->last = last;
+        c->clut_first = cf;
+        c->clut_last = cl;
+        c->has_clut = hc;
+        c->made_at = mem.gen;
+        c->last_used = frame_no;
+        return c;
+    }
+
+    // ---- Drawing ----
+
+    Context& context() { return ctx[(prim >> 9) & 1]; }
+
+    bool prim_attr(int bit) const {
+        // PRMODECONT.AC = 1: attributes from PRIM; else from PRMODE.
+        const u64 src = (prmodecont & 1) ? prim : prmode;
+        return ((src >> bit) & 1) != 0;
+    }
+
+    DrawState state_now(bool& skip) {
+        Context& cx = context();
+        DrawState st;
+        skip = false;
+        const auto fr = gs::Frame::decode(cx.frame);
+        const auto sc = gs::Scissor::decode(cx.scissor);
+        const auto te = gs::Test::decode(cx.test);
+        const auto zb = gs::Zbuf::decode(cx.zbuf);
+
+        // A narrow target is an off-screen picture (the menu's panels): drawn into a target of
+        // its own, which a later texture at its address samples.
+        target_now = 0;
+        if (fr.fbw * 64 < static_cast<std::uint32_t>(out->width)) {
+            ++out->stats.offscreen;
+            target_now = fr.fbp + 1;
+            bool listed = false;
+            for (const Target& tg : out->targets) {
+                listed = listed || tg.fbp == fr.fbp;
+            }
+            if (!listed) {
+                out->targets.push_back(Target{fr.fbp, static_cast<int>(std::max<std::uint32_t>(fr.fbw, 1) * 64), kTargetHeight});
+            }
+            if (std::find(offscreen_pages.begin(), offscreen_pages.end(), fr.fbp) == offscreen_pages.end()) {
+                offscreen_pages.push_back(fr.fbp);
+            }
+        } else if (std::find(screen_pages.begin(), screen_pages.end(), fr.fbp) == screen_pages.end()) {
+            screen_pages.push_back(fr.fbp);
+        }
+        uscale = vscale = 1.0f;
+
+        st.sx0 = static_cast<std::uint16_t>(sc.x0);
+        st.sx1 = static_cast<std::uint16_t>(sc.x1);
+        st.sy0 = static_cast<std::uint16_t>(sc.y0);
+        st.sy1 = static_cast<std::uint16_t>(sc.y1);
+        st.fbmsk = fr.fbmsk;
+
+        if (prim_attr(4)) {  // TME
+            const auto t0 = gs::Tex0::decode(cx.tex0);
+            // Sampling an off-screen target drawn this frame: its picture.
+            bool sampled_target = false;
+            for (const Target& tg : out->targets) {
+                if (t0.tbp0 == tg.fbp * 32 && (t0.psm == gs::kPsmct32 || t0.psm == gs::kPsmct24)) {
+                    st.texture = kTargetTexture | tg.fbp;
+                    uscale = static_cast<float>(1 << std::min<std::uint32_t>(t0.tw, 10)) / static_cast<float>(tg.width);
+                    vscale = static_cast<float>(1 << std::min<std::uint32_t>(t0.th, 10)) / static_cast<float>(tg.height);
+                    sampled_target = true;
+                }
+            }
+            if (!sampled_target) {
+                // Sampling a full-width frame buffer (the copy of the draw buffer into the display,
+                // full-screen distortions): left out.
+                for (std::uint32_t p : screen_pages) {
+                    if (t0.tbp0 >= p * 32 && t0.tbp0 < p * 32 + 32 * 112) {
+                        ++out->stats.frame_copies;
+                        skip = true;
+                        return st;
+                    }
+                }
+                const CachedTexture* c = texture_for(cx.tex0);
+                st.texture = c->id;
+            }
+            st.tcc = t0.tcc;
+            st.tfx = static_cast<std::uint8_t>(t0.tfx);
+            st.linear = gs::Tex1::decode(cx.tex1).mmag;
+            const auto cl = gs::Clamp::decode(cx.clamp);
+            st.clamp_u = static_cast<int>(cl.wms) == 1 || static_cast<int>(cl.wms) == 2;
+            st.clamp_v = static_cast<int>(cl.wmt) == 1 || static_cast<int>(cl.wmt) == 2;
+        }
+        if (prim_attr(6)) {  // ABE
+            const auto al = gs::Alpha::decode(cx.alpha);
+            st.blend = true;
+            st.a = al.a;
+            st.b = al.b;
+            st.c = al.c;
+            st.d = al.d;
+            st.fix = al.fix;
+        }
+        if (te.ate) {
+            const auto atst = static_cast<std::uint8_t>(te.atst);
+            const auto afail = static_cast<int>(te.afail);
+            // Only a failed pixel that writes nothing (KEEP) or only depth drops its colour.
+            if (atst != 1 && (afail == 0 || afail == 2)) {
+                st.alpha_test = true;
+                st.atst = atst;
+                st.aref = te.aref;
+            }
+        }
+        if (te.zte) {
+            st.ztst = static_cast<std::uint8_t>(te.ztst);
+            st.depth_test = st.ztst != 1;
+            st.depth_write = !zb.zmsk;
+        }
+        return st;
+    }
+
+    float depth_of(std::uint32_t z) {
+        const auto zb = gs::Zbuf::decode(context().zbuf);
+        switch (zb.psm & 0xF) {
+            case 0:
+                return static_cast<float>(static_cast<double>(z) / 4294967295.0);
+            case 1:
+                return static_cast<float>(z & 0xFFFFFF) / 16777215.0f;
+            default:
+                return static_cast<float>(z & 0xFFFF) / 65535.0f;
+        }
+    }
+
+    Vertex make_vertex(const Queued& qv) {
+        Context& cx = context();
+        const auto off = gs::Xyoffset::decode(cx.xyoffset);
+        const auto t0 = gs::Tex0::decode(cx.tex0);
+        Vertex v;
+        v.x = (static_cast<float>(qv.x) - static_cast<float>(off.ofx)) / 16.0f;
+        v.y = (static_cast<float>(qv.y) - static_cast<float>(off.ofy)) / 16.0f;
+        v.z = depth_of(qv.z);
+        v.rgba = qv.rgba;
+        const float tw = static_cast<float>(1 << std::min<std::uint32_t>(t0.tw, 10));
+        const float th = static_cast<float>(1 << std::min<std::uint32_t>(t0.th, 10));
+        if (prim_attr(8)) {  // FST: texel coordinates
+            v.u = static_cast<float>(qv.u) / 16.0f / tw;
+            v.v = static_cast<float>(qv.v) / 16.0f / th;
+            v.q = 1.0f;
+        } else {
+            const float qq = qv.q != 0.0f ? qv.q : 1.0f;
+            v.u = qv.s / qq;
+            v.v = qv.t / qq;
+            v.q = qq;
+        }
+        v.u *= uscale;
+        v.v *= vscale;
+        return v;
+    }
+
+    void emit(const DrawState& st, bool lines, const Vertex* v, int n) {
+        Frame& f = *out;
+        if (f.draws.empty() || !(f.draws.back().state == st) || f.draws.back().lines != lines
+            || f.draws.back().target != target_now) {
+            Draw d;
+            d.target = target_now;
+            d.state = st;
+            d.lines = lines;
+            d.first = static_cast<std::uint32_t>(f.vertices.size());
+            f.draws.push_back(d);
+        }
+        f.vertices.insert(f.vertices.end(), v, v + n);
+        f.draws.back().count += static_cast<std::uint32_t>(n);
+    }
+
+    void draw_primitive(int type) {
+        bool skip = false;
+        const DrawState st = state_now(skip);
+        ++out->stats.primitives;
+        if (skip) {
+            return;
+        }
+        const bool gouraud = prim_attr(3);
+        Vertex v[3];
+        const int n = type == 6 || type == 1 || type == 2 ? 2 : type == 0 ? 1 : 3;
+        for (int i = 0; i < n; ++i) {
+            v[i] = make_vertex(queue[i]);
+        }
+        // Flat shading: the last vertex's colour.
+        if (!gouraud) {
+            for (int i = 0; i < n; ++i) {
+                v[i].rgba = v[n - 1].rgba;
+            }
+        }
+        switch (type) {
+            case 0: {  // point: a one-pixel square
+                Vertex a = v[0], b = v[0];
+                b.x += 1.0f;
+                b.y += 1.0f;
+                emit_sprite(st, a, b);
+                break;
+            }
+            case 1:
+            case 2:
+                emit(st, true, v, 2);
+                break;
+            case 3:
+            case 4:
+            case 5:
+                emit(st, false, v, 3);
+                break;
+            case 6:
+                emit_sprite(st, v[0], v[1]);
+                break;
+            default:
+                break;
+        }
+    }
+
+    void emit_sprite(const DrawState& st, Vertex a, Vertex b) {
+        // A sprite takes its colour, depth and Q from its second vertex.
+        a.rgba = b.rgba;
+        a.z = b.z;
+        Vertex c = a, d = a;
+        c.x = b.x;
+        c.u = b.u;
+        d.y = b.y;
+        d.v = b.v;
+        const Vertex tri[6] = {a, c, d, c, b, d};
+        emit(st, false, tri, 6);
+    }
+
+    // A vertex write: XYZ2/XYZF2 (kick) or XYZ3/XYZF3 (no kick).
+    void vertex(std::uint32_t x, std::uint32_t y, std::uint32_t z, bool kick) {
+        const int type = static_cast<int>(prim & 7);
+        const int need = type == 0 ? 1 : (type == 1 || type == 2 || type == 6) ? 2 : type == 7 ? 99 : 3;
+        Queued qv{x, y, z, rgba, s, t, q, uv_u, uv_v};
+        if (queued < 3) {
+            queue[queued++] = qv;
+        }
+        if (queued < need) {
+            return;
+        }
+        if (kick) {
+            draw_primitive(type);
+        }
+        // What the queue keeps for the next primitive.
+        switch (type) {
+            case 2:  // line strip: the last vertex starts the next line
+                queue[0] = queue[1];
+                queued = 1;
+                break;
+            case 4:  // triangle strip: the last two
+                queue[0] = queue[1];
+                queue[1] = queue[2];
+                queued = 2;
+                break;
+            case 5:  // fan: the first and the last
+                queue[1] = queue[2];
+                queued = 2;
+                break;
+            default:
+                queued = 0;
+                break;
+        }
+    }
+
+    // ---- Registers ----
+
+    void write_register(std::uint8_t reg, u64 v) {
+        switch (reg) {
+            case gs::kPrim:
+                prim = v & 0x7FF;
+                queued = 0;
+                break;
+            case gs::kRgbaq:
+                rgba = static_cast<std::uint32_t>(v);
+                std::memcpy(&q, reinterpret_cast<const char*>(&v) + 4, 4);
+                break;
+            case gs::kSt: {
+                const std::uint32_t lo = static_cast<std::uint32_t>(v), hi = static_cast<std::uint32_t>(v >> 32);
+                std::memcpy(&s, &lo, 4);
+                std::memcpy(&t, &hi, 4);
+                break;
+            }
+            case gs::kUv:
+                uv_u = gs::bits(v, 0, 14);
+                uv_v = gs::bits(v, 16, 14);
+                break;
+            case gs::kXyzf2:
+            case gs::kXyzf3:
+                fog = gs::bits(v, 56, 8);
+                vertex(gs::bits(v, 0, 16), gs::bits(v, 16, 16), gs::bits(v, 32, 24), reg == gs::kXyzf2);
+                break;
+            case gs::kXyz2:
+            case gs::kXyz3:
+                vertex(gs::bits(v, 0, 16), gs::bits(v, 16, 16), static_cast<std::uint32_t>(v >> 32),
+                       reg == gs::kXyz2);
+                break;
+            case gs::kTex0_1:
+            case gs::kTex0_2:
+                ctx[reg - gs::kTex0_1].tex0 = v;
+                break;
+            case gs::kClamp1:
+            case gs::kClamp2:
+                ctx[reg - gs::kClamp1].clamp = v;
+                break;
+            case gs::kFog:
+                fog = gs::bits(v, 56, 8);
+                break;
+            case gs::kTex1_1:
+            case gs::kTex1_2:
+                ctx[reg - gs::kTex1_1].tex1 = v;
+                break;
+            case gs::kXyoffset1:
+            case gs::kXyoffset2:
+                ctx[reg - gs::kXyoffset1].xyoffset = v;
+                break;
+            case gs::kPrmodecont:
+                prmodecont = v;
+                break;
+            case gs::kPrmode:
+                prmode = v;
+                break;
+            case gs::kTexclut:
+                texclut = v;
+                break;
+            case gs::kTexa:
+                texa = v;
+                break;
+            case gs::kFogcol:
+                fogcol = v;
+                break;
+            case gs::kScissor1:
+            case gs::kScissor2:
+                ctx[reg - gs::kScissor1].scissor = v;
+                break;
+            case gs::kAlpha1:
+            case gs::kAlpha2:
+                ctx[reg - gs::kAlpha1].alpha = v;
+                break;
+            case gs::kTest1:
+            case gs::kTest2:
+                ctx[reg - gs::kTest1].test = v;
+                break;
+            case gs::kFrame1:
+            case gs::kFrame2:
+                ctx[reg - gs::kFrame1].frame = v;
+                break;
+            case gs::kZbuf1:
+            case gs::kZbuf2:
+                ctx[reg - gs::kZbuf1].zbuf = v;
+                break;
+            case gs::kBitbltbuf:
+                bitbltbuf = v;
+                break;
+            case gs::kTrxpos:
+                trxpos = v;
+                break;
+            case gs::kTrxreg:
+                trxreg = v;
+                break;
+            case gs::kTrxdir: {
+                const std::uint32_t dir = gs::bits(v, 0, 2);
+                if (dir == 0) {
+                    const auto b = gs::Bitbltbuf::decode(bitbltbuf);
+                    const auto p = gs::Trxpos::decode(trxpos);
+                    const auto r = gs::Trxreg::decode(trxreg);
+                    start_transfer(b.dbp, b.dbw, b.dpsm, static_cast<int>(p.dsax),
+                                   static_cast<int>(p.dsay), static_cast<int>(r.rrw),
+                                   static_cast<int>(r.rrh));
+                } else if (dir == 2) {
+                    copy_local();
+                }
+                break;
+            }
+            default:
+                break;  // the port's markers and registers that change nothing drawn here
+        }
+    }
+
+    // A PACKED register descriptor's qword.
+    void packed(std::uint8_t desc, const std::uint32_t* w) {
+        const u64 lo = w[0] | (u64{w[1]} << 32);
+        const u64 hi = w[2] | (u64{w[3]} << 32);
+        switch (desc) {
+            case 0x0:
+                write_register(gs::kPrim, lo & 0x7FF);
+                break;
+            case 0x1:  // RGBAQ: one byte per word; Q from the last ST
+                rgba = (w[0] & 0xFF) | ((w[1] & 0xFF) << 8) | ((w[2] & 0xFF) << 16) | ((w[3] & 0xFF) << 24);
+                q = pending_q;
+                break;
+            case 0x2:  // ST, and Q for the next RGBAQ
+                std::memcpy(&s, &w[0], 4);
+                std::memcpy(&t, &w[1], 4);
+                std::memcpy(&pending_q, &w[2], 4);
+                break;
+            case 0x3:
+                uv_u = w[0] & 0x3FFF;
+                uv_v = w[1] & 0x3FFF;
+                break;
+            case 0x4:  // XYZF2: Z 24 bits at bit 4 of the third word, F at bit 4 of the fourth
+            case 0xC: {
+                const bool adc = ((hi >> 47) & 1) != 0;
+                fog = (w[3] >> 4) & 0xFF;
+                vertex(w[0] & 0xFFFF, w[1] & 0xFFFF, (w[2] >> 4) & 0xFFFFFF, desc == 0x4 && !adc);
+                break;
+            }
+            case 0x5:
+            case 0xD: {
+                const bool adc = ((hi >> 47) & 1) != 0;
+                vertex(w[0] & 0xFFFF, w[1] & 0xFFFF, w[2], desc == 0x5 && !adc);
+                break;
+            }
+            case 0xA:
+                fog = (w[3] >> 4) & 0xFF;
+                break;
+            case 0xE:
+                write_register(static_cast<std::uint8_t>(hi & 0xFF), lo);
+                break;
+            case 0xF:
+                break;
+            default:  // TEX0, CLAMP: their register's value as it is
+                write_register(desc == 0x6 ? gs::kTex0_1 : desc == 0x7 ? gs::kTex0_2
+                               : desc == 0x8 ? gs::kClamp1 : gs::kClamp2,
+                               lo);
+                break;
+        }
+    }
+
+    // A frame's GIF data (all its DIRECTs, in order): tags and their data.
+    struct Gif {
+        int mode = -1;             // the current tag's format, -1 between tags
+        std::uint32_t loops = 0, nreg = 0, reg = 0;
+        u64 regs = 0;
+        u64 reglist_pending = 0;  // REGLIST's second register of a qword
+    } gif;
+
+    void gif_qword(const std::uint32_t* w) {
+        ++out->stats.gif_qwords;
+        if (gif.mode < 0 || gif.loops == 0) {
+            // A tag.
+            const u64 lo = w[0] | (u64{w[1]} << 32);
+            const u64 hi = w[2] | (u64{w[3]} << 32);
+            gif.loops = static_cast<std::uint32_t>(lo & 0x7FFF);
+            const bool pre = ((lo >> 46) & 1) != 0;
+            const std::uint32_t pr = static_cast<std::uint32_t>((lo >> 47) & 0x7FF);
+            gif.mode = static_cast<int>((lo >> 58) & 3);
+            gif.nreg = static_cast<std::uint32_t>((lo >> 60) & 0xF);
+            if (gif.nreg == 0) {
+                gif.nreg = 16;
+            }
+            gif.regs = hi;
+            gif.reg = 0;
+            if (pre && gif.mode == 0) {
+                write_register(gs::kPrim, pr);
+            }
+            if (gif.mode == 2 || gif.mode == 3) {
+                ++out->stats.uploads;
+            }
+            if (gif.loops == 0) {
+                gif.mode = -1;
+            }
+            return;
+        }
+        switch (gif.mode) {
+            case 0: {  // PACKED: one register a qword
+                packed(static_cast<std::uint8_t>((gif.regs >> (4 * gif.reg)) & 0xF), w);
+                if (++gif.reg == gif.nreg) {
+                    gif.reg = 0;
+                    if (--gif.loops == 0) {
+                        gif.mode = -1;
+                    }
+                }
+                break;
+            }
+            case 1: {  // REGLIST: two registers a qword, values as the registers hold them
+                for (int half = 0; half < 2 && gif.loops > 0; ++half) {
+                    const u64 v = w[half * 2] | (u64{w[half * 2 + 1]} << 32);
+                    const auto d = static_cast<std::uint8_t>((gif.regs >> (4 * gif.reg)) & 0xF);
+                    if (d != 0xE && d != 0xF) {
+                        write_register(d == 0x6 ? gs::kTex0_1 : d == 0x7 ? gs::kTex0_2
+                                       : d == 0x8 ? gs::kClamp1 : d == 0x9 ? gs::kClamp2 : d, v);
+                    }
+                    if (++gif.reg == gif.nreg) {
+                        gif.reg = 0;
+                        --gif.loops;
+                    }
+                }
+                if (gif.loops == 0) {
+                    gif.mode = -1;  // an odd count's last half qword is padding
+                }
+                break;
+            }
+            default: {  // IMAGE
+                write_pixels(reinterpret_cast<const std::uint8_t*>(w), 16);
+                if (--gif.loops == 0) {
+                    gif.mode = -1;
+                }
+                break;
+            }
+        }
+    }
+
+    // ---- The DMA chain and VIF codes ----
+
+    // Words of the VIF stream with their addresses (DIRECT data starts at a qword boundary of
+    // memory; a DMA tag adds its upper two words to the stream).
+    std::vector<std::uint32_t> words;
+    std::vector<std::uint32_t> addrs;
+
+    void walk_chain(const std::uint8_t* ram, std::uint32_t size, std::uint32_t tag) {
+        words.clear();
+        addrs.clear();
+        const std::uint32_t mask = size - 1;  // a power of two
+        auto ra = [&](std::uint32_t a) { return a & mask & ~0xFu; };
+        auto data = [&](std::uint32_t at, std::uint32_t q) {
+            at = ra(at);
+            for (std::uint32_t k = 0; k < q * 4; ++k) {
+                const std::uint32_t a = (at + 4 * k) & mask;
+                std::uint32_t v;
+                std::memcpy(&v, ram + a, 4);
+                words.push_back(v);
+                addrs.push_back(a);
+            }
+        };
+        std::uint32_t addr = ra(tag);
+        std::vector<std::uint32_t> stack;
+        for (int n = 0; n < 100000; ++n) {
+            std::uint32_t lo, hi;
+            std::memcpy(&lo, ram + addr, 4);
+            std::memcpy(&hi, ram + addr + 4, 4);
+            const std::uint32_t qwc = lo & 0xFFFF;
+            const std::uint32_t id = (lo >> 28) & 7;
+            const std::uint32_t a = hi & 0x7FFFFFFF;
+            if ((hi >> 31) != 0) {  // scratchpad data: not in main RAM
+                out->stats.chain_broken = true;
+                return;
+            }
+            for (std::uint32_t k = 2; k < 4; ++k) {
+                std::uint32_t v;
+                std::memcpy(&v, ram + addr + 4 * k, 4);
+                words.push_back(v);
+                addrs.push_back(addr + 4 * k);
+            }
+            const std::uint32_t next = (addr + 16) & mask;
+            switch (id) {
+                case 0:  // refe
+                    data(a, qwc);
+                    return;
+                case 1:  // cnt
+                    data(next, qwc);
+                    addr = ra(next + qwc * 16);
+                    break;
+                case 2:  // next
+                    data(next, qwc);
+                    addr = ra(a);
+                    break;
+                case 3:  // ref
+                case 4:  // refs
+                    data(a, qwc);
+                    addr = next;
+                    break;
+                case 5:  // call
+                    data(next, qwc);
+                    if (stack.size() >= 2) {
+                        out->stats.chain_broken = true;
+                        return;
+                    }
+                    stack.push_back(ra(next + qwc * 16));
+                    addr = ra(a);
+                    break;
+                case 6:  // ret
+                    data(next, qwc);
+                    if (stack.empty()) {
+                        return;
+                    }
+                    addr = stack.back();
+                    stack.pop_back();
+                    break;
+                default:  // end
+                    data(next, qwc);
+                    return;
+            }
+        }
+        out->stats.chain_broken = true;
+    }
+
+    void run_vif() {
+        std::size_t i = 0;
+        std::uint32_t cl = 1, wl = 1;
+        const std::size_t n = words.size();
+        while (i < n) {
+            const std::uint32_t w = words[i++];
+            const std::uint32_t cmd = (w >> 24) & 0x7F;
+            const std::uint32_t num = (w >> 16) & 0xFF;
+            const std::uint32_t imm = w & 0xFFFF;
+            if (cmd >= 0x60) {  // UNPACK: data for VU1, sized by the write cycle
+                const std::uint32_t vn = (cmd >> 2) & 3, vl = cmd & 3;
+                const std::uint32_t count = num == 0 ? 256 : num;
+                const std::uint32_t read = wl <= cl ? count : cl * (count / wl) + std::min(count % wl, cl);
+                const std::uint32_t bits = (32u >> vl) * (vn + 1) * read;
+                i += (bits + 31) / 32;
+                continue;
+            }
+            switch (cmd) {
+                case 0x01:
+                    cl = imm & 0xFF;
+                    wl = (imm >> 8) & 0xFF;
+                    break;
+                case 0x14:
+                case 0x15:
+                case 0x17:
+                    ++out->stats.vu_calls;
+                    break;
+                case 0x20:
+                    i += 1;
+                    break;
+                case 0x30:
+                case 0x31:
+                    i += 4;
+                    break;
+                case 0x4A:
+                    while (i < n && (addrs[i] & 7) != 0) {
+                        ++i;
+                    }
+                    i += static_cast<std::size_t>(num == 0 ? 256 : num) * 2;
+                    break;
+                case 0x50:
+                case 0x51: {
+                    std::uint32_t qw = imm == 0 ? 65536 : imm;
+                    while (i < n && (addrs[i] & 15) != 0) {
+                        ++i;
+                    }
+                    while (qw-- > 0 && i + 4 <= n) {
+                        gif_qword(&words[i]);
+                        i += 4;
+                    }
+                    break;
+                }
+                default:
+                    break;  // NOP, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, flushes
+            }
+        }
+    }
+};
+
+Translator::Translator() : m(std::make_unique<Impl>()) {}
+Translator::~Translator() = default;
+
+void Translator::upload(std::uint32_t bp, std::uint32_t bw, std::uint8_t psm, int x, int y, int w,
+                        int h, const std::uint8_t* pixels) {
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    Transfer saved = m->trx;
+    m->start_transfer(bp, bw, psm, x, y, w, h);
+    const int bits = pixel_bits(psm);
+    m->write_pixels(pixels, (static_cast<std::size_t>(w) * h * bits + 7) / 8);
+    m->trx = saved;
+}
+
+void Translator::picture(std::uint32_t bp, int w, int h, const std::uint8_t* rgba) {
+    Impl::Picture p;
+    p.w = w;
+    p.h = h;
+    p.rgba.resize(static_cast<std::size_t>(w) * h);
+    std::memcpy(p.rgba.data(), rgba, p.rgba.size() * 4);
+    p.version = ++m->picture_version;
+    m->pictures[bp] = std::move(p);
+}
+
+void Translator::forget(std::uint32_t bp) {
+    m->pictures.erase(bp);
+}
+
+void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out) {
+    out.vertices.clear();
+    out.draws.clear();
+    out.targets.clear();
+    out.stats = FrameStats{};
+    ++m->frame_no;
+    if ((m->frame_no & 63) == 0) {
+        m->evict();
+    }
+    m->out = &out;
+    m->gif = Impl::Gif{};
+    m->queued = 0;
+    m->walk_chain(ram, ram_size, tag);
+    m->run_vif();
+    m->out = nullptr;
+}
+
+const Texture* Translator::texture(std::uint32_t id) const {
+    auto it = m->store.find(id);
+    return it == m->store.end() ? nullptr : &it->second.tex;
+}
+
+std::size_t Translator::texture_count() const {
+    return m->store.size();
+}
+
+std::vector<std::uint32_t> Translator::take_evicted() {
+    std::vector<std::uint32_t> out;
+    out.swap(m->evicted);
+    return out;
+}
+
+}  // namespace openrac::gsview

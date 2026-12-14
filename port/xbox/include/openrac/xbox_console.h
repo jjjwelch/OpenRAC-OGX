@@ -18,6 +18,8 @@ __attribute__((noreturn)) void openrac_xbox_console_hold(const char* why);
 
 /* The game's progress for the status line: frames run, and the loaded level (-1: the menus). */
 void openrac_xbox_console_status(unsigned long frame, int level);
+/* Turns the log over the game's picture on or off (both thumbsticks clicked, pad_xbox.c). */
+void openrac_xbox_console_toggle(void);
 
 /* The sampling profiler (sampler.c): started on the game's thread, reported when frames stop. */
 void openrac_xbox_sampler_start(void);

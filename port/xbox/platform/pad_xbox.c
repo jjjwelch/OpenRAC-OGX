@@ -17,6 +17,7 @@
 #include <xtl.h>
 
 #include "openrac/xbox_pad.h"
+#include "openrac/xbox_console.h"
 
 #define PORTS 4
 
@@ -66,6 +67,14 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
     g = &s.Gamepad;
 
 #define PRESSED(i) (g->bAnalogButtons[i] > 0x50)
+    /* Both thumbsticks clicked together turn the log over the picture on or off. */
+    {
+        static int both_before;
+        const int both = (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) && (g->wButtons & XINPUT_GAMEPAD_RIGHT_THUMB);
+        if (both && !both_before)
+            openrac_xbox_console_toggle();
+        both_before = both;
+    }
     if (g->wButtons & XINPUT_GAMEPAD_BACK) held |= 1u << 0;        /* Select */
     if (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) held |= 1u << 1;  /* L3 */
     if (g->wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) held |= 1u << 2; /* R3 */

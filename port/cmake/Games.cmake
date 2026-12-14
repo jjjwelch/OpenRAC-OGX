@@ -567,6 +567,17 @@ function(openrac_add_game config)
     target_sources(${target} PRIVATE "${OPENRAC_GAME_DIR}/common/fixes.cpp" "${fixes_cpp}"
                                      ${program_sources} "${OPENRAC_GAME_DIR}/common/lib/kernel.c")
     target_include_directories(${target} PRIVATE "${OPENRAC_GAME_DIR}/common")
+    # The Xbox port's picture (xbox/gfx), in a 32-bit test build that stands in for the Xbox: the
+    # game's GS packets translated, frames written through a software rasteriser
+    # (OPENRAC_GSVIEW_DUMP).
+    if(OPENRAC_GS_VIEW)
+      target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_view.cpp"
+                                       "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_hooks.cpp"
+                                       "${PROJECT_SOURCE_DIR}/xbox/gfx/gs_soft.cpp"
+                                       "${PROJECT_SOURCE_DIR}/renderer/textures/texture.cpp")
+      target_compile_definitions(${target} PRIVATE OPENRAC_GS_VIEW=1)
+      target_include_directories(${target} PRIVATE "${PROJECT_SOURCE_DIR}")
+    endif()
     if(MINGW)
       target_link_libraries(${target} PRIVATE winmm)
     endif()
