@@ -46,7 +46,7 @@ struct SectorRun {
     u32 first = 0;               // first sector of the run
     u32 sectors = 0;             // length in sectors
     u64 bytes = 0;               // bytes the file holds; the rest of the run reads as zeros
-    std::filesystem::path file;  // the file, under the map's folder
+    std::filesystem::path file;  // the file, relative to the map's folder (SectorMap::file_of)
 };
 
 // A set-up's sector map, read: the runs and a few of their files kept open. Move-only. Reads take
@@ -62,6 +62,10 @@ public:
 
     // Returns the runs, in sector order.
     const std::vector<SectorRun>& runs() const { return m_runs; }
+
+    // The file of `run`: its path under the map's folder. Runs keep only the relative part, since a
+    // disc has thousands (some 7,000 for R&C) and the folder repeated in each cost megabytes.
+    std::filesystem::path file_of(const SectorRun& run) const { return m_folder / run.file; }
 
     // The sectors the runs cover, from 0.
     u32 sector_count() const { return m_sectors; }
@@ -91,7 +95,8 @@ private:
     // bytes, then zeros. Throws IoError when the file cannot be opened or is short.
     void read_run(std::size_t run, u64 at, std::span<u8> dst) const;
 
-    std::vector<SectorRun> m_runs;  // The runs, in sector order.
+    std::filesystem::path m_folder;  // The folder the runs' files are in.
+    std::vector<SectorRun> m_runs;   // The runs, in sector order.
     u32 m_sectors = 0;              // The sectors they cover.
 
     // Guards `m_open` and the files in it. On the heap so the map can move.

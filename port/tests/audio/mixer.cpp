@@ -49,14 +49,15 @@ bool near(double a, double b, double tolerance) {
 constexpr std::uint16_t kAdsr1 = 0x000f;
 constexpr std::uint16_t kAdsr2 = 0x1fc0;
 
-// Checks that a sample decodes to frames in range, keeps its loop, and refuses bad data.
+// Checks that a sample decodes to audible frames, keeps its loop, and refuses bad data.
 void samples_decode_once() {
     const auto adpcm = sine(std::size_t{28} * 20, 56.0, false);
     const PcmData one = decode_sample(adpcm, 0);
 
     CHECK(one && one->frames.size() == std::size_t{28} * 20 && !one->looped);
-    CHECK(std::all_of(one->frames.begin(), one->frames.end(), [](float v) {
-        return std::abs(v) <= 1.0f;
+    // 16-bit samples are in range by their type: the sine must come out, not silence.
+    CHECK(std::any_of(one->frames.begin(), one->frames.end(), [](std::int16_t v) {
+        return std::abs(static_cast<int>(v)) > 1000;
     }));
     const PcmData loop = decode_sample(sine(std::size_t{28} * 4, 28.0, true), 0);
 

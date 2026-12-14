@@ -209,7 +209,7 @@ void test_a_map_with_crlf_comments_and_blank_lines_loads() {
     const SectorMap map = SectorMap::load(root);
 
     CHECK(map.sector_count() == 3);
-    CHECK(map.runs().size() == 2 && map.runs()[1].file == root / "b.bin");
+    CHECK(map.runs().size() == 2 && map.runs()[1].file == "b.bin" && map.file_of(map.runs()[1]) == root / "b.bin");
     std::error_code ignored;
 
     fs::remove_all(root, ignored);

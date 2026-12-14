@@ -50,15 +50,9 @@ PcmData decode_sample(std::span<const std::uint8_t> adpcm, std::size_t offset) {
     // Sample data the decoder refuses (an AssetError) gives no sample, nullptr.
     try {
         const assets::SampleExtent extent = assets::sample_extent(adpcm, offset);
-        const std::vector<std::int16_t> pcm = assets::decode_extent(adpcm, extent);
         auto out = std::make_shared<PcmSample>();
 
-        out->frames.reserve(pcm.size());
-
-        // Each sample to -1..1.
-        for (const std::int16_t s : pcm) {
-            out->frames.push_back(static_cast<float>(s) / 32768.0f);
-        }
+        out->frames = assets::decode_extent(adpcm, extent);
 
         out->looped = extent.looped;
         out->loop_start = extent.loop_start.value_or(0) * assets::kAdpcmFrameSamples;
@@ -217,7 +211,7 @@ void Voice::set_speed(float speed) {
 }
 
 float Voice::at(std::ptrdiff_t i) const {
-    const std::vector<float>& f = m_sample->frames;
+    const std::vector<std::int16_t>& f = m_sample->frames;
     const auto n = static_cast<std::ptrdiff_t>(f.size());
 
     // Before the first frame there was nothing.
@@ -237,7 +231,7 @@ float Voice::at(std::ptrdiff_t i) const {
         i = start + (i - n) % std::max<std::ptrdiff_t>(n - start, 1);
     }
 
-    return f[static_cast<std::size_t>(i)];
+    return static_cast<float>(f[static_cast<std::size_t>(i)]) / 32768.0f;
 }
 
 std::array<float, 2> Voice::run() {

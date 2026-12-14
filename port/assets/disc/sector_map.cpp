@@ -56,10 +56,10 @@ private:
 };
 
 // Reads the run on line `number_of_line` of the map at `path`, its text `text`, which must start
-// at sector `next`; its file is under `folder`. Throws IoError when the line is not such a run.
+// at sector `next`; its file is relative to the map's folder. Throws IoError when the line is not
+// such a run.
 SectorRun parse_run(
     std::string_view text,
-    const std::filesystem::path& folder,
     const std::filesystem::path& path,
     std::size_t number_of_line,
     u64 next
@@ -89,7 +89,7 @@ SectorRun parse_run(
         );
     }
 
-    run.file = folder / relative;
+    run.file = relative;
 
     return run;
 }
@@ -112,6 +112,7 @@ SectorMap SectorMap::load(const std::filesystem::path& folder) {
     }
 
     SectorMap map;
+    map.m_folder = folder;
     std::string line;
     std::size_t number_of_line = 0;
     u64 next = 0;
@@ -140,7 +141,7 @@ SectorMap SectorMap::load(const std::filesystem::path& folder) {
             continue;
         }
 
-        SectorRun run = parse_run(line, folder, path, number_of_line, next);
+        SectorRun run = parse_run(line, path, number_of_line, next);
 
         next = static_cast<u64>(run.first) + run.sectors;
 
@@ -193,11 +194,11 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
                 m_open.erase(m_open.begin());
             }
 
-            auto file = std::make_unique<std::ifstream>(r.file, std::ios::binary);
+            auto file = std::make_unique<std::ifstream>(file_of(r), std::ios::binary);
 
             // A file the map names but the folder lacks is an error, not zeros.
             if (!*file) {
-                throw IoError(std::format("cannot open {}", r.file.string()));
+                throw IoError(std::format("cannot open {}", file_of(r).string()));
             }
 
             m_open.push_back({run, std::move(file)});
@@ -215,7 +216,7 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
         if (!file || static_cast<u64>(file.gcount()) != from_file) {
             throw IoError(
                 std::format(
-                    "cannot read {:#x} bytes at {:#x} of {}", from_file, at, r.file.string()
+                    "cannot read {:#x} bytes at {:#x} of {}", from_file, at, file_of(r).string()
                 )
             );
         }

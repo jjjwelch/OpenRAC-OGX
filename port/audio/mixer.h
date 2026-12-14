@@ -36,7 +36,9 @@ inline constexpr int kOutputRate = 48000;
 // A tone's sample, decoded: mono, at the console's rate, -1..1. Playing reaches the end and stops,
 // or goes back to `loop_start` when it loops.
 struct PcmSample {
-    std::vector<float> frames;   // The samples, -1..1.
+    // The samples as decoded, 16-bit; read as -1..1 (value / 32768). Kept as integers, half the
+    // size of floats: a level's sound banks decode to some 6 MB this way.
+    std::vector<std::int16_t> frames;
     std::size_t loop_start = 0;  // The frame a loop goes back to.
     bool looped = false;         // True when the sample loops.
 };
