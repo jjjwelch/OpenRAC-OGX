@@ -21,14 +21,14 @@ What it keeps of the export, and how:
     load, a palette per instance indexed by each vertex's light slot) resolved per vertex into a
     colour stream of its own.
 
-Mobys (the characters and objects the game moves) are not in the file: their places are the
-running game's.
+  - moby classes: each class's mesh in its bind pose (the characters and objects the game moves;
+    their places are the running game's, read from its memory each frame), with its scale.
 
-The file, little-endian (version 1):
+The file, little-endian (version 2):
 
   header   "OXLV", u32 version, u32 level, u32 background (0xAARRGGBB),
-           then for textures, vertices, indices, meshes, submeshes, instances, colours: u32 count,
-           u32 offset (from the start of the file)
+           then for textures, vertices, indices, meshes, submeshes, instances, colours, moby
+           classes: u32 count, u32 offset (from the start of the file)
   texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4), u8 flags (1 clamp u,
            2 clamp v), u16 pad, u32 offset, u32 bytes
   vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
@@ -40,6 +40,7 @@ The file, little-endian (version 1):
            (column-major, game units, Z up), f32 centre x, y, z, radius (world), f32 draw
            distance (0 none), u32 first colour (0xFFFFFFFF: the mesh's own)
   colour   u32 (0xAARRGGBB), one per vertex of the instance's mesh, in its submeshes' order
+  class    u32 moby class, u32 mesh, f32 scale (the mesh drawn at the moby's matrix times it)
 """
 
 import argparse
@@ -51,7 +52,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-VERSION = 1
+VERSION = 2
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
 MAX_TEXTURE = 512
@@ -101,6 +102,7 @@ class Writer:
         self.colours = []
         self.colour_count = 0
         self.mesh_files = {}  # path -> (mesh index, slots per submesh vertex)
+        self.moby_classes = []  # (class, mesh, scale)
 
     def texture(self, glb, material):
         """The texture index a glTF material samples, -1 for none."""
@@ -179,7 +181,8 @@ class Writer:
         """A class's mesh file (all its meshes merged as one), once."""
         if rel not in self.mesh_files:
             glb = Glb(self.dir / rel)
-            meshes = glb.json["meshes"]
+            # A moby's chrome and glass pass (its "_metal" mesh) is a shine over the mesh, not drawn.
+            meshes = [m for m in glb.json["meshes"] if not m.get("name", "").endswith("_metal")]
             if len(meshes) == 1:
                 self.mesh_files[rel] = self.add_mesh(glb, meshes[0])
             else:
@@ -224,7 +227,7 @@ class Writer:
             indices += b"\0\0"
         colours = np.concatenate(self.colours).astype("<u4").tobytes() if self.colours else b""
 
-        header_size = 16 + 7 * 8
+        header_size = 16 + 8 * 8
         tex_table = header_size
         tex_size = 16 * len(textures)
         offset = tex_table + tex_size
@@ -241,14 +244,15 @@ class Writer:
         s_off = align(m_off + 24 * len(self.meshes))
         n_off = align(s_off + 20 * len(self.submeshes))
         c_off = align(n_off + 96 * len(self.instances))
-        end = c_off + len(colours)
+        k_off = align(c_off + len(colours))
+        end = k_off + 12 * len(self.moby_classes)
 
         buf = bytearray(end)
         struct.pack_into("<4sIII", buf, 0, b"OXLV", VERSION, level, background)
         for k, (count, off) in enumerate([
             (len(textures), tex_table), (self.vertex_count, v_off), (self.index_count, i_off),
             (len(self.meshes), m_off), (len(self.submeshes), s_off), (len(self.instances), n_off),
-            (self.colour_count, c_off),
+            (self.colour_count, c_off), (len(self.moby_classes), k_off),
         ]):
             struct.pack_into("<II", buf, 16 + 8 * k, count, off)
         for k, ((w, h, fmt, flags), blob, off) in enumerate(zip(textures, blobs, tex_data_offsets)):
@@ -264,6 +268,8 @@ class Writer:
             mesh, kind, matrix, cx, cy, cz, r, dd, first = n
             struct.pack_into("<IB3x16f4ffI", buf, n_off + 96 * k, mesh, kind, *matrix, cx, cy, cz, r, dd, first)
         buf[c_off : c_off + len(colours)] = colours
+        for k, (cls, mesh, scale) in enumerate(self.moby_classes):
+            struct.pack_into("<IIf", buf, k_off + 12 * k, cls, mesh, scale)
         out.write_bytes(bytes(buf))
         return end
 
@@ -307,6 +313,13 @@ def convert(level_dir, out_dir):
             colours = palette_colours(slots, inst["colours"]) if inst.get("colours") else None
             w.instance(mesh, kind, inst["matrix"], float(inst.get("draw_distance", 0) or 0), colours)
 
+    # The moby classes: their meshes in the bind pose, drawn where the running game puts them.
+    for cls, info in sorted(manifest["classes"].get("moby", {}).items(), key=lambda kv: int(kv[0])):
+        if not info.get("mesh") or not (level_dir / info["mesh"]).exists():
+            continue
+        mesh, _ = w.class_mesh(info["mesh"])
+        w.moby_classes.append((int(cls), mesh, float(info.get("scale", 1.0))))
+
     # The sky's shells, in drawing order.
     sky = manifest.get("sky") or {}
     if sky.get("mesh") and (level_dir / sky["mesh"]).exists():
@@ -322,7 +335,8 @@ def convert(level_dir, out_dir):
     size = w.write(out, level, background)
     print(
         f"level {level:02d}: {len(w.textures)} textures, {w.vertex_count} vertices, {w.index_count} indices, "
-        f"{len(w.meshes)} meshes, {len(w.instances)} instances, {w.colour_count} instance colours: "
+        f"{len(w.meshes)} meshes, {len(w.instances)} instances, {w.colour_count} instance colours, "
+        f"{len(w.moby_classes)} moby classes: "
         f"{out} ({size / 2**20:.1f} MB)"
     )
 

@@ -196,9 +196,20 @@ extern "C" void openrac_gsview_frame(
     g_world.level = openrac_game_loaded_overlay();
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
+    g_world.moby_count = 0;
     if (g_world.level >= 0 && s.frame.world_at >= 0) {
-        const Camera cam = read_camera(ram, ram_size, g_world.level);
+        static std::vector<MobyDraw> mobys;
+        const Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
         g_world.valid = cam.valid ? 1 : 0;
+        g_world.moby_count = 0;
+        for (const MobyDraw& m : mobys) {
+            if (g_world.moby_count == OPENRAC_GS_MOBYS) {
+                break;
+            }
+            openrac_gs_moby& o = g_world.mobys[g_world.moby_count++];
+            o.class_id = m.class_id;
+            std::memcpy(o.matrix, m.matrix, sizeof o.matrix);
+        }
         for (int i = 0; i < 3; ++i) {
             g_world.eye[i] = cam.eye[i];
             g_world.forward[i] = cam.forward[i];
@@ -222,8 +233,9 @@ extern "C" void openrac_gsview_frame(
                     std::snprintf(p, sizeof p, "%s/level_%02d.xlv", dir, lv);
                     s.level.load(p);
                 }
-                const Camera cam = read_camera(ram, ram_size, lv);
-                render_world_soft(s.level, cam, s.frame.width, s.frame.height, world);
+                std::vector<MobyDraw> mobys;
+                const Camera cam = read_camera(ram, ram_size, lv, &mobys);
+                render_world_soft(s.level, cam, s.frame.width, s.frame.height, world, &mobys);
                 under = &world;
                 openrac::log::info(
                     "world: level {} loaded {}, camera {} at {:.1f} {:.1f} {:.1f} looking {:.2f} {:.2f} {:.2f}",

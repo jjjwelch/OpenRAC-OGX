@@ -42,10 +42,17 @@ typedef struct openrac_gs_target {
 
 /* A frame's world: the level the game has loaded (-1 none), where in the frame's draws it goes
  * (-1: the frame has none), and the game's camera. */
+#define OPENRAC_GS_MOBYS 384
+typedef struct openrac_gs_moby {
+    int32_t class_id;
+    float matrix[16]; /* column-major, game units, its scale included */
+} openrac_gs_moby;
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
     float eye[3], forward[3], left[3], up[3];
     float tan_x, tan_y;
+    uint32_t moby_count; /* the mobys the game's moby renderer draws this frame */
+    openrac_gs_moby mobys[OPENRAC_GS_MOBYS];
 } openrac_gs_world;
 
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),

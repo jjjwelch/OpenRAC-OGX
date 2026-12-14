@@ -28,7 +28,8 @@
 typedef struct {
     char magic[4];
     uint32_t version, level, background;
-    struct { uint32_t count, offset; } textures, vertices, indices, meshes, submeshes, instances, colours;
+    struct { uint32_t count, offset; } textures, vertices, indices, meshes, submeshes, instances, colours,
+        moby_classes;
 } XlvHeader;
 typedef struct {
     uint16_t width, height;
@@ -53,6 +54,10 @@ typedef struct {
     float draw_distance;
     uint32_t first_colour;
 } XlvInstance;
+typedef struct {
+    uint32_t class_id, mesh;
+    float scale;
+} XlvMobyClass;
 #pragma pack(pop)
 
 void openrac_xbox_log_info(const char *text); /* xbox/platform/xbox_main.cpp */
@@ -73,6 +78,7 @@ static struct {
     uint32_t *colour_stream_first;   /* per instance: its first in colour_streams, or ~0 */
     D3DIndexBuffer index_header;
     uint32_t *visible;
+    XlvMobyClass *moby_classes;
 } g_w = {-1};
 
 static DWORD g_decl_colours; /* the vertex shader handle: positions and coordinates, colours apart */
@@ -108,6 +114,7 @@ static void unload(void) {
     free(g_w.colour_streams);
     free(g_w.colour_stream_first);
     free(g_w.visible);
+    free(g_w.moby_classes);
     memset(&g_w, 0, sizeof g_w);
     g_w.number = -1;
 }
@@ -149,7 +156,7 @@ static int load(int number) {
         log_line("world: no D:\\data\\xbox\\level_%02d.xlv (convert it with xbox/tools/make_levels.py)", number, 0, 0);
         return 0;
     }
-    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || g_w.h.version != 1) {
+    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || g_w.h.version != 2) {
         log_line("world: level_%02d.xlv is not a level of this version", number, 0, 0);
         CloseHandle(f);
         return 0;
@@ -189,7 +196,9 @@ static int load(int number) {
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
-    if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances
+    g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
+                                                  g_w.h.moby_classes.count * sizeof(XlvMobyClass));
+    if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
         || !read_at(f, g_w.h.vertices.offset, g_w.vertex_mem, g_w.h.vertices.count * 24)
         || !read_at(f, g_w.h.colours.offset, g_w.colour_mem, g_w.h.colours.count * 4)) {
         CloseHandle(f);
@@ -275,6 +284,44 @@ static uint32_t cull(const openrac_gs_world *c) {
     return n;
 }
 
+/* Draws `mesh`'s submeshes, with the colour streams from `colour_first` (~0: the mesh's own). */
+static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
+    uint32_t s;
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const uint32_t si = mesh->first_submesh + s;
+        const XlvSubmesh *sub = &g_w.submeshes[si];
+        D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
+                              ? g_w.textures[sub->texture] : NULL;
+
+        D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
+        if (colour_first != ~0u)
+            D3DDevice_SetStreamSource(1, &g_w.colour_streams[colour_first + s], 4);
+        D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
+        if (tex) {
+            const uint8_t fl = g_w.tex_flags[sub->texture];
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (fl & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (fl & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+        } else {
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+        }
+        D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, sub->alpha == 1);
+        D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, sub->alpha == 2 || sky);
+        D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, !sky && sub->alpha != 2);
+        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+    }
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     static const DWORD decl[] = {
         D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
@@ -346,7 +393,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const XlvMesh *mesh = &g_w.meshes[in->mesh];
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
-        uint32_t s;
 
         /* The instance's matrix: column-major for column vectors, which is D3D's row-vector one. */
         memcpy(&world, in->matrix, sizeof world);
@@ -362,39 +408,26 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             D3DDevice_SetVertexShader(own_colours ? g_decl_colours : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
             current_decl = own_colours;
         }
-        for (s = 0; s < mesh->submeshes; ++s) {
-            const uint32_t si = mesh->first_submesh + s;
-            const XlvSubmesh *sub = &g_w.submeshes[si];
-            D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
-                                  ? g_w.textures[sub->texture] : NULL;
+        draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
+    }
 
-            D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
-            if (own_colours)
-                D3DDevice_SetStreamSource(1, &g_w.colour_streams[g_w.colour_stream_first[ii] + s], 4);
-            D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
-            if (tex) {
-                const uint8_t fl = g_w.tex_flags[sub->texture];
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (fl & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (fl & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-            } else {
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
-            }
-            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, sub->alpha == 1);
-            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, sub->alpha == 2 || sky);
-            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, !sky && sub->alpha != 2);
-            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
-        }
+    /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
+    D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
+        const openrac_gs_moby *m = &c->mobys[v];
+        const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
+        uint32_t k;
+        if (dot3(d, c->forward) < -5.0f)
+            continue;
+        for (k = 0; k < g_w.h.moby_classes.count; ++k)
+            if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
+                break;
+        if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
+            continue;
+        memcpy(&world, m->matrix, sizeof world);
+        D3DDevice_SetTransform(D3DTS_WORLD, &world);
+        draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
     }
 
     /* What the 2D path expects: its own vertex format, no texture, its reversed depth. */

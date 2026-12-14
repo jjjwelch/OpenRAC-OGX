@@ -332,9 +332,21 @@ static int each_name(
     struct dirent* ent;
 
     /* One name a turn, until the folder has no more. */
+#if defined(OPENRAC_XBOX)
+    char seen[400];
+    int seen_at = snprintf(seen, sizeof seen, "card: %s holds", trimmed);
+#endif
     while ((ent = readdir(d)) != NULL) {
+#if defined(OPENRAC_XBOX)
+        if (seen_at < (int)sizeof seen - 40) {
+            seen_at += snprintf(seen + seen_at, sizeof seen - (size_t)seen_at, " [%s]", ent->d_name);
+        }
+#endif
         each(dir, ent->d_name, data);
     }
+#if defined(OPENRAC_XBOX)
+    openrac_xbox_log_info(seen);
+#endif
 
     closedir(d);
 #endif
@@ -1784,6 +1796,17 @@ static void list(int port, const char* spec) {
     listing_filter filter = {pattern, 0};
 
     each_name(path, list_name, &filter);
+#if defined(OPENRAC_XBOX)
+    /* How a listing went, on the Xbox: the folder, the pattern, the names it matched. */
+    {
+        char line[600];
+        int at = snprintf(line, sizeof line, "card: listed %s for %s: %d", path, pattern, listing_count);
+        for (int i = 0; i < listing_count && at < (int)sizeof line - 40; i++) {
+            at += snprintf(line + at, sizeof line - (size_t)at, " %s", listing[i].name);
+        }
+        openrac_xbox_log_info(line);
+    }
+#endif
 
     /* The first card's root also holds the other games' save folders it does not have itself. */
     if (port != 0 || foreign || !card_path(port, "/", root, sizeof root)
@@ -1840,6 +1863,14 @@ int openrac_lib_sceMcGetDir(
     if (mode == 0) {
         list(port, (const char*)G(name));
     }
+#if defined(OPENRAC_XBOX)
+    {
+        char line[200];
+        snprintf(line, sizeof line, "card: get dir %s mode %u max %d: %d listed", (const char*)G(name), mode, max,
+                 listing_count);
+        openrac_xbox_log_info(line);
+    }
+#endif
 
     int n = 0;
 

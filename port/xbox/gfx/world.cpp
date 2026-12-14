@@ -11,6 +11,7 @@
 #include <cstring>
 #include <span>
 
+#include "game/common/moby_proc.h"
 #include "game/rac1/game_state.h"
 
 namespace openrac::gsview {
@@ -39,10 +40,10 @@ bool Level::load(const std::string& path) {
     auto inside = [&](const XlvHeader::Section& s, std::size_t item) {
         return s.offset <= bytes.size() && static_cast<std::uint64_t>(s.count) * item <= bytes.size() - s.offset;
     };
-    if (std::memcmp(h->magic, "OXLV", 4) != 0 || h->version != 1 || !inside(h->textures, sizeof(XlvTexture))
+    if (std::memcmp(h->magic, "OXLV", 4) != 0 || h->version != 2 || !inside(h->textures, sizeof(XlvTexture))
         || !inside(h->vertices, sizeof(XlvVertex)) || !inside(h->indices, 2) || !inside(h->meshes, sizeof(XlvMesh))
         || !inside(h->submeshes, sizeof(XlvSubmesh)) || !inside(h->instances, sizeof(XlvInstance))
-        || !inside(h->colours, 4)) {
+        || !inside(h->colours, 4) || !inside(h->moby_classes, sizeof(XlvMobyClass))) {
         *this = Level{};
         return false;
     }
@@ -55,11 +56,24 @@ bool Level::load(const std::string& path) {
     submeshes = reinterpret_cast<const XlvSubmesh*>(b + h->submeshes.offset);
     instances = reinterpret_cast<const XlvInstance*>(b + h->instances.offset);
     colours = reinterpret_cast<const std::uint32_t*>(b + h->colours.offset);
+    moby_classes = reinterpret_cast<const XlvMobyClass*>(b + h->moby_classes.offset);
     number = static_cast<int>(h->level);
     return true;
 }
 
-Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level) {
+const XlvMobyClass* Level::moby_class(int class_id) const {
+    if (!loaded()) {
+        return nullptr;
+    }
+    for (std::uint32_t i = 0; i < header->moby_classes.count; ++i) {
+        if (static_cast<int>(moby_classes[i].class_id) == class_id) {
+            return &moby_classes[i];
+        }
+    }
+    return nullptr;
+}
+
+Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std::vector<MobyDraw>* mobys) {
     Camera c;
     const auto& a = game::rac1::rac1_addresses("rac1-pal", level);
     const auto s = game::rac1::read_game_state(std::span<const std::uint8_t>(ram, ram_size), a);
@@ -72,6 +86,31 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level) {
     c.tan_x = s.tan_half_fov_x;
     c.tan_y = s.tan_half_fov_y;
     const float f2 = c.forward[0] * c.forward[0] + c.forward[1] * c.forward[1] + c.forward[2] * c.forward[2];
+    if (mobys != nullptr) {
+        mobys->clear();
+        for (const auto& m : s.mobys) {
+            // What the game's moby renderer leaves out (as the PC frontend does,
+            // game/common/frontend/frame.cpp): a hidden moby (mode bits 0x81), one whose draw
+            // distance is 0 (the levels' volumes and blockers), one MobyProc's distance test culls.
+            if (m.address + 0x100 > ram_size) {
+                continue;
+            }
+            const std::uint8_t* b = ram + m.address;
+            if ((b[0x34] & 0x81) != 0 || (b[0x32] | b[0x33]) == 0
+                || !host::moby_proc_distance_fade(b, s).has_value()) {
+                continue;
+            }
+            MobyDraw d;
+            d.class_id = m.class_id;
+            for (int i = 0; i < 16; ++i) {
+                d.matrix[i] = m.matrix[static_cast<std::size_t>(i)];
+            }
+            for (int i = 0; i < 4; ++i) {
+                d.sphere[i] = m.world_sphere[static_cast<std::size_t>(i)];
+            }
+            mobys->push_back(d);
+        }
+    }
     c.valid = std::isfinite(c.eye[0]) && std::isfinite(c.eye[1]) && std::isfinite(c.eye[2]) && f2 > 0.5f
               && f2 < 1.5f;
     return c;
@@ -175,7 +214,7 @@ std::uint32_t texel(const Level& level, int t, float u, float v) {
 }  // namespace
 
 void render_world_soft(const Level& level, const Camera& c, int width, int height,
-                       std::vector<std::uint32_t>& rgb) {
+                       std::vector<std::uint32_t>& rgb, const std::vector<MobyDraw>* mobys) {
     const std::uint32_t bg = level.loaded() ? level.header->background : 0;
     rgb.assign(static_cast<std::size_t>(width) * height,
                ((bg >> 16) & 0xFF) | (bg & 0xFF00) | ((bg & 0xFF) << 16));
@@ -190,17 +229,13 @@ void render_world_soft(const Level& level, const Camera& c, int width, int heigh
     const float sx = width / 2.0f, sy = height / 2.0f;
     std::vector<ScreenVertex> sv;
 
-    for (std::uint32_t i : vis) {
-        const XlvInstance& in = level.instances[i];
-        const XlvMesh& mesh = level.meshes[in.mesh];
-        const bool sky = in.kind == 3;
-        std::uint32_t colour_at = in.first_colour;
+    auto draw_mesh = [&](const XlvMesh& mesh, const float* matrix, std::uint32_t colour_at, bool sky) {
         for (std::uint32_t s = 0; s < mesh.submeshes; ++s) {
             const XlvSubmesh& sub = level.submeshes[mesh.first_submesh + s];
             sv.resize(sub.vertices);
             for (std::uint32_t k = 0; k < sub.vertices; ++k) {
                 const XlvVertex& v = level.vertices[sub.first_vertex + k];
-                const float* m = in.matrix;  // column-major
+                const float* m = matrix;  // column-major
                 float p[3] = {
                     m[0] * v.x + m[4] * v.y + m[8] * v.z + m[12],
                     m[1] * v.x + m[5] * v.y + m[9] * v.z + m[13],
@@ -292,6 +327,27 @@ void render_world_soft(const Level& level, const Camera& c, int width, int heigh
                     }
                 }
             }
+        }
+    };
+
+    for (std::uint32_t i : vis) {
+        const XlvInstance& in = level.instances[i];
+        draw_mesh(level.meshes[in.mesh], in.matrix, in.first_colour, in.kind == 3);
+    }
+
+    // The live mobys, each class's mesh at the moby's matrix.
+    if (mobys != nullptr) {
+        for (const MobyDraw& m : *mobys) {
+            const XlvMobyClass* cls = level.moby_class(m.class_id);
+            if (cls == nullptr || cls->mesh >= level.header->meshes.count) {
+                continue;
+            }
+            const float d[3] = {m.matrix[12] - c.eye[0], m.matrix[13] - c.eye[1], m.matrix[14] - c.eye[2]};
+            if (dot(d, c.forward) < -5.0f) {
+                continue;
+            }
+            // The live matrix carries the class's scale already (the game's, read from memory).
+            draw_mesh(level.meshes[cls->mesh], m.matrix, 0xFFFFFFFFu, false);
         }
     }
 }
