@@ -58,8 +58,8 @@ __extension__ typedef unsigned __int128 openrac_u128;
 #define GUEST_GS_REGS_SIZE 0x00002000u
 #define GUEST_SCRATCHPAD 0x70000000u
 #define GUEST_SCRATCHPAD_SIZE 0x00004000u /* 16 KB */
-#if defined(OPENRAC_XBOX)
-/* The original Xbox has a 2 GB user address space and maps game memory at a base
+#if defined(OPENRAC_XBOX) || UINTPTR_MAX == 0xFFFFFFFFu
+/* A 32-bit host (the original Xbox, and a 32-bit test build standing in for it): the original Xbox has a 2 GB user address space and maps game memory at a base
  * (port/xbox/README.md), so the port's region moves below 0x80000000 - base: into
  * the free 0x5Cxxxxxx, past GUEST_PORT_WORLDS, where address checks that tell the
  * port's regions by their top nibble (0x5, ee_ops.h) still see it. */
@@ -375,7 +375,11 @@ openrac_host_fn openrac_guest_function_named(const char* name);
  * integers (the message box takes eleven) would read a doubleword cast's arguments wrong: it takes
  * the thunks too. OPENRAC_REGS_THUNKS turns this on elsewhere too (hostgen's tests). */
 #ifndef OPENRAC_REGS_THUNKS
-#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__))
+/* 32-bit x86 (the original Xbox, and the 32-bit test build standing in for it) passes every
+ * argument on the stack, so a float after the eight integers would be read from the integers'
+ * place: it takes the thunks too. */
+#if defined(_WIN32) || (defined(__APPLE__) && defined(__aarch64__)) || defined(OPENRAC_XBOX) \
+    || UINTPTR_MAX == 0xFFFFFFFFu
 #define OPENRAC_REGS_THUNKS 1
 #else
 #define OPENRAC_REGS_THUNKS 0

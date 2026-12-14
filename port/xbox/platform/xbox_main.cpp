@@ -3,21 +3,23 @@
 //
 // The original Xbox entry point. XAPI's startup (XapiTitleStartup) calls main() with no command
 // line, so this main builds the one the port's program expects and runs it: game/common/main.cpp
-// is compiled with -Dmain=openrac_main for the Xbox. The data folder is beside default.xbe
-// (D:\ is the folder the title was started from), so the whole game is one folder on the HDD:
+// is compiled with -Dmain=openrac_main for the Xbox. The disc's files are beside default.xbe
+// (D:\ is the folder the title was started from); the player's own files are where every Xbox
+// title keeps them: saves in U: (UDATA), settings and logs in T: (TDATA), storage.c.
 //
 //   <folder>\default.xbe
 //   <folder>\data\...          what tools/extractor.py makes from the player's own disc
 //
-// The program's own messages go to the debug channel (OutputDebugString); log files go to
-// <folder>\data\logs as on PC.
+// The program's messages go to the screen and the debug channel; log files to T:\logs.
 
 #include <cstdio>
 
 #include <cstdlib>
+#include <cstring>
 
 #include "common/log.h"
 #include "openrac/xbox_console.h"
+#include "openrac/xbox_storage.h"
 #include "openrac/xbox_sys.h"
 
 // std::exit from anywhere in the port (log::fatal, a finished run, the program's own quit) arrives
@@ -46,14 +48,23 @@ int main() {
     static char data_flag[] = "--data";
     static char data_dir[] = "D:\\data";
     static char keep_going[] = "--keep-going";
-    char* argv[] = {program, data_flag, data_dir, keep_going, nullptr};
+    static char cards_flag[] = "--cards";
+    static char cards_dir[260];
+    char* argv[] = {program, data_flag, data_dir, cards_flag, cards_dir, keep_going, nullptr};
+    const int argc = 6;
 
     openrac_xbox_console_start();
     static const char hello[] = "openrac-xbox: starting Ratchet & Clank (PAL), data in D:\\data";
     openrac_xbox_console_line(hello, sizeof hello - 1);
 
+    // Saves in U: as a save game the dashboard lists; settings and logs in T: (storage.c).
+    const bool save_game = openrac_xbox_cards_dir(cards_dir, sizeof cards_dir) != 0;
+    char where[320];
+    std::snprintf(where, sizeof where, "openrac-xbox: saves in %s%s, settings and logs in T:\\", cards_dir,
+                  save_game ? "" : " (no save game could be made)");
+    openrac_xbox_console_line(where, std::strlen(where));
     openrac_xbox_sampler_start();
-    const int status = openrac_xbox_guarded_main(openrac_main, 4, argv);
+    const int status = openrac_xbox_guarded_main(openrac_main, argc, argv);
 
     char line[64];
     std::snprintf(line, sizeof line, "the program returned %d", status);

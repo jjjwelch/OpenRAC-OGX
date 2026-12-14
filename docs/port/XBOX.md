@@ -75,6 +75,32 @@ Planned: `port/xbox/platform/` (entry point, video modes, XInput, DirectSound, H
 `runtime/crash.cpp`, `common/crash.cpp`, `common/process.cpp`, `common/system_info.cpp`,
 `game/common/lib/mc.c`.
 
+## A 32-bit stand-in on Linux
+
+OpenRAC's PC code had only ever run 64-bit. A 32-bit Linux build with the Xbox's instruction set
+reproduces the Xbox's 32-bit bugs where gdb can find them (the first: calls through a code address
+handed floats from the integers' place, because the register thunks were off on 32-bit x86):
+
+```sh
+sudo apt install g++-multilib
+F="-m32 -march=pentium3 -mfpmath=sse -include $PWD/port/xbox/include/openrac_xbox_compat.h"
+cmake -S port -B port/build/headless32 -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+    -DOPENRAC_PORT_WINDOW=OFF -DOPENRAC_ALLOW_32BIT=ON -DOPENRAC_ENHANCED_RENDERING=OFF \
+    -DOPENRAC_BAKE_LZ4=OFF -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+    "-DCMAKE_C_FLAGS=$F" "-DCMAKE_CXX_FLAGS=$F" -DCMAKE_EXE_LINKER_FLAGS=-m32
+ninja -C port/build/headless32 openrac-rac1-pal
+OPENRAC_DIRECT=1 port/build/headless32/openrac-rac1-pal --data <data> --no-card --level 1 --frames 4000
+```
+
+It maps game memory at 0x10000000 region by region (no 4 GB reservation), with the main RAM's
+aliases, and plays level 1 as the 64-bit build does.
+
+## The player's files on the console
+
+As every Xbox title: the memory cards are one save game, "Memory Card", in U: (E:\UDATA\<title id>),
+which the dashboard's memory manager lists; settings, logs and crash reports are in T:
+(E:\TDATA\<title id>). The title ID is 0x4F524331 (`build_xbox.py`).
+
 ## Data on the console
 
 ```

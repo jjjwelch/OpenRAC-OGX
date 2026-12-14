@@ -48,7 +48,11 @@ namespace {
 // OpenRAC's folder in the player's data home, as the launcher finds it
 // (launcher/core/src/saves.rs, data_home).
 fs::path data_home() {
-#if defined(__APPLE__)
+#if defined(OPENRAC_XBOX)
+    // The original Xbox: the title's own persistent folder, T: (E:\TDATA\<title id>), which the
+    // dashboard keeps with the title and clears with it. Saves go to U: (port/xbox).
+    fs::path base = "T:\\";
+#elif defined(__APPLE__)
     const std::optional<std::string> home = env::system_variable("HOME");
     fs::path base = fs::path(home.value_or(".")) / "Library/Application Support/OpenRAC";
 #elif defined(_WIN32)

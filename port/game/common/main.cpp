@@ -453,11 +453,21 @@ void open_session(int argc, char** argv) {
     );
 
     // Five earlier runs' logs are kept; without a log file, messages still go to stderr.
-    if (!log::open_session(g_options.data, program_name(), 5)) {
+#if defined(OPENRAC_XBOX)
+    // The original Xbox keeps its logs with the title's other files, in T: (TDATA).
+    const fs::path log_home = "T:\\logs";
+#else
+    const fs::path log_home = g_options.data;
+#endif
+    if (!log::open_session(log_home, program_name(), 5)) {
         log::warn("the log cannot be written in {}", g_options.data.string());
     }
 
+#if defined(OPENRAC_XBOX)
+    crash::configure("T:\\crashes", program_name(), started);
+#else
     crash::configure(g_options.data / "crashes", program_name(), started);
+#endif
 #ifdef OPENRAC_FRONTEND
     frontend::debug_overlay::set_picker_report_folder(g_options.data.string());
 #endif

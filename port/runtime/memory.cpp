@@ -400,8 +400,15 @@ int ram_object() {
 // start, or private zeroed pages when `fd` is -1. False when the system places it anywhere else.
 bool map_fixed(std::uint8_t* at, std::size_t size, int fd) {
     // A shared mapping is what lets the views alias; a private one is plain memory.
+#if UINTPTR_MAX == 0xFFFFFFFFu && defined(MAP_FIXED_NOREPLACE)
+    // A 32-bit host has no reservation to map into: the address must be free, and nothing the
+    // process has mapped there is replaced.
+    const int fixed = MAP_FIXED_NOREPLACE;
+#else
+    const int fixed = MAP_FIXED;
+#endif
     const int flags =
-        fd >= 0 ? (MAP_SHARED | MAP_FIXED) : (MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED);
+        fd >= 0 ? (MAP_SHARED | fixed) : (MAP_PRIVATE | MAP_ANONYMOUS | fixed);
     const void* p = mmap(at, size, PROT_READ | PROT_WRITE, flags, fd, 0);
 
     return p == at;
@@ -410,6 +417,12 @@ bool map_fixed(std::uint8_t* at, std::size_t size, int fd) {
 // Reserves the 4 GB without backing and returns its start. Ends the program when the address space
 // cannot be had.
 std::uint8_t* reserve() {
+#if UINTPTR_MAX == 0xFFFFFFFFu
+    // A 32-bit host (a test build that stands in for the original Xbox, port/xbox/README.md) has no
+    // 4 GB to reserve: each region is mapped on its own at a fixed base + its address, where the
+    // address space is free (map_fixed does not replace anything).
+    return reinterpret_cast<std::uint8_t*>(0x10000000u);
+#endif
     // PROT_NONE and MAP_NORESERVE: address space only, so an unmapped address faults.
     void* reserved =
         mmap(nullptr, kReservation, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);

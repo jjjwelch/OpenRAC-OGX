@@ -8,7 +8,7 @@
 #ifndef OPENRAC_XBOX_COMPAT_H
 #define OPENRAC_XBOX_COMPAT_H
 
-#if defined(OPENRAC_XBOX) && !defined(__SIZEOF_INT128__)
+#if !defined(__SIZEOF_INT128__)
 #define __int128 _BitInt(128)
 #endif
 
