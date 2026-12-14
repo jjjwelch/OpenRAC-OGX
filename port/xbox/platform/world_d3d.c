@@ -275,6 +275,9 @@ static uint32_t cull(const openrac_gs_world *c) {
             continue;
         if (in->draw_distance > 0.0f && dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius))
             continue;
+        /* Smaller than about a pixel and a half on screen (480 lines over the view's height). */
+        if (z > 1.0f && in->radius * 480.0f < 0.75f * z * c->tan_y * 2.0f)
+            continue;
         x = dot3(d, r);
         y = dot3(d, c->up);
         if (fabsf(x) - z * c->tan_x > in->radius * hx || fabsf(y) - z * c->tan_y > in->radius * hy)
@@ -284,6 +287,20 @@ static uint32_t cull(const openrac_gs_world *c) {
     return n;
 }
 
+/* What the device was last set to, so a draw sets only what changes (each call is CPU time the
+ * game shares). -1: not known. */
+static struct {
+    D3DTexture *tex;
+    int textured, address, alpha_test, blend, zwrite;
+} g_set;
+
+static void forget_state(void) {
+    g_set.tex = (D3DTexture *)1;
+    g_set.textured = g_set.address = g_set.alpha_test = g_set.blend = g_set.zwrite = -1;
+}
+
+static uint32_t g_draws; /* draw calls this frame */
+
 /* Draws `mesh`'s submeshes, with the colour streams from `colour_first` (~0: the mesh's own). */
 static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
     uint32_t s;
@@ -292,33 +309,45 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
         const XlvSubmesh *sub = &g_w.submeshes[si];
         D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
                               ? g_w.textures[sub->texture] : NULL;
+        const int textured = tex != NULL;
+        const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky, zwrite = !sky && sub->alpha != 2;
 
         D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
         if (colour_first != ~0u)
             D3DDevice_SetStreamSource(1, &g_w.colour_streams[colour_first + s], 4);
-        D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
-        if (tex) {
-            const uint8_t fl = g_w.tex_flags[sub->texture];
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (fl & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (fl & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-        } else {
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+        if (tex != g_set.tex) {
+            D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
+            g_set.tex = tex;
         }
-        D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, sub->alpha == 1);
-        D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, sub->alpha == 2 || sky);
-        D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, !sky && sub->alpha != 2);
+        if (textured != g_set.textured) {
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
+            g_set.textured = textured;
+        }
+        if (textured) {
+            const int address = g_w.tex_flags[sub->texture] & 3;
+            if (address != g_set.address) {
+                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (address & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (address & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+                g_set.address = address;
+            }
+        }
+        if (alpha_test != g_set.alpha_test) {
+            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, alpha_test);
+            g_set.alpha_test = alpha_test;
+        }
+        if (blend != g_set.blend) {
+            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
+            g_set.blend = blend;
+        }
+        if (zwrite != g_set.zwrite) {
+            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
+            g_set.zwrite = zwrite;
+        }
         D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+        ++g_draws;
     }
 }
 
@@ -331,8 +360,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DMATRIX view, proj, world;
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
     const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
-    uint32_t v, nvis;
+    uint32_t v, nvis, mobys_drawn = 0;
     int current_decl = -1;
+    DWORD t0 = GetTickCount();
+    static DWORD report_at, frames, spent;
 
     if (!c || !c->valid || c->level < 0)
         return;
@@ -385,6 +416,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
     D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
     D3DDevice_SetIndices(&g_w.index_header, 0);
+    D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
+    forget_state();
+    g_draws = 0;
 
     nvis = cull(c);
     for (v = 0; v < nvis; ++v) {
@@ -412,6 +447,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
 
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
+    mobys_drawn = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
@@ -428,6 +464,26 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         memcpy(&world, m->matrix, sizeof world);
         D3DDevice_SetTransform(D3DTS_WORLD, &world);
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
+        ++mobys_drawn;
+    }
+
+    /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
+    ++frames;
+    spent += GetTickCount() - t0;
+    if (report_at == 0)
+        report_at = GetTickCount();
+    if (GetTickCount() - report_at >= 10000) {
+        char line[200];
+        const DWORD span = GetTickCount() - report_at;
+        _snprintf(line, sizeof line,
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys",
+                  (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
+                  (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
+                  (unsigned long)c->moby_count);
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        report_at = GetTickCount();
+        frames = spent = 0;
     }
 
     /* What the 2D path expects: its own vertex format, no texture, its reversed depth. */

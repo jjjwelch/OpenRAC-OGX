@@ -253,6 +253,10 @@ void openrac_xbox_console_start(void) {
     InitializeCriticalSection(&g_lock);
     XInitDevices(0, NULL);
     thread = CreateThread(NULL, 64 * 1024, render_thread, NULL, 0, NULL);
+    /* Below the game: the game keeps its own pace (and the pad its feel) on the one CPU; the
+     * picture takes what time the game leaves, between its frames. */
+    if (thread)
+        SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
     if (thread)
         CloseHandle(thread);
 }
