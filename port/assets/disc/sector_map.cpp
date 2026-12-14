@@ -199,8 +199,11 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
             }
 
 #if defined(OPENRAC_XBOX)
+            // The system takes only backslashes between the names (the map's are "/").
+            std::string name = file_of(r).string();
+            std::replace(name.begin(), name.end(), '/', '\\');
             void* handle = CreateFileA(
-                file_of(r).string().c_str(), XBOX_GENERIC_READ, XBOX_FILE_SHARE_READ, nullptr,
+                name.c_str(), XBOX_GENERIC_READ, XBOX_FILE_SHARE_READ, nullptr,
                 XBOX_OPEN_EXISTING, XBOX_FILE_ATTRIBUTE_NORMAL, nullptr
             );
 
