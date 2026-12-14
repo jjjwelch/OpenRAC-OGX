@@ -89,13 +89,31 @@ def command(src, key, obj):
     return [str(CLANG), *lang, *COMMON, *inc, *EXTRA.get(key, []), "-c", str(src), "-o", str(obj)]
 
 
+def up_to_date(obj, src, deps):
+    """Whether `obj` is newer than its source and every header the compiler said it read (its .d
+    file): a header change rebuilds what includes it (boot18 drew from a stale mailbox layout)."""
+    if not deps.exists():
+        return False
+    built = obj.stat().st_mtime
+    if built < src.stat().st_mtime:
+        return False
+    text = deps.read_text().replace("\\\n", " ")
+    for name in text.split(":", 1)[-1].split():
+        try:
+            if Path(name).stat().st_mtime > built:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def compile_one(src, key):
     obj = OUT / "objs" / (key.replace("/", "__") + ".o")
-    cmd = command(src, key, obj)
+    deps = obj.with_suffix(".d")
+    cmd = command(src, key, obj) + ["-MMD", "-MF", str(deps)]
     stamp = obj.with_suffix(".cmd")
     digest = hashlib.sha1(" ".join(cmd).encode()).hexdigest()
-    if obj.exists() and stamp.exists() and stamp.read_text() == digest \
-            and obj.stat().st_mtime >= src.stat().st_mtime:
+    if obj.exists() and stamp.exists() and stamp.read_text() == digest and up_to_date(obj, src, deps):
         return obj, None
     obj.parent.mkdir(parents=True, exist_ok=True)
     r = subprocess.run(cmd, capture_output=True, text=True)

@@ -819,6 +819,27 @@ void wait_for_next_tick() {
         wait.emplace("wait", profiling::ZoneColour::Idle);
     }
 
+#if defined(OPENRAC_XBOX)
+    // The Xbox's one CPU: how much of each tick the game itself takes, logged every 600 ticks (the
+    // picture's render thread, below the game, has the rest).
+    {
+        static auto woke = std::chrono::steady_clock::now();
+        static double busy = 0, worst = 0;
+        static int ticks = 0;
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - woke).count();
+        busy += ms;
+        worst = ms > worst ? ms : worst;
+        if (++ticks == 600) {
+            log::info("game: {:.1f} ms of each tick busy on average, {:.1f} at most", busy / ticks, worst);
+            busy = worst = 0;
+            ticks = 0;
+        }
+        precise_wait::until(g_next_frame);
+        woke = std::chrono::steady_clock::now();
+        return;
+    }
+#endif
     precise_wait::until(g_next_frame);
 }
 
