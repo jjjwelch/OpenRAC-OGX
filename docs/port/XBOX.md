@@ -17,8 +17,9 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
 |---|---|
 | hostgen for rac1-pal | runs unchanged: 383 units, 6,043 functions translated (127 from assembly), 1 stub, 350 without C (library code `game/common` replaces), ~100 s |
 | Xbox build (`port/xbox/tools/build_xbox.py`) | **compiles all 621 files and links one XBE**: the headless program (no window, no renderer), 18.9 MB, image 0x10000-0x1265000 |
-| On hardware | first boot test sent (`boot1`): on-screen log console, game memory at 0x08000000 |
-| Renderer, sound, pads | not yet: the headless program draws and plays nothing |
+| On hardware (`boot10`, 128 MB console) | **boots, runs the menus and plays level 0 at 60 fps** (headless: no picture yet); controller input works; saves in U:, settings/logs in T:; about 7 MB free in a level |
+| Renderer, sound | not yet: the headless program draws and plays nothing |
+| Memory | level loads decompress straight into game memory (no large transient buffers); a failed allocation logs its size and caller |
 
 ### What the Xbox build changes
 
@@ -26,8 +27,8 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
   it to `_BitInt(128)`.
 - **`_WIN32` is undefined** for OpenRAC's code: it takes neither desktop-Windows paths nor POSIX
   ones without asking for `OPENRAC_XBOX`.
-- **Game memory** (`runtime/memory.cpp`, `OPENRAC_XBOX`): base 0x08000000, each region committed on
-  its own; no uncached aliases (as on Windows before 10 1803). `GUEST_PORT` moves to 0x5C000000
+- **Game memory** (`runtime/memory.cpp`, `OPENRAC_XBOX`): base 0x08000000; main RAM is physically
+  contiguous and mapped with large pages at its cached and uncached aliases. `GUEST_PORT` moves to 0x5C000000
   (`guest.h`), below 2 GB - base.
 - **Replaced for Xbox** (`port/xbox/`): `runtime/crash.cpp`, `common/process.cpp`,
   `common/system_info.cpp`, `game/common/mod_library.cpp` and `mod_scripts.cpp` (no library or
