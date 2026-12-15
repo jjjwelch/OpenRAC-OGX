@@ -39,7 +39,10 @@ BUILTINS = next((LLVM / "lib/clang").glob("*/lib/windows/libclang_rt.builtins-i3
 # POSIX system without asking for OPENRAC_XBOX.
 COMMON = [
     "-target", "i686-pc-windows-gnu", "-march=pentium3", "-mlong-double-64", "-O2", "-g0",
-    "-ffreestanding", "-fno-builtin", "-nostdinc", "-isystem", str(RESOURCE),
+    # Not -ffreestanding / -fno-builtin (RXDK's recipe has them): with them every small memcpy
+    # (the port reads game memory through 4-byte ones), memset and sqrtf is a call into picolibc's
+    # byte-at-a-time routines; the compiler's builtins are what the port is written for.
+    "-nostdinc", "-isystem", str(RESOURCE),
     "-include", "picolibc.h", "-include", str(PORT / "xbox/include/openrac_xbox_compat.h"),
     "-fms-extensions", "-fno-stack-protector", "-femulated-tls", "-fno-sanitize=undefined",
     "-D_XBOX", "-DXBOX", "-DOPENRAC_XBOX=1", "-U_WIN32", "-U__MINGW32__", "-U_WIN64",

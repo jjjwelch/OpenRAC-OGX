@@ -190,6 +190,9 @@ struct Transfer {
     bool active = false;
     std::vector<std::uint8_t> pending;  // the transfer's bytes so far (applied when complete)
     std::size_t expect = 0;
+    std::size_t got = 0;   // bytes received
+    int match = -1;        // its bytes so far the same as the last transfer to its place: 1 yes,
+                           // 0 no (they are in `pending`), -1 not looked at yet
     std::uint32_t dbp = 0, dbw = 0;
     std::uint8_t dpsm = 0;
     int x0 = 0, y0 = 0, w = 0, h = 0;
@@ -379,19 +382,61 @@ struct Translator::Impl {
         if (!trx.active || pixel_bits(trx.dpsm) == 0) {
             return;
         }
-        if (trx.pending.empty() && bytes >= trx.expect) {
+        if (trx.got == 0 && bytes >= trx.expect) {
             finish_transfer(data, trx.expect);  // all of it at once (Translator::upload)
             return;
+        }
+        // In pieces (a qword at a time from the list): compared with the last transfer to the same
+        // place as they come, and kept only from the first difference (the game sends the same
+        // ones every frame).
+        if (trx.match < 0) {
+            auto it = last_uploads.find(transfer_key());
+            trx.match = it != last_uploads.end() && it->second.bytes.size() == trx.expect
+                                && pages_unchanged(it->second) ? 1 : 0;
+        }
+        const std::size_t take = std::min(bytes, trx.expect - trx.got);
+        if (trx.match == 1) {
+            LastUpload& lu = last_uploads.find(transfer_key())->second;
+            if (std::memcmp(lu.bytes.data() + trx.got, data, take) == 0) {
+                trx.got += take;
+                if (trx.got >= trx.expect) {
+                    lu.used = frame_no;
+                    trx.active = false;
+                    if (out) {
+                        ++out->stats.uploads_same;
+                    }
+                }
+                return;
+            }
+            trx.match = 0;
+            trx.pending.reserve(trx.expect);
+            trx.pending.assign(lu.bytes.begin(), lu.bytes.begin() + static_cast<std::ptrdiff_t>(trx.got));
         }
         if (trx.pending.empty()) {
             trx.pending.reserve(trx.expect);
         }
-        trx.pending.insert(trx.pending.end(), data, data + bytes);
-        if (trx.pending.size() >= trx.expect) {
+        trx.pending.insert(trx.pending.end(), data, data + take);
+        trx.got += take;
+        if (trx.got >= trx.expect) {
             std::vector<std::uint8_t> all = std::move(trx.pending);
             trx.pending.clear();
             finish_transfer(all.data(), trx.expect);
         }
+    }
+
+    bool pages_unchanged(const LastUpload& lu) const {
+#if !defined(OPENRAC_XBOX)
+        static const bool check = std::getenv("OPENRAC_GSVIEW_NOSKIP") != nullptr;  // to compare
+        if (check) {
+            return false;
+        }
+#endif
+        for (const auto& pg : lu.pages) {
+            if (mem.page_gen[pg.first] != pg.second) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // A whole transfer: skipped when it is the same as the last one at its place and nothing has
