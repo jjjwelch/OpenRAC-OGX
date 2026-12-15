@@ -331,8 +331,21 @@ static int each_name(
 
     struct dirent* ent;
 
+#if defined(OPENRAC_XBOX)
+    /* The Xbox's FAT lists no "." and "..", which a card's folder lists first (and the systems the
+     * library knows list too): R&C counts its save folder's entries, and with 8 where its console
+     * gives 10 it took the folder for a broken one and wrote it again. */
+    each(dir, ".", data);
+    each(dir, "..", data);
+#endif
+
     /* One name a turn, until the folder has no more. */
     while ((ent = readdir(d)) != NULL) {
+#if defined(OPENRAC_XBOX)
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+            continue;
+        }
+#endif
         each(dir, ent->d_name, data);
     }
 

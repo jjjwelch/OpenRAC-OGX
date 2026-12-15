@@ -189,9 +189,14 @@ static int load(int number) {
         free(texels);
     }
 
-    /* Vertices and the instances' colours: contiguous memory the GPU reads. */
-    g_w.vertex_mem = XPhysicalAlloc(g_w.h.vertices.count * 24 + 16, MAXULONG_PTR, 0, PAGE_READWRITE);
-    g_w.colour_mem = XPhysicalAlloc(g_w.h.colours.count * 4 + 16, MAXULONG_PTR, 0, PAGE_READWRITE);
+    /* Vertices and the instances' colours: contiguous memory the GPU reads, write-combined as
+     * Direct3D's own vertex buffers are. In cached memory every read of the GPU's is snooped in
+     * the CPU's cache, which stalled the game's thread (boot20: a level tick went from 16 ms to
+     * 40-58 ms once the world was drawn). */
+    g_w.vertex_mem = XPhysicalAlloc(g_w.h.vertices.count * 24 + 16, MAXULONG_PTR, 0,
+                                    PAGE_READWRITE | PAGE_WRITECOMBINE);
+    g_w.colour_mem = XPhysicalAlloc(g_w.h.colours.count * 4 + 16, MAXULONG_PTR, 0,
+                                    PAGE_READWRITE | PAGE_WRITECOMBINE);
     g_w.indices = (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
