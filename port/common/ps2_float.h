@@ -107,73 +107,98 @@ inline u32 pack(u32 sign, u64 mag, int lsb_exp) {
 }  // namespace detail
 
 // Returns a * b as the multiplier gives it: the product truncated toward zero.
-inline u32 mul(u32 a, u32 b) {
-    using detail::exponent, detail::mantissa;
-    const u32 sign = (a ^ b) & kSign;
+// The same results as the 64-bit arithmetic they replace (pack() on a 64-bit magnitude), in 32-bit
+// steps: the game calls these for every float operation, and the Xbox's CPU is a 32-bit one.
+namespace detail {
 
-    // Exponent 0 is zero on the console, whatever the mantissa, so the product is a signed zero
-    // (documented).
-    if (exponent(a) == 0 || exponent(b) == 0) {
+// pack() for a magnitude below 2^32.
+inline u32 pack32(u32 sign, u32 mag, int lsb_exp) {
+    const int k = 31 - std::countl_zero(mag);
+    const int e = lsb_exp + (k - 23);
+
+    if (e > 255) {
+        return sign | kMax;
+    }
+
+    if (e < 1) {
         return sign;
     }
-    // The 48-bit product has its binary point at bit 46; bit 23 of (p >> 23)
-    // is worth 2^(ea + eb - 254).
-    return detail::pack(sign, (mantissa(a) * mantissa(b)) >> 23, exponent(a) + exponent(b) - 127);
+    const u32 m = k >= 23 ? mag >> (k - 23) : mag << (23 - k);
+    return sign | static_cast<u32>(e) << 23 | (m & 0x7f'ffff);
 }
 
-// Returns a + b as the adder gives it: the smaller operand's bits more than one place below the
-// larger one's last bit dropped first, then the sum truncated toward zero.
-inline u32 add(u32 a, u32 b) {
-    using detail::exponent, detail::mantissa;
-    const int ea = exponent(a);
-    const int eb = exponent(b);
+}  // namespace detail
 
-    // Exponent 0 is zero (documented): the sum is the other operand.
+inline u32 mul(u32 a, u32 b) {
+    const u32 sign = (a ^ b) & kSign;
+    const int ea = static_cast<int>((a >> 23) & 0xff);
+    const int eb = static_cast<int>((b >> 23) & 0xff);
+
     if (ea == 0 || eb == 0) {
-        // `b` is the zero.
+        return sign;
+    }
+
+    // The exact product of the two 24-bit mantissas: 47 or 48 bits; the truncated 24 bits of it.
+    const u64 p = static_cast<u64>((a & 0x7f'ffff) | 0x80'0000) * ((b & 0x7f'ffff) | 0x80'0000);
+    const u32 top = static_cast<u32>(p >> 32);
+    int e = ea + eb - 127;
+    u32 m;
+
+    if ((top >> 15) != 0) {
+        m = static_cast<u32>(p >> 24);
+        ++e;
+    } else {
+        m = static_cast<u32>(p >> 23);
+    }
+
+    if (e > 255) {
+        return sign | kMax;
+    }
+
+    if (e < 1) {
+        return sign;
+    }
+    return sign | static_cast<u32>(e) << 23 | (m & 0x7f'ffff);
+}
+
+inline u32 add(u32 a, u32 b) {
+    const int ea = static_cast<int>((a >> 23) & 0xff);
+    const int eb = static_cast<int>((b >> 23) & 0xff);
+
+    if (ea == 0 || eb == 0) {
         if (ea != 0) {
             return a;
         }
 
-        // `a` is the zero.
         if (eb != 0) {
             return b;
         }
-        // Two zeros sum to -0 only when both are -0.
         return (a & b & kSign) != 0 ? kSign : 0;
     }
-    // `hi` is the operand with the larger exponent, `lo` the other.
     const u32 hi = ea >= eb ? a : b;
-    u32 lo = ea >= eb ? b : a;
-    const int d = exponent(hi) - exponent(lo);
+    const u32 lo = ea >= eb ? b : a;
+    const int d = (ea >= eb ? ea : eb) - (ea >= eb ? eb : ea);
 
-    // A smaller operand 25 or more binary places down does not change the larger (documented).
     if (d >= 25) {
         return hi;
     }
 
-    // The adder drops the smaller operand's bits more than one place below the larger one's last
-    // bit (documented).
-    if (d >= 1) {
-        lo &= ~u32{0} << (d - 1);
-    }
-    // Gives magnitude `m` the sign of `x`; called on this thread by the sum below.
-    auto signed_value = [](u32 x, u64 m) {
-        return (x & kSign) != 0 ? -static_cast<s64>(m) : static_cast<s64>(m);
-    };
-    // The sum, exact, in units of lo's last mantissa bit: hi's significand shifts up by `d`.
-    const s64 sum = signed_value(hi, mantissa(hi) << d) + signed_value(lo, mantissa(lo));
+    // The smaller one's bits more than one below the larger's last are dropped, so the sum is
+    // exact at the scale of the larger's last bit over two: 27 bits at most.
+    const u32 mh = (hi & 0x7f'ffff) | 0x80'0000;
+    const u32 ml = (lo & 0x7f'ffff) | 0x80'0000;
+    const int s = d >= 1 ? d - 1 : 0;
+    const s32 vh = static_cast<s32>(d >= 1 ? mh << 1 : mh);
+    const s32 vl = static_cast<s32>(ml >> s);
+    const s32 sum = ((hi & kSign) != 0 ? -vh : vh) + ((lo & kSign) != 0 ? -vl : vl);
 
-    // Equal and opposite operands cancel to +0.
     if (sum == 0) {
         return 0;
     }
-    // The sum's sign and magnitude are packed apart, truncating the magnitude toward zero.
-    const u64 magnitude = sum < 0 ? static_cast<u64>(-sum) : static_cast<u64>(sum);
-    return detail::pack(sum < 0 ? kSign : 0, magnitude, exponent(lo));
+    const u32 magnitude = sum < 0 ? static_cast<u32>(-sum) : static_cast<u32>(sum);
+    return detail::pack32(sum < 0 ? kSign : 0, magnitude, (ea >= eb ? eb : ea) + s);
 }
 
-// Returns a - b: the sum with b's sign turned, as the adder forms it.
 inline u32 sub(u32 a, u32 b) {
     return add(a, b ^ kSign);
 }

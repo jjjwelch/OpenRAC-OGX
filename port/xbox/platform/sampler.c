@@ -104,8 +104,8 @@ void openrac_xbox_sampler_start(void) {
 /* The most frequent addresses in the latest samples, most frequent first, as text. */
 int openrac_xbox_sampler_report(char *out, size_t size) {
     DWORD copy[SAMPLES];
-    DWORD top_addr[6] = {0};
-    unsigned top_count[6] = {0};
+    DWORD top_addr[12] = {0};
+    unsigned top_count[12] = {0};
     DWORD taken = openrac_xbox_hook_next;
     int n = taken < SAMPLES ? (int)taken : SAMPLES, i, j, k;
     size_t at = 0;
@@ -123,17 +123,17 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
                     copy[j] = 0;
                 ++c;
             }
-        for (k = 0; k < 6; ++k)
+        for (k = 0; k < 12; ++k)
             if (c > top_count[k]) {
-                memmove(&top_count[k + 1], &top_count[k], (5 - k) * sizeof(top_count[0]));
-                memmove(&top_addr[k + 1], &top_addr[k], (5 - k) * sizeof(top_addr[0]));
+                memmove(&top_count[k + 1], &top_count[k], (11 - k) * sizeof(top_count[0]));
+                memmove(&top_addr[k + 1], &top_addr[k], (11 - k) * sizeof(top_addr[0]));
                 top_count[k] = c;
                 top_addr[k] = copy[i];
                 break;
             }
     }
     at += _snprintf(out + at, size - at, "samples %lu:", (unsigned long)taken);
-    for (k = 0; k < 6 && top_count[k] && at < size; ++k)
+    for (k = 0; k < 12 && top_count[k] && at < size; ++k)
         at += _snprintf(out + at, size - at, " %08lx x%u", (unsigned long)top_addr[k], top_count[k]);
     if (at >= size)
         at = size - 1;

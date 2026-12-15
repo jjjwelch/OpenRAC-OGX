@@ -186,9 +186,10 @@ extern "C" void openrac_gsview_frame(
         const FrameStats& st = s.frame.stats;
         openrac::log::info(
             "picture: {} draws, {} primitives ({} off screen, {} frame copies left out), {} VU1 "
-            "calls not drawn, {} textures{}",
+            "calls not drawn, {} textures; {} uploads ({} the same as before, {} KB written){}",
             s.frame.draws.size(), st.primitives, st.offscreen, st.frame_copies, st.vu_calls,
-            s.translator.texture_count(), st.chain_broken ? ", chain cut short" : ""
+            s.translator.texture_count(), st.uploads, st.uploads_same, st.upload_bytes / 1024,
+            st.chain_broken ? ", chain cut short" : ""
         );
     }
 #if defined(OPENRAC_XBOX)

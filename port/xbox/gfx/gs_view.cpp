@@ -10,8 +10,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_map>
 
 #include "renderer/direct/gs.h"
 #include "renderer/textures/texture.h"
@@ -103,9 +105,19 @@ struct Memory {
         page_gen[(nib / 2) / 8192] = gen;
     }
 
+    // Writes a pixel; its page counts as changed only when the pixel did (the game re-sends the
+    // same textures every frame).
     void put(std::uint8_t psm, std::uint32_t nib, std::uint32_t value) {
         const std::uint32_t at = nib / 2;
-        switch (pixel_bits(psm)) {
+        const int bits = pixel_bits(psm);
+        if (bits == 0) {
+            return;
+        }
+        const std::uint32_t mask = bits == 32 ? 0xFFFFFFFFu : (1u << bits) - 1;
+        if (get(psm, nib) == (value & mask)) {
+            return;
+        }
+        switch (bits) {
             case 32:
                 std::memcpy(&bytes[at], &value, 4);
                 break;
@@ -176,6 +188,8 @@ struct Memory {
 // A host-to-local transfer in progress (BITBLTBUF, TRXPOS, TRXREG, then TRXDIR 0 and IMAGE data).
 struct Transfer {
     bool active = false;
+    std::vector<std::uint8_t> pending;  // the transfer's bytes so far (applied when complete)
+    std::size_t expect = 0;
     std::uint32_t dbp = 0, dbw = 0;
     std::uint8_t dpsm = 0;
     int x0 = 0, y0 = 0, w = 0, h = 0;
@@ -342,16 +356,119 @@ struct Translator::Impl {
 
     // ---- Uploads ----
 
+    // The last transfer to each place (its parameters): its bytes, and its pages' generations
+    // after it, so that the same bytes again into unchanged pages can be skipped.
+    struct LastUpload {
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> pages;  // page, its generation
+        std::uint32_t used = 0;                                      // the frame it was last sent
+    };
+    std::unordered_map<u64, LastUpload> last_uploads;
+    std::size_t last_upload_bytes = 0;
+    std::vector<std::uint32_t> page_stamp = std::vector<std::uint32_t>(kPages, 0);
+    std::uint32_t stamp = 0;
+    std::vector<std::uint32_t> pages_seen;
+
+    u64 transfer_key() const {
+        return u64(trx.dbp & 0x3FFF) | (u64(trx.dbw & 0x3F) << 14) | (u64(trx.dpsm & 0x3F) << 20)
+               | (u64(trx.x0 & 0x7FF) << 26) | (u64(trx.y0 & 0x7FF) << 37)
+               | (u64(trx.w & 0x7FF) << 48) | (u64(trx.h & 0x1F) << 59);
+    }
+
     void write_pixels(const std::uint8_t* data, std::size_t bytes) {
-        const int bits = pixel_bits(trx.dpsm);
-        if (bits == 0 || !trx.active) {
+        if (!trx.active || pixel_bits(trx.dpsm) == 0) {
             return;
         }
+        if (trx.pending.empty() && bytes >= trx.expect) {
+            finish_transfer(data, trx.expect);  // all of it at once (Translator::upload)
+            return;
+        }
+        if (trx.pending.empty()) {
+            trx.pending.reserve(trx.expect);
+        }
+        trx.pending.insert(trx.pending.end(), data, data + bytes);
+        if (trx.pending.size() >= trx.expect) {
+            std::vector<std::uint8_t> all = std::move(trx.pending);
+            trx.pending.clear();
+            finish_transfer(all.data(), trx.expect);
+        }
+    }
+
+    // A whole transfer: skipped when it is the same as the last one at its place and nothing has
+    // written its pages since; else applied, and remembered.
+    void finish_transfer(const std::uint8_t* data, std::size_t bytes) {
+        const u64 key = transfer_key();
+        auto it = last_uploads.find(key);
+#if !defined(OPENRAC_XBOX)
+        static const bool check = std::getenv("OPENRAC_GSVIEW_NOSKIP") != nullptr;  // to compare
+        if (check) {
+            it = last_uploads.end();
+        }
+#endif
+        if (it != last_uploads.end() && it->second.bytes.size() == bytes
+            && std::memcmp(it->second.bytes.data(), data, bytes) == 0) {
+            bool same = true;
+            for (const auto& pg : it->second.pages) {
+                same = same && mem.page_gen[pg.first] == pg.second;
+            }
+            if (same) {
+                it->second.used = frame_no;
+                trx.active = false;
+                if (out) {
+                    ++out->stats.uploads_same;
+                }
+                return;
+            }
+        }
+        ++stamp;
+        pages_seen.clear();
+        apply_pixels(data, bytes);
+        if (out) {
+            out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
+        }
+        // Remember it (small and medium transfers: the ones sent again and again).
+        if (bytes <= 256 * 1024) {
+            LastUpload& lu = last_uploads[key];
+            last_upload_bytes -= lu.bytes.size();
+            lu.bytes.assign(data, data + bytes);
+            last_upload_bytes += bytes;
+            lu.pages.clear();
+            for (std::uint32_t pg : pages_seen) {
+                lu.pages.emplace_back(pg, mem.page_gen[pg]);
+            }
+            lu.used = frame_no;
+        }
+    }
+
+    // Forgets transfers not sent for a while.
+    void forget_uploads() {
+        for (auto it = last_uploads.begin(); it != last_uploads.end();) {
+            if (it->second.used + 120 < frame_no) {
+                last_upload_bytes -= it->second.bytes.size();
+                it = last_uploads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    void see_page(std::uint32_t nib) {
+        const std::uint32_t pg = (nib / 2) / 8192;
+        if (page_stamp[pg] != stamp) {
+            page_stamp[pg] = stamp;
+            pages_seen.push_back(pg);
+        }
+    }
+
+    void apply_pixels(const std::uint8_t* data, std::size_t bytes) {
+        const int bits = pixel_bits(trx.dpsm);
         std::size_t i = 0;
         // A pixel split across qwords: finish it first (24-bit pixels).
         auto next_pixel = [&](std::uint32_t value) {
             if (trx.y < trx.y0 + trx.h) {
-                mem.put(trx.dpsm, Memory::nibble(trx.dpsm, trx.x, trx.y, trx.dbp, trx.dbw), value);
+                const std::uint32_t nib = Memory::nibble(trx.dpsm, trx.x, trx.y, trx.dbp, trx.dbw);
+                see_page(nib);
+                mem.put(trx.dpsm, nib, value);
             }
             if (++trx.x >= trx.x0 + trx.w) {
                 trx.x = trx.x0;
@@ -384,6 +501,12 @@ struct Translator::Impl {
 
     void start_transfer(std::uint32_t dbp, std::uint32_t dbw, std::uint8_t dpsm, int x, int y,
                         int w, int h) {
+        if (trx.active && !trx.pending.empty()) {  // the last one cut short: what came of it
+            std::vector<std::uint8_t> part = std::move(trx.pending);
+            ++stamp;
+            pages_seen.clear();
+            apply_pixels(part.data(), part.size());
+        }
         trx = Transfer{};
         trx.active = w > 0 && h > 0;
         trx.dbp = dbp;
@@ -393,6 +516,10 @@ struct Translator::Impl {
         trx.y0 = trx.y = y;
         trx.w = w;
         trx.h = h;
+        trx.expect = trx.active ? (static_cast<std::size_t>(w) * h * pixel_bits(dpsm) + 7) / 8 : 0;
+        if (trx.expect == 0) {
+            trx.active = false;
+        }
     }
 
     // A local-to-local copy (TRXDIR 2), pixel by pixel.
@@ -1201,6 +1328,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     ++m->frame_no;
     if ((m->frame_no & 63) == 0) {
         m->evict();
+        m->forget_uploads();
     }
     m->out = &out;
     m->gif = Impl::Gif{};

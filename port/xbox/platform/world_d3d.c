@@ -79,7 +79,34 @@ static struct {
     D3DIndexBuffer index_header;
     uint32_t *visible;
     XlvMobyClass *moby_classes;
+    D3DVertexBuffer *mesh_colour_streams; /* per submesh: its own vertices' colours (stride 24) */
+    /* The push buffer path (the vertex shader's): the static level recorded in cells, each moby
+     * class's draws once. */
+    struct Cell {
+        float centre[3], radius;
+        float near_reach;           /* how far its near buffer is drawn from (its draw distances) */
+        D3DPushBuffer *far_pb, *near_pb;
+    } *cells;
+    uint32_t cell_count;
+    D3DPushBuffer **class_pbs;      /* per moby class, or NULL */
 } g_w = {-1};
+
+/* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
+ * view and projection in c4-c7 (rows of its transpose), 1.0 in c8. */
+static DWORD g_shader;
+static int g_shader_tried;
+static const char kShader[] =
+    "xvs.1.1\n"
+    "dp4 r0.x, v0, c0\n"
+    "dp4 r0.y, v0, c1\n"
+    "dp4 r0.z, v0, c2\n"
+    "mov r0.w, c8.x\n"
+    "dp4 oPos.x, r0, c4\n"
+    "dp4 oPos.y, r0, c5\n"
+    "dp4 oPos.z, r0, c6\n"
+    "dp4 oPos.w, r0, c7\n"
+    "mov oD0, v3\n"
+    "mov oT0, v9\n";
 
 static DWORD g_decl_colours; /* the vertex shader handle: positions and coordinates, colours apart */
 
@@ -115,6 +142,22 @@ static void unload(void) {
     free(g_w.colour_stream_first);
     free(g_w.visible);
     free(g_w.moby_classes);
+    free(g_w.mesh_colour_streams);
+    if (g_w.cells) {
+        for (i = 0; i < g_w.cell_count; ++i) {
+            if (g_w.cells[i].far_pb)
+                D3DResource_Release((D3DResource *)g_w.cells[i].far_pb);
+            if (g_w.cells[i].near_pb)
+                D3DResource_Release((D3DResource *)g_w.cells[i].near_pb);
+        }
+        free(g_w.cells);
+    }
+    if (g_w.class_pbs) {
+        for (i = 0; i < g_w.h.moby_classes.count; ++i)
+            if (g_w.class_pbs[i])
+                D3DResource_Release((D3DResource *)g_w.class_pbs[i]);
+        free(g_w.class_pbs);
+    }
     memset(&g_w, 0, sizeof g_w);
     g_w.number = -1;
 }

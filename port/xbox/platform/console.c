@@ -56,9 +56,20 @@ static void check_stall(void) {
     if (g_level == -2)
         return;
     if (f != g_stall_frame) {
+        static DWORD profiled;
         g_stall_frame = f;
         g_stall_since = now;
         g_stall_reported = 0;
+        /* Every 10 s of play: where the game's thread spent its last second (the sampler's
+         * busiest addresses), to see what of its time could go. */
+        if (g_level >= 0 && now - profiled >= 10000) {
+            char prof[320];
+            size_t at = (size_t)_snprintf(prof, sizeof(prof), "[profile] frame %lu, ", f);
+            profiled = now;
+            openrac_xbox_sampler_report(prof + at, sizeof(prof) - at);
+            prof[sizeof(prof) - 1] = 0;
+            openrac_xbox_log_info(prof);
+        }
         return;
     }
     if (now - g_stall_since < 3000 || (g_stall_reported && now - g_stall_reported < 10000))

@@ -47,6 +47,16 @@ extern "C" {
 gaddr openrac_guest_sp = GUEST_STACK_TOP;
 }
 
+
+// The game's code runs on one thread. Its caches are per thread where threads have cheap
+// thread-locals; the Xbox's are emulated (a lock and a search on every access, and these are
+// read tens of thousands of times a frame), so there they are plain statics, the game thread's.
+#if defined(OPENRAC_XBOX)
+#define OPENRAC_GUEST_TLS
+#else
+#define OPENRAC_GUEST_TLS thread_local
+#endif
+
 namespace {
 
 using openrac::log::error;
@@ -83,7 +93,7 @@ struct ThisThread {
 };
 
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): guest.h's C API
-constinit thread_local ThisThread g_this_thread;
+constinit OPENRAC_GUEST_TLS ThisThread g_this_thread;
 
 // Makes every thread drop its kept answers at its next lookup. Any thread may call it.
 void forget_answers() {
@@ -1474,7 +1484,7 @@ gaddr openrac_folded_call(const uint32_t* places, int count, gaddr caller, uint3
     }
 
     const int overlay = loaded_overlay();
-    thread_local AnswerCache<int, gaddr, std::uint32_t, int, int> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr, std::uint32_t, int, int> answers;
 
     return answers.remember({overlay, caller, places[0], count, k}, [&] { return folded_call(q); });
 }
@@ -1491,7 +1501,7 @@ gaddr openrac_folded_address(
     }
 
     const int overlay = loaded_overlay();
-    thread_local AnswerCache<int, gaddr, std::uint32_t, int, int, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr, std::uint32_t, int, int, gaddr> answers;
 
     return answers.remember({overlay, caller, places[0], count, k, fallback}, [&] {
         return folded_address(q, fallback);
@@ -3279,7 +3289,7 @@ gaddr openrac_relocate_data(gaddr address) {
         return address;
     }
 
-    thread_local AnswerCache<int, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr> answers;
 
     return answers.remember({overlay, address}, [&] {
         return relocate_data_slow(address, overlay);
@@ -3414,7 +3424,7 @@ gaddr openrac_relocate_level_data(int from, gaddr address) {
         return address;
     }
 
-    thread_local AnswerCache<int, int, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr> answers;
 
     return answers.remember({from, overlay, address}, [&] {
         const std::scoped_lock hold(g_relocation.lock);
@@ -4126,13 +4136,13 @@ extern "C" {
 // program loaded and every argument (each function remembers its own for good).
 
 gaddr openrac_relocate_code(gaddr address) {
-    thread_local AnswerCache<int, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr> answers;
 
     return answers.remember({current_overlay(), address}, [&] { return relocate_code(address); });
 }
 
 gaddr openrac_relocate_level_code(int from, gaddr address) {
-    thread_local AnswerCache<int, int, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr> answers;
 
     return answers.remember({current_overlay(), from, address}, [&] {
         return relocate_level_code(from, address);
@@ -4140,7 +4150,7 @@ gaddr openrac_relocate_level_code(int from, gaddr address) {
 }
 
 gaddr openrac_data_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gaddr target) {
-    thread_local AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
 
     return answers.remember({current_overlay(), from, canon, size, self, target}, [&] {
         return data_in_copy(CopyQuery{from, canon, size, self, target});
@@ -4148,7 +4158,7 @@ gaddr openrac_data_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gad
 }
 
 gaddr openrac_level_call(gaddr caller, uint32_t size, gaddr callee) {
-    thread_local AnswerCache<int, gaddr, std::uint32_t, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr, std::uint32_t, gaddr> answers;
 
     return answers.remember({current_overlay(), caller, size, callee}, [&] {
         const gaddr copy = relocate_code(caller);
@@ -4175,7 +4185,7 @@ gaddr openrac_level_call(gaddr caller, uint32_t size, gaddr callee) {
 }
 
 gaddr openrac_code_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gaddr target) {
-    thread_local AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
 
     return answers.remember({current_overlay(), from, canon, size, self, target}, [&] {
         return code_in_copy(CopyQuery{from, canon, size, self, target});
@@ -4186,7 +4196,7 @@ gaddr openrac_code_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gad
 gaddr openrac_code_formed(
     int from, gaddr canon, uint32_t size, gaddr self, gaddr target, gaddr fallback
 ) {
-    thread_local AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr, gaddr> answers;
 
     return answers.remember({current_overlay(), from, canon, size, self, target, fallback}, [&] {
         return code_formed(CopyQuery{from, canon, size, self, target}, fallback);
@@ -4194,7 +4204,7 @@ gaddr openrac_code_formed(
 }
 
 gaddr openrac_call_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gaddr target) {
-    thread_local AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, int, gaddr, std::uint32_t, gaddr, gaddr> answers;
 
     return answers.remember({current_overlay(), from, canon, size, self, target}, [&] {
         return call_in_copy(CopyQuery{from, canon, size, self, target});
@@ -4205,7 +4215,7 @@ gaddr openrac_call_in_copy(int from, gaddr canon, uint32_t size, gaddr self, gad
 gaddr openrac_hook_in_copy(
     gaddr exe_fn, uint32_t size, int home, gaddr home_fn, gaddr stub, uint32_t k
 ) {
-    thread_local AnswerCache<int, gaddr, std::uint32_t, int, gaddr, gaddr, std::uint32_t> answers;
+    OPENRAC_GUEST_TLS AnswerCache<int, gaddr, std::uint32_t, int, gaddr, gaddr, std::uint32_t> answers;
 
     return answers.remember({current_overlay(), exe_fn, size, home, home_fn, stub, k}, [&] {
         return hook_in_copy(HookQuery{exe_fn, size, home, home_fn, stub, k});
