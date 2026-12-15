@@ -65,7 +65,9 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "xbox/platform/sampler.c": ["-D_WIN32=1"],
          "xbox/platform/storage.c": ["-D_WIN32=1"],
          "xbox/platform/gs_d3d.c": ["-D_WIN32=1"],
-         "xbox/platform/world_d3d.c": ["-D_WIN32=1"]}
+         "xbox/platform/world_d3d.c": ["-D_WIN32=1"],
+         # The library's memory functions, replaced: their loops must stay loops.
+         "xbox/platform/fastmem.c": ["-fno-builtin"]}
 
 # RXDK's link (Rxdk.Engine XdkLink): libcompat whole first, the device libraries, xapi, the C and
 # C++ runtimes, the kernel last, then compiler-rt.
