@@ -27,6 +27,10 @@ volatile DWORD openrac_xbox_hook_thread;
 volatile DWORD openrac_xbox_hook_original;
 volatile DWORD openrac_xbox_hook_next;
 volatile DWORD openrac_xbox_hook_samples[SAMPLES];
+/* The return addresses of the two frames above each sample (0 when ebp is not a frame on the
+ * thread's stack): who called the function it was in. */
+volatile DWORD openrac_xbox_hook_caller1[SAMPLES];
+volatile DWORD openrac_xbox_hook_caller2[SAMPLES];
 
 void openrac_xbox_clock_hook(void);
 __asm__(
@@ -35,15 +39,38 @@ __asm__(
     "_openrac_xbox_clock_hook:\n"
     "    pushl %eax\n"
     "    pushl %ecx\n"
+    "    pushl %edx\n"
     "    movl %fs:0x28, %eax\n"
     "    cmpl _openrac_xbox_hook_thread, %eax\n"
     "    jne 1f\n"
-    "    movl 8(%esp), %eax\n"
+    "    movl 12(%esp), %eax\n"
     "    movl _openrac_xbox_hook_next, %ecx\n"
     "    andl $1023, %ecx\n"
     "    movl %eax, _openrac_xbox_hook_samples(,%ecx,4)\n"
+    /* The frames above: ebp, when it lies inside the thread's stack (KPCR NtTib: StackBase
+     * fs:[4], StackLimit fs:[8]), holds the caller's ebp and, above it, the return address. */
+    "    movl $0, _openrac_xbox_hook_caller1(,%ecx,4)\n"
+    "    movl $0, _openrac_xbox_hook_caller2(,%ecx,4)\n"
+    "    movl %ebp, %eax\n"
+    "    cmpl %fs:8, %eax\n"
+    "    jb 2f\n"
+    "    leal 8(%eax), %edx\n"
+    "    cmpl %fs:4, %edx\n"
+    "    ja 2f\n"
+    "    movl 4(%eax), %edx\n"
+    "    movl %edx, _openrac_xbox_hook_caller1(,%ecx,4)\n"
+    "    movl (%eax), %eax\n"
+    "    cmpl %fs:8, %eax\n"
+    "    jb 2f\n"
+    "    leal 8(%eax), %edx\n"
+    "    cmpl %fs:4, %edx\n"
+    "    ja 2f\n"
+    "    movl 4(%eax), %edx\n"
+    "    movl %edx, _openrac_xbox_hook_caller2(,%ecx,4)\n"
+    "2:\n"
     "    incl _openrac_xbox_hook_next\n"
     "1:\n"
+    "    popl %edx\n"
     "    popl %ecx\n"
     "    popl %eax\n"
     "    jmp *_openrac_xbox_hook_original\n");
@@ -101,17 +128,15 @@ void openrac_xbox_sampler_start(void) {
     __asm__ __volatile__("movl %0, %%cr0\n\tsti" : : "r"(cr0) : "memory");
 }
 
-/* The most frequent addresses in the latest samples, most frequent first, as text. */
-int openrac_xbox_sampler_report(char *out, size_t size) {
-    DWORD copy[SAMPLES];
+/* The most frequent of `n` addresses (0s skipped), most frequent first, appended as text. */
+static size_t top_of(DWORD *copy, int n, int want, char *out, size_t size) {
     DWORD top_addr[12] = {0};
     unsigned top_count[12] = {0};
-    DWORD taken = openrac_xbox_hook_next;
-    int n = taken < SAMPLES ? (int)taken : SAMPLES, i, j, k;
+    int i, j, k;
     size_t at = 0;
 
-    for (i = 0; i < n; ++i)
-        copy[i] = openrac_xbox_hook_samples[i];
+    if (want > 12)
+        want = 12;
     /* Count each distinct address (n is small: a plain count is enough). */
     for (i = 0; i < n; ++i) {
         unsigned c = 0;
@@ -132,11 +157,57 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
                 break;
             }
     }
-    at += _snprintf(out + at, size - at, "samples %lu:", (unsigned long)taken);
-    for (k = 0; k < 12 && top_count[k] && at < size; ++k)
+    for (k = 0; k < want && top_count[k] && at < size; ++k)
         at += _snprintf(out + at, size - at, " %08lx x%u", (unsigned long)top_addr[k], top_count[k]);
     if (at >= size)
         at = size - 1;
     out[at] = 0;
+    return at;
+}
+
+/* The most frequent addresses in the latest samples, most frequent first, as text. */
+int openrac_xbox_sampler_report(char *out, size_t size) {
+    static DWORD copy[SAMPLES];
+    DWORD taken = openrac_xbox_hook_next;
+    int n = taken < SAMPLES ? (int)taken : SAMPLES, i;
+    size_t at = 0;
+
+    for (i = 0; i < n; ++i)
+        copy[i] = openrac_xbox_hook_samples[i];
+    at += _snprintf(out + at, size - at, "samples %lu:", (unsigned long)taken);
+    if (at < size)
+        at += top_of(copy, n, 12, out + at, size - at);
+    return (int)at;
+}
+
+/* Of the samples inside the C library's copy, compare and fill functions: who called them (the
+ * first frame up) and who called that (the second), most frequent first. */
+int openrac_xbox_sampler_callers(char *out, size_t size) {
+    static DWORD up1[SAMPLES], up2[SAMPLES];
+    const DWORD fns[4] = {(DWORD)&memcpy, (DWORD)&memmove, (DWORD)&memcmp, (DWORD)&memset};
+    DWORD taken = openrac_xbox_hook_next;
+    int n = taken < SAMPLES ? (int)taken : SAMPLES, i, f, m = 0, in;
+    size_t at = 0;
+
+    for (i = 0; i < n; ++i) {
+        DWORD a = openrac_xbox_hook_samples[i];
+        in = 0;
+        for (f = 0; f < 4; ++f)
+            in |= a - fns[f] < 0x100;
+        /* BYTECMP and the like sit just before memcpy: count them in too. */
+        in |= fns[0] - a < 0x40;
+        if (!in)
+            continue;
+        up1[m] = openrac_xbox_hook_caller1[i];
+        up2[m] = openrac_xbox_hook_caller2[i];
+        ++m;
+    }
+    at += _snprintf(out + at, size - at, "in copies %d; called from", m);
+    if (at < size)
+        at += top_of(up1, m, 8, out + at, size - at);
+    if (at < size)
+        at += _snprintf(out + at, size - at, "; and above that");
+    if (at < size)
+        at += top_of(up2, m, 8, out + at, size - at);
     return (int)at;
 }

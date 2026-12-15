@@ -24,6 +24,8 @@ void openrac_xbox_console_toggle(void);
 /* The sampling profiler (sampler.c): started on the game's thread, reported when frames stop. */
 void openrac_xbox_sampler_start(void);
 int openrac_xbox_sampler_report(char* out, size_t size);
+/* Who calls the C library's copy, compare and fill functions, from the same samples. */
+int openrac_xbox_sampler_callers(char* out, size_t size);
 
 /* Runs body(argc, argv) under the hard-fault handler: a fault shows its code, address, registers
  * and callers on the screen and waits there, instead of stopping the console silently. */
