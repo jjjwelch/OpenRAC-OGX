@@ -173,11 +173,27 @@ static void place_world(Frame& f) {
     f.world_at = static_cast<int>(i);
 }
 
+// Processor cycles, for the time each part of a frame's hand-over takes.
+static std::uint64_t cycles() {
+#if defined(__i386__) || defined(__x86_64__)
+    std::uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return (std::uint64_t{hi} << 32) | lo;
+#else
+    return 0;
+#endif
+}
+
+// The cycles each part took over the frames since the last report.
+static std::uint64_t g_spent_translate, g_spent_world, g_spent_hand;
+
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 ) {
     State& s = state();
+    const std::uint64_t t0 = cycles();
     s.translator.frame(ram, ram_size, tag, s.frame);
+    g_spent_translate += cycles() - t0;
     ++s.frames;
     if (frame_number - s.world_frame <= 3) {
         place_world(s.frame);
@@ -191,9 +207,16 @@ extern "C" void openrac_gsview_frame(
             s.translator.texture_count(), st.uploads, st.uploads_same, st.upload_bytes / 1024,
             st.chain_broken ? ", chain cut short" : ""
         );
+        // At 733 MHz (the Xbox's Pentium III): microseconds a frame for each part.
+        openrac::log::info(
+            "picture: {} us a frame translating, {} reading the world, {} handing over",
+            g_spent_translate / 733 / 600, g_spent_world / 733 / 600, g_spent_hand / 733 / 600
+        );
+        g_spent_translate = g_spent_world = g_spent_hand = 0;
     }
 #if defined(OPENRAC_XBOX)
     // The world: the level the game has loaded and its camera, when the frame has one.
+    const std::uint64_t t1 = cycles();
     g_world.level = openrac_game_loaded_overlay();
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
@@ -220,7 +243,10 @@ extern "C" void openrac_gsview_frame(
         g_world.tan_x = cam.tan_x;
         g_world.tan_y = cam.tan_y;
     }
+    const std::uint64_t t2 = cycles();
+    g_spent_world += t2 - t1;
     hand_over(s);
+    g_spent_hand += cycles() - t2;
 #else
     for (long f : s.dump) {
         if (f == frame_number) {
