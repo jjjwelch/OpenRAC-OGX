@@ -50,9 +50,10 @@ gaddr openrac_guest_sp = GUEST_STACK_TOP;
 
 // The game's code runs on one thread. Its caches are per thread where threads have cheap
 // thread-locals; the Xbox's are emulated (a lock and a search on every access, and these are
-// read tens of thousands of times a frame), so there they are plain statics, the game thread's.
+// read tens of thousands of times a frame), so there they are statics, the game thread's:
+// `static`, not nothing, or each call would build and clear a 16 KB table on its stack.
 #if defined(OPENRAC_XBOX)
-#define OPENRAC_GUEST_TLS
+#define OPENRAC_GUEST_TLS static
 #else
 #define OPENRAC_GUEST_TLS thread_local
 #endif
