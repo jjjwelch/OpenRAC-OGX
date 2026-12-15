@@ -76,7 +76,8 @@ const XlvMobyClass* Level::moby_class(int class_id) const {
 Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std::vector<MobyDraw>* mobys) {
     Camera c;
     const auto& a = game::rac1::rac1_addresses("rac1-pal", level);
-    const auto s = game::rac1::read_game_state(std::span<const std::uint8_t>(ram, ram_size), a);
+    const std::span<const std::uint8_t> span(ram, ram_size);
+    const auto s = game::rac1::read_game_view(span, a);
     for (int i = 0; i < 3; ++i) {
         c.eye[i] = s.camera_position[static_cast<std::size_t>(i)];
         c.forward[i] = s.forward[static_cast<std::size_t>(i)];
@@ -88,18 +89,20 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
     const float f2 = c.forward[0] * c.forward[0] + c.forward[1] * c.forward[1] + c.forward[2] * c.forward[2];
     if (mobys != nullptr) {
         mobys->clear();
-        for (const auto& m : s.mobys) {
-            // What the game's moby renderer leaves out (as the PC frontend does,
-            // game/common/frontend/frame.cpp): a hidden moby (mode bits 0x81), one whose draw
-            // distance is 0 (the levels' volumes and blockers), one MobyProc's distance test culls.
-            if (m.address + 0x100 > ram_size) {
+        // The mobys the game's moby pass drew this frame, with its own culls (group, hidden, draw
+        // distance, view); one whose draw distance is 0 (the levels' volumes and blockers) too.
+        static std::vector<std::uint32_t> drawn;
+        game::rac1::drawn_mobys(span, a, drawn);
+        for (const std::uint32_t at : drawn) {
+            const std::uint8_t* b = ram + at;
+            if ((b[0x32] | b[0x33]) == 0) {
                 continue;
             }
-            const std::uint8_t* b = ram + m.address;
-            if ((b[0x34] & 0x81) != 0 || (b[0x32] | b[0x33]) == 0
-                || !host::moby_proc_distance_fade(b, s).has_value()) {
+            const auto live = game::rac1::read_live_moby(span, at);
+            if (!live) {
                 continue;
             }
+            const auto& m = *live;
             MobyDraw d;
             d.class_id = m.class_id;
             for (int i = 0; i < 16; ++i) {

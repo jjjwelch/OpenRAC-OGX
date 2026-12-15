@@ -11,9 +11,62 @@
  */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+
+/* Who copies how much: each call's return address and bytes, in a small table that the profile
+ * line reads every 10 s (openrac_xbox_copy_report). Racy between threads; it only counts. */
+#define COPY_SLOTS 512
+static struct {
+    uintptr_t at;
+    uint32_t bytes, calls;
+} g_copies[COPY_SLOTS];
+static uint32_t g_copy_total;
+
+static void count_copy(uintptr_t at, size_t n) {
+    unsigned h = (unsigned)((at * 2654435761u) >> 23) & (COPY_SLOTS - 1), i;
+    g_copy_total += (uint32_t)n;
+    for (i = 0; i < 8; ++i) {
+        unsigned j = (h + i) & (COPY_SLOTS - 1);
+        if (g_copies[j].at == at || g_copies[j].at == 0) {
+            g_copies[j].at = at;
+            g_copies[j].bytes += (uint32_t)n;
+            g_copies[j].calls++;
+            return;
+        }
+    }
+}
+
+/* The biggest copiers since the last report, as text; the counts start again. */
+int openrac_xbox_copy_report(char *out, size_t size, unsigned frames) {
+    size_t at = 0;
+    int k, i;
+    if (frames == 0)
+        frames = 1;
+    at += (size_t)snprintf(out, size, "copies %lu KB a frame:", (unsigned long)(g_copy_total / 1024 / frames));
+    for (k = 0; k < 6 && at < size; ++k) {
+        int best = -1;
+        for (i = 0; i < COPY_SLOTS; ++i)
+            if (g_copies[i].at && (best < 0 || g_copies[i].bytes > g_copies[best].bytes))
+                best = i;
+        if (best < 0 || g_copies[best].bytes == 0)
+            break;
+        at += (size_t)snprintf(out + at, size - at, " %08lx %luKB/%lu", (unsigned long)g_copies[best].at,
+                               (unsigned long)(g_copies[best].bytes / 1024 / frames),
+                               (unsigned long)(g_copies[best].calls / frames));
+        g_copies[best].bytes = 0;
+    }
+    for (i = 0; i < COPY_SLOTS; ++i)
+        g_copies[i].at = 0, g_copies[i].bytes = 0, g_copies[i].calls = 0;
+    g_copy_total = 0;
+    if (at >= size)
+        at = size - 1;
+    out[at] = 0;
+    return (int)at;
+}
 
 void *memcpy(void *dst, const void *src, size_t n) {
     void *d = dst;
+    count_copy((uintptr_t)__builtin_return_address(0), n);
     const void *s = src;
     size_t words = n >> 2, rest = n & 3;
 
@@ -29,6 +82,8 @@ void *memcpy(void *dst, const void *src, size_t n) {
 
 void *memmove(void *dst, const void *src, size_t n) {
     uintptr_t d = (uintptr_t)dst, s = (uintptr_t)src;
+
+    count_copy((uintptr_t)__builtin_return_address(0), n);
 
     /* Forward is safe unless the destination starts inside the source. */
     if (d <= s || d >= s + n)
@@ -56,6 +111,7 @@ void *memmove(void *dst, const void *src, size_t n) {
 
 void *memset(void *dst, int c, size_t n) {
     void *d = dst;
+    count_copy((uintptr_t)__builtin_return_address(0), n);
     uint32_t v = (unsigned char)c;
     size_t words = n >> 2, rest = n & 3;
 

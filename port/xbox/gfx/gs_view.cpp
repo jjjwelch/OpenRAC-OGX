@@ -1182,6 +1182,7 @@ struct Translator::Impl {
                 out->stats.chain_broken = true;
                 return;
             }
+            out->stats.chain_words = static_cast<std::uint32_t>(words.size());
             for (std::uint32_t k = 2; k < 4; ++k) {
                 std::uint32_t v;
                 std::memcpy(&v, ram + addr + 4 * k, 4);

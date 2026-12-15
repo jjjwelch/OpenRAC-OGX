@@ -209,8 +209,8 @@ extern "C" void openrac_gsview_frame(
         );
         // At 733 MHz (the Xbox's Pentium III): microseconds a frame for each part.
         openrac::log::info(
-            "picture: {} us a frame translating, {} reading the world, {} handing over",
-            g_spent_translate / 733 / 600, g_spent_world / 733 / 600, g_spent_hand / 733 / 600
+            "picture: {} us a frame translating ({} chain words), {} reading the world, {} handing over",
+            g_spent_translate / 733 / 600, s.frame.stats.chain_words, g_spent_world / 733 / 600, g_spent_hand / 733 / 600
         );
         g_spent_translate = g_spent_world = g_spent_hand = 0;
     }

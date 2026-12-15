@@ -96,7 +96,8 @@ struct FrameStats {
     std::uint32_t frame_copies = 0;  // Primitives sampling a frame buffer.
     std::uint32_t uploads = 0;       // IMAGE transfers in the list.
     std::uint32_t uploads_same = 0;  // ...of them the same as last time at their place (skipped).
-    std::uint32_t upload_bytes = 0;  // Bytes the transfers wrote (the skipped ones not counted).
+    std::uint32_t upload_bytes = 0;
+    std::uint32_t chain_words = 0;   // Words of the DMA chain walked.  // Bytes the transfers wrote (the skipped ones not counted).
     std::uint32_t vu_calls = 0;      // MSCAL/MSCNT: VU1 work not drawn (the 3D world).
     bool chain_broken = false;       // The walk stopped on a bad tag.
 };

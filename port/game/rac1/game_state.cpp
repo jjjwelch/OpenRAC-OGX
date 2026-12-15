@@ -416,6 +416,43 @@ void read_mobys(std::span<const std::uint8_t> ram, const GameAddresses& a, host:
 
 }  // namespace
 
+host::GameState read_game_view(std::span<const std::uint8_t> ram, const GameAddresses& a) {
+    host::GameState s;
+
+    read_camera(ram, a, s);
+    read_view(ram, a, s);
+    return s;
+}
+
+void drawn_mobys(std::span<const std::uint8_t> ram, const GameAddresses& a, std::vector<std::uint32_t>& out) {
+    out.clear();
+    // The table as read_mobys walks it.
+    auto first = openrac_guest_ram_address_for_size(
+        at<std::uint32_t>(ram, a.moby_first), static_cast<std::uint32_t>(ram.size())
+    );
+    const auto end = openrac_guest_ram_address_for_size(
+        at<std::uint32_t>(ram, a.moby_end), static_cast<std::uint32_t>(ram.size())
+    );
+    const auto start = openrac_guest_ram_address_for_size(
+        at<std::uint32_t>(ram, a.moby_first - 4), static_cast<std::uint32_t>(ram.size())
+    );
+
+    if (start != 0 && start < first && (first - start) % 0x100 == 0) {
+        first = start;
+    }
+
+    if (first == 0 || end <= first || end > ram.size() || (end - first) % 0x100 != 0) {
+        return;
+    }
+
+    for (std::uint32_t m = first; m < end; m += 0x100) {
+        // A live moby (state's sign clear) the moby pass drew this frame.
+        if (ram[m + 0x20] < 0x80 && ram[m + 0x31] != 0) {
+            out.push_back(m);
+        }
+    }
+}
+
 host::GameState read_game_state(std::span<const std::uint8_t> ram, const GameAddresses& a) {
     host::GameState s;
 

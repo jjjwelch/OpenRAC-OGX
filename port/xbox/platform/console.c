@@ -48,6 +48,8 @@ static DWORD g_stall_since, g_stall_reported;
 
 /* Frames that stop for 3 s are reported from the samples (sampler.c), again every 10 s, on the
  * screen and in data\logs\stall.txt. */
+int openrac_xbox_copy_report(char *out, size_t size, unsigned frames); /* fastmem.c */
+
 static void check_stall(void) {
     DWORD now = GetTickCount();
     unsigned long f = g_frame;
@@ -69,6 +71,14 @@ static void check_stall(void) {
             openrac_xbox_sampler_report(prof + at, sizeof(prof) - at);
             prof[sizeof(prof) - 1] = 0;
             openrac_xbox_log_info(prof);
+            {
+                static unsigned long copies_from;
+                at = (size_t)_snprintf(prof, sizeof(prof), "[profile] ");
+                openrac_xbox_copy_report(prof + at, sizeof(prof) - at, (unsigned)(f - copies_from));
+                copies_from = f;
+                prof[sizeof(prof) - 1] = 0;
+                openrac_xbox_log_info(prof);
+            }
         }
         return;
     }

@@ -60,6 +60,12 @@ const GameAddresses& rac1_pal_addresses(std::span<const std::uint8_t> ram);
 // Returns the state; empty moby list when the table pointers are not inside memory.
 host::GameState read_game_state(std::span<const std::uint8_t> ram, const GameAddresses& a);
 
+// The camera and view of read_game_state alone (no fog, no mobys), and the addresses of the mobys
+// the game's moby pass marked drawn this frame (+0x31, mark_drawn_mobys), for a renderer that
+// takes the game's own culling (the Xbox port: walking and testing every moby cost it 3 ms a frame).
+host::GameState read_game_view(std::span<const std::uint8_t> ram, const GameAddresses& a);
+void drawn_mobys(std::span<const std::uint8_t> ram, const GameAddresses& a, std::vector<std::uint32_t>& out);
+
 // The moby at address m as the renderers place it; none when its position or scale is unusable.
 std::optional<host::LiveMoby> read_live_moby(std::span<const std::uint8_t> ram, std::uint32_t m);
 
