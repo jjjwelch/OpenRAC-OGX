@@ -303,6 +303,7 @@ struct Translator::Impl {
                     if (it != store.end() && it->second.last_used != frame_no) {
                         evicted.push_back(ids[i]);
                         store.erase(it);
+                        forget_memo();
                         ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i));
                         break;
                     }
@@ -331,6 +332,7 @@ struct Translator::Impl {
                 }
                 evicted.push_back(it->first);
                 it = store.erase(it);
+                forget_memo();
             } else {
                 ++it;
             }
@@ -597,7 +599,39 @@ struct Translator::Impl {
         return renderer::ct16_to_rgba(static_cast<std::uint16_t>(c16), tx);
     }
 
+    // The last answers of texture_for, by TEX0 and TEXA: the same registers with nothing written
+    // to the chip's memory and no picture changed since give the same texture, without forming
+    // its key and looking it up again (every primitive asks).
+    struct Memo {
+        u64 tex0 = 0, texa = 0;
+        std::uint32_t gen = 0, pic = 0;
+        CachedTexture* c = nullptr;
+    };
+    Memo memo[64];
+
+    void forget_memo() {
+        for (Memo& m : memo) {
+            m.c = nullptr;
+        }
+    }
+
     const CachedTexture* texture_for(u64 tex0_bits) {
+        Memo& mm = memo[(tex0_bits ^ (tex0_bits >> 14) ^ (tex0_bits >> 37)) & 63];
+        if (mm.c != nullptr && mm.tex0 == tex0_bits && mm.texa == texa && mm.gen == mem.gen
+            && mm.pic == picture_version) {
+            mm.c->last_used = frame_no;
+            return mm.c;
+        }
+        const CachedTexture* found = texture_lookup(tex0_bits);
+        mm.tex0 = tex0_bits;
+        mm.texa = texa;
+        mm.gen = mem.gen;
+        mm.pic = picture_version;
+        mm.c = const_cast<CachedTexture*>(found);
+        return found;
+    }
+
+    const CachedTexture* texture_lookup(u64 tex0_bits) {
         const auto t0 = gs::Tex0::decode(tex0_bits);
         const int w = 1 << std::min<std::uint32_t>(t0.tw, 10);
         const int h = 1 << std::min<std::uint32_t>(t0.th, 10);
@@ -1206,6 +1240,17 @@ struct Translator::Impl {
         auto ra = [&](std::uint32_t a) { return a & mask & ~0xFu; };
         auto data = [&](std::uint32_t at, std::uint32_t q) {
             at = ra(at);
+            // Not wrapping past the end of memory: the words in one copy.
+            if (at + q * 16 <= size) {
+                const std::size_t was = words.size(), n = std::size_t{q} * 4;
+                words.resize(was + n);
+                addrs.resize(was + n);
+                std::memcpy(words.data() + was, ram + at, n * 4);
+                for (std::size_t k = 0; k < n; ++k) {
+                    addrs[was + k] = at + 4 * static_cast<std::uint32_t>(k);
+                }
+                return;
+            }
             for (std::uint32_t k = 0; k < q * 4; ++k) {
                 const std::uint32_t a = (at + 4 * k) & mask;
                 std::uint32_t v;
@@ -1363,6 +1408,7 @@ void Translator::picture(std::uint32_t bp, int w, int h, const std::uint8_t* rgb
 
 void Translator::forget(std::uint32_t bp) {
     m->pictures.erase(bp);
+    ++m->picture_version;
 }
 
 void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out) {
