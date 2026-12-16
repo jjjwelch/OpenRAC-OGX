@@ -73,6 +73,10 @@ const XlvMobyClass* Level::moby_class(int class_id) const {
     return nullptr;
 }
 
+#if !defined(OPENRAC_XBOX)
+static long g_dump_frame = 0;  // OPENRAC_MOBY_DUMP: every 600th read
+#endif
+
 Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std::vector<MobyDraw>* mobys) {
     Camera c;
     const auto& a = game::rac1::rac1_addresses("rac1-pal", level);
@@ -91,6 +95,9 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
         mobys->clear();
         // The mobys the game's moby pass drew this frame, with its own culls (group, hidden, draw
         // distance, view); one whose draw distance is 0 (the levels' volumes and blockers) too.
+#if !defined(OPENRAC_XBOX)
+        ++g_dump_frame;
+#endif
         static std::vector<std::uint32_t> drawn;
         game::rac1::drawn_mobys(span, a, drawn);
         for (const std::uint32_t at : drawn) {
@@ -105,14 +112,34 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
             const auto& m = *live;
             MobyDraw d;
             d.class_id = m.class_id;
+            bool finite = true;
             for (int i = 0; i < 16; ++i) {
                 d.matrix[i] = m.matrix[static_cast<std::size_t>(i)];
+                finite = finite && std::isfinite(d.matrix[i]) && std::fabs(d.matrix[i]) < 1.0e6f;
+            }
+            // A moby the game marks drawn whose matrix is not a number (one of Veldin's small
+            // class 1060 ones): the chip draws such vertices as long streaks across the screen.
+            if (!finite) {
+                continue;
             }
             for (int i = 0; i < 4; ++i) {
                 d.sphere[i] = m.world_sphere[static_cast<std::size_t>(i)];
             }
             mobys->push_back(d);
+#if !defined(OPENRAC_XBOX)
+            static const char* dump = std::getenv("OPENRAC_MOBY_DUMP");
+            if (dump != nullptr && g_dump_frame % 600 == 1) {
+                auto len = [&](int k) {
+                    return std::sqrt(d.matrix[k] * d.matrix[k] + d.matrix[k + 1] * d.matrix[k + 1]
+                                     + d.matrix[k + 2] * d.matrix[k + 2]);
+                };
+                std::fprintf(stderr, "moby %4u at %08x pos %.1f %.1f %.1f axes %.3f %.3f %.3f sphere %.1f\n",
+                             d.class_id, at, d.matrix[12], d.matrix[13], d.matrix[14], len(0), len(4),
+                             len(8), d.sphere[3]);
+            }
+#endif
         }
+
     }
     c.valid = std::isfinite(c.eye[0]) && std::isfinite(c.eye[1]) && std::isfinite(c.eye[2]) && f2 > 0.5f
               && f2 < 1.5f;
