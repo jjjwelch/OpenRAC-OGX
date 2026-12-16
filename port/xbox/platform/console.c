@@ -79,6 +79,7 @@ static void check_stall(void) {
                 prof[sizeof(prof) - 1] = 0;
                 openrac_xbox_log_info(prof);
             }
+            openrac_xbox_sampler_dump("T:\\openrac-profile.bin", f);
         }
         return;
     }

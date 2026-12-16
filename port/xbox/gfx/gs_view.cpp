@@ -25,7 +25,11 @@ using u64 = std::uint64_t;
 namespace {
 
 constexpr std::uint32_t kMemBytes = 4u << 20;  // the chip's local memory
-constexpr std::uint32_t kPages = kMemBytes / 8192;
+// Writes are tracked by block (256 bytes): a texture is read again only when a block it spans
+// changed (by 8 KB page, a small upload next to the HUD's fonts had every texture on its page read
+// again each frame).
+constexpr std::uint32_t kGenBytes = 256;
+constexpr std::uint32_t kPages = kMemBytes / kGenBytes;
 
 // The layout a format is stored in: the "H" formats are indices inside 32-bit pixels.
 std::uint8_t layout_of(std::uint8_t psm) {
@@ -101,8 +105,86 @@ struct Memory {
         return static_cast<std::uint32_t>(n % (u64{kMemBytes} * 2));
     }
 
+    // nibble() a page at a time: within a page a pixel's place depends only on where in the page
+    // it is, so one table per layout gives it, and the page's first block the rest.
+    struct PageTable {
+        int pw = 0, ph = 0;
+        std::vector<std::uint32_t> off;  // nibbles from the page's start, row by row
+    };
+    static const PageTable& page_table(std::uint8_t layout) {
+        static PageTable tables[64];  // by layout (a PSM value)
+        const int bits = pixel_bits(layout);
+        const int which = bits == 32 || bits == 24 ? 0 : bits == 16 ? 1 : bits == 8 ? 2 : 3;
+        PageTable& t = tables[layout & 63];
+        if (t.off.empty()) {
+            static const int dims[4][2] = {{64, 32}, {64, 64}, {128, 64}, {128, 128}};
+            t.pw = dims[which][0];
+            t.ph = dims[which][1];
+            t.off.resize(static_cast<std::size_t>(t.pw) * t.ph);
+            for (int y = 0; y < t.ph; ++y) {
+                for (int x = 0; x < t.pw; ++x) {
+                    t.off[static_cast<std::size_t>(y) * t.pw + x] =
+                        static_cast<std::uint32_t>(renderer::swizzle::nibble_address(layout, x, y, 0, 2));
+                }
+            }
+        }
+        return t;
+    }
+
+    // nibble(), through the page tables.
+    static std::uint32_t nibble_fast(std::uint8_t psm, int x, int y, std::uint32_t bp, std::uint32_t bw) {
+        const std::uint8_t layout = layout_of(psm);
+        const PageTable& t = page_table(layout);
+        const int bits = pixel_bits(psm);
+        const std::uint32_t per_row = (bits == 8 || bits == 4) && layout == psm
+                                          ? std::max<std::uint32_t>(bw / 2, 1) : bw;
+        const std::uint32_t page = static_cast<std::uint32_t>(y / t.ph) * per_row
+                                   + static_cast<std::uint32_t>(x / t.pw);
+        const std::uint32_t n = ((bp + page * 32) * 512 + t.off[static_cast<std::size_t>(y % t.ph) * t.pw + x % t.pw]
+                                 + high_nibble(psm)) % (kMemBytes * 2);
+#if !defined(OPENRAC_XBOX)
+        static const bool check = std::getenv("OPENRAC_GSVIEW_CHECK") != nullptr;
+        if (check && n != nibble(psm, x, y, bp, bw)) {
+            std::fprintf(stderr, "nibble_fast: psm %u bp %u bw %u (%d,%d)\n", psm, bp, bw, x, y);
+            std::abort();
+        }
+#endif
+        return n;
+    }
+
+    // Calls `each(x, y, value)` for every pixel of the w x h rectangle at (0, 0) of a `psm`
+    // buffer at block `bp`, `bw` wide: the same values as get(psm, nibble(psm, x, y, bp, bw)).
+    template <class Each>
+    void read_rect(std::uint8_t psm, std::uint32_t bp, std::uint32_t bw, int w, int h, Each each) const {
+        const std::uint8_t layout = layout_of(psm);
+        const PageTable& t = page_table(layout);
+        const int bits = pixel_bits(psm);
+        const std::uint32_t high = high_nibble(psm);
+        const std::uint32_t wrap = kMemBytes * 2;
+        const std::uint32_t per_row = (bits == 8 || bits == 4) && layout == psm
+                                          ? std::max<std::uint32_t>(bw / 2, 1) : bw;
+        for (int y = 0; y < h; ++y) {
+            const std::uint32_t* row = &t.off[static_cast<std::size_t>(y % t.ph) * t.pw];
+            const std::uint32_t page_row = static_cast<std::uint32_t>(y / t.ph) * per_row;
+            for (int x = 0; x < w; ++x) {
+                const std::uint32_t page = page_row + static_cast<std::uint32_t>(x / t.pw);
+                const std::uint32_t nib =
+                    ((bp + page * 32) * 512 + row[x % t.pw] + high) % wrap;
+#if !defined(OPENRAC_XBOX)
+                static const bool check = std::getenv("OPENRAC_GSVIEW_CHECK") != nullptr;
+                if (check && nib != nibble(psm, x, y, bp, bw)) {
+                    std::fprintf(stderr, "read_rect: psm %u bp %u bw %u (%d,%d): %u, not %u\n", psm, bp, bw, x,
+                                 y, nib, nibble(psm, x, y, bp, bw));
+                    std::abort();
+                }
+#endif
+                each(x, y, get(psm, nib));
+            }
+        }
+    }
+
     void touch(std::uint32_t nib) {
-        page_gen[(nib / 2) / 8192] = gen;
+        page_gen[(nib / 2) / kGenBytes] = gen;
     }
 
     // Writes a pixel; its page counts as changed only when the pixel did (the game re-sends the
@@ -171,8 +253,8 @@ struct Memory {
 
     // The newest write to the pages between nibbles `from` and `to` (inclusive, wrapping).
     std::uint32_t newest(std::uint32_t from, std::uint32_t to) const {
-        std::uint32_t p = (from / 2) / 8192;
-        const std::uint32_t last = (to / 2) / 8192;
+        std::uint32_t p = (from / 2) / kGenBytes;
+        const std::uint32_t last = (to / 2) / kGenBytes;
         std::uint32_t g = 0;
         for (std::uint32_t n = 0; n < kPages; ++n) {
             g = std::max(g, page_gen[p]);
@@ -502,7 +584,7 @@ struct Translator::Impl {
     }
 
     void see_page(std::uint32_t nib) {
-        const std::uint32_t pg = (nib / 2) / 8192;
+        const std::uint32_t pg = (nib / 2) / kGenBytes;
         if (page_stamp[pg] != stamp) {
             page_stamp[pg] = stamp;
             pages_seen.push_back(pg);
@@ -515,7 +597,7 @@ struct Translator::Impl {
         // A pixel split across qwords: finish it first (24-bit pixels).
         auto next_pixel = [&](std::uint32_t value) {
             if (trx.y < trx.y0 + trx.h) {
-                const std::uint32_t nib = Memory::nibble(trx.dpsm, trx.x, trx.y, trx.dbp, trx.dbw);
+                const std::uint32_t nib = Memory::nibble_fast(trx.dpsm, trx.x, trx.y, trx.dbp, trx.dbw);
                 see_page(nib);
                 mem.put(trx.dpsm, nib, value);
             }
@@ -579,9 +661,9 @@ struct Translator::Impl {
         for (std::uint32_t yy = 0; yy < r.rrh; ++yy) {
             for (std::uint32_t xx = 0; xx < r.rrw; ++xx) {
                 const std::uint32_t v = mem.get(
-                    b.spsm, Memory::nibble(b.spsm, p.ssax + xx, p.ssay + yy, b.sbp, b.sbw)
+                    b.spsm, Memory::nibble_fast(b.spsm, p.ssax + xx, p.ssay + yy, b.sbp, b.sbw)
                 );
-                mem.put(b.dpsm, Memory::nibble(b.dpsm, p.dsax + xx, p.dsay + yy, b.dbp, b.dbw), v);
+                mem.put(b.dpsm, Memory::nibble_fast(b.dpsm, p.dsax + xx, p.dsay + yy, b.dbp, b.dbw), v);
             }
         }
         ++mem.gen;
@@ -595,9 +677,9 @@ struct Translator::Impl {
         const std::uint32_t pos = renderer::csm1_position(index & 0xFF);
         const int x = static_cast<int>(pos % 16), y = static_cast<int>(pos / 16);
         if (cpsm == gs::kPsmct32 || cpsm == gs::kPsmct24) {
-            return mem.get(gs::kPsmct32, Memory::nibble(gs::kPsmct32, x, y, cbp, 1));
+            return mem.get(gs::kPsmct32, Memory::nibble_fast(gs::kPsmct32, x, y, cbp, 1));
         }
-        const std::uint32_t c16 = mem.get(cpsm, Memory::nibble(cpsm, x, y, cbp, 1));
+        const std::uint32_t c16 = mem.get(cpsm, Memory::nibble_fast(cpsm, x, y, cbp, 1));
         return renderer::ct16_to_rgba(static_cast<std::uint16_t>(c16), tx);
     }
 
@@ -667,15 +749,15 @@ struct Translator::Impl {
         const std::string key = kb;
         CachedTexture* c = &current(key);
         if (c->first == 0 && c->last == 0) {
-            c->first = Memory::nibble(t0.psm, 0, 0, t0.tbp0, t0.tbw);
-            c->last = Memory::nibble(t0.psm, w - 1, h - 1, t0.tbp0, t0.tbw);
+            c->first = Memory::nibble_fast(t0.psm, 0, 0, t0.tbp0, t0.tbw);
+            c->last = Memory::nibble_fast(t0.psm, w - 1, h - 1, t0.tbp0, t0.tbw);
             // The whole rectangle's pages: the corners' nibbles bound a buffer's pages in order.
-            c->last = std::max(c->last, Memory::nibble(t0.psm, w - 1, 0, t0.tbp0, t0.tbw));
-            c->last = std::max(c->last, Memory::nibble(t0.psm, 0, h - 1, t0.tbp0, t0.tbw));
+            c->last = std::max(c->last, Memory::nibble_fast(t0.psm, w - 1, 0, t0.tbp0, t0.tbw));
+            c->last = std::max(c->last, Memory::nibble_fast(t0.psm, 0, h - 1, t0.tbp0, t0.tbw));
             c->has_clut = indexed;
             if (indexed) {
-                c->clut_first = Memory::nibble(gs::kPsmct32, 0, 0, t0.cbp, 1);
-                c->clut_last = Memory::nibble(gs::kPsmct32, 15, 15, t0.cbp, 1);
+                c->clut_first = Memory::nibble_fast(gs::kPsmct32, 0, 0, t0.cbp, 1);
+                c->clut_last = Memory::nibble_fast(gs::kPsmct32, 15, 15, t0.cbp, 1);
             }
         }
         std::uint32_t newest = mem.newest(c->first, c->last);
@@ -699,9 +781,7 @@ struct Translator::Impl {
         }
         std::vector<std::uint32_t> texels(static_cast<std::size_t>(w) * h, 0);
         std::uint64_t hash = 1469598103934665603ull;
-        for (int y = 0; y < h; ++y) {
-            for (int x = 0; x < w; ++x) {
-                const std::uint32_t v = mem.get(t0.psm, Memory::nibble(t0.psm, x, y, t0.tbp0, t0.tbw));
+        mem.read_rect(t0.psm, t0.tbp0, t0.tbw, w, h, [&](int x, int y, std::uint32_t v) {
                 std::uint32_t colour;
                 if (indexed) {
                     colour = palette[v & (pixel_bits(t0.psm) == 4 ? 0xF : 0xFF)];
@@ -718,8 +798,7 @@ struct Translator::Impl {
                 const std::uint32_t out_texel = (colour & 0xFFFFFF) | (a << 24);
                 texels[static_cast<std::size_t>(y) * w + x] = out_texel;
                 hash = (hash ^ out_texel) * 1099511628211ull;
-            }
-        }
+        });
         const std::uint32_t first = c->first, last = c->last, cf = c->clut_first, cl = c->clut_last;
         const bool hc = c->has_clut;
         c = &version_for(key, hash, texels, w, h);

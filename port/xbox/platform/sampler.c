@@ -21,7 +21,10 @@
  * interrupt enters at the kernel's own privilege, when the current thread (KPCR.PrcbData.
  * CurrentThread, fs:[0x28]) is the game's; then it goes on to the kernel's handler. */
 #define CLOCK_VECTOR 0x30
-#define SAMPLES 1024
+/* The ring: about 16 s of samples (a millisecond apart), for the profile file; the log's line
+ * counts the latest second of them. */
+#define SAMPLES 16384
+#define RECENT 1024
 
 volatile DWORD openrac_xbox_hook_thread;
 volatile DWORD openrac_xbox_hook_original;
@@ -40,7 +43,7 @@ __asm__(
     "    jne 1f\n"
     "    movl 8(%esp), %eax\n"
     "    movl _openrac_xbox_hook_next, %ecx\n"
-    "    andl $1023, %ecx\n"
+    "    andl $16383, %ecx\n"
     "    movl %eax, _openrac_xbox_hook_samples(,%ecx,4)\n"
     "    incl _openrac_xbox_hook_next\n"
     "1:\n"
@@ -103,15 +106,15 @@ void openrac_xbox_sampler_start(void) {
 
 /* The most frequent addresses in the latest samples, most frequent first, as text. */
 int openrac_xbox_sampler_report(char *out, size_t size) {
-    DWORD copy[SAMPLES];
+    static DWORD copy[RECENT];
     DWORD top_addr[12] = {0};
     unsigned top_count[12] = {0};
     DWORD taken = openrac_xbox_hook_next;
-    int n = taken < SAMPLES ? (int)taken : SAMPLES, i, j, k;
+    int n = taken < RECENT ? (int)taken : RECENT, i, j, k;
     size_t at = 0;
 
     for (i = 0; i < n; ++i)
-        copy[i] = openrac_xbox_hook_samples[i];
+        copy[i] = openrac_xbox_hook_samples[(taken - (DWORD)n + (DWORD)i) & (SAMPLES - 1)];
     /* Count each distinct address (n is small: a plain count is enough). */
     for (i = 0; i < n; ++i) {
         unsigned c = 0;
@@ -139,4 +142,38 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
         at = size - 1;
     out[at] = 0;
     return (int)at;
+}
+
+/* Appends the samples taken since the last call to `path` (a new file at the session's first
+ * call), as a chunk: "PRF1", the frame, the count, then the addresses (little-endian words). The
+ * file stops growing at 8 MB. Symbolised on the PC against the build's symbols. */
+void openrac_xbox_sampler_dump(const char *path, unsigned long frame) {
+    static DWORD dumped;
+    static int started;
+    static DWORD written;
+    static DWORD chunk[SAMPLES];
+    const DWORD now = openrac_xbox_hook_next;
+    DWORD count = now - dumped, i, put = 0;
+    DWORD head[3];
+    HANDLE f;
+
+    if (count > SAMPLES)
+        count = SAMPLES;
+    dumped = now;
+    if (count == 0 || written > (8u << 20))
+        return;
+    for (i = 0; i < count; ++i)
+        chunk[i] = openrac_xbox_hook_samples[(now - count + i) & (SAMPLES - 1)];
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, started ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    started = 1;
+    SetFilePointer(f, 0, NULL, FILE_END);
+    memcpy(&head[0], "PRF1", 4);
+    head[1] = (DWORD)frame;
+    head[2] = count;
+    WriteFile(f, head, sizeof head, &put, NULL);
+    WriteFile(f, chunk, count * 4, &put, NULL);
+    written += sizeof head + count * 4;
+    CloseHandle(f);
 }
