@@ -191,6 +191,7 @@ struct Transfer {
     std::vector<std::uint8_t> pending;  // the transfer's bytes so far (applied when complete)
     std::size_t expect = 0;
     std::size_t got = 0;   // bytes received
+    void* last = nullptr;  // that last transfer (a LastUpload), while match is 1
     int match = -1;        // its bytes so far the same as the last transfer to its place: 1 yes,
                            // 0 no (they are in `pending`), -1 not looked at yet
     std::uint32_t dbp = 0, dbw = 0;
@@ -395,10 +396,11 @@ struct Translator::Impl {
             auto it = last_uploads.find(transfer_key());
             trx.match = it != last_uploads.end() && it->second.bytes.size() == trx.expect
                                 && pages_unchanged(it->second) ? 1 : 0;
+            trx.last = trx.match == 1 ? &it->second : nullptr;
         }
         const std::size_t take = std::min(bytes, trx.expect - trx.got);
         if (trx.match == 1) {
-            LastUpload& lu = last_uploads.find(transfer_key())->second;
+            LastUpload& lu = *static_cast<LastUpload*>(trx.last);
             if (std::memcmp(lu.bytes.data() + trx.got, data, take) == 0) {
                 trx.got += take;
                 if (trx.got >= trx.expect) {
@@ -490,7 +492,7 @@ struct Translator::Impl {
     // Forgets transfers not sent for a while.
     void forget_uploads() {
         for (auto it = last_uploads.begin(); it != last_uploads.end();) {
-            if (it->second.used + 120 < frame_no) {
+            if (it->second.used + 120 < frame_no && &it->second != trx.last) {
                 last_upload_bytes -= it->second.bytes.size();
                 it = last_uploads.erase(it);
             } else {
@@ -1242,12 +1244,12 @@ struct Translator::Impl {
             at = ra(at);
             // Not wrapping past the end of memory: the words in one copy.
             if (at + q * 16 <= size) {
-                const std::size_t was = words.size(), n = std::size_t{q} * 4;
-                words.resize(was + n);
-                addrs.resize(was + n);
-                std::memcpy(words.data() + was, ram + at, n * 4);
+                const std::size_t n = std::size_t{q} * 4;
+                const auto* from = reinterpret_cast<const std::uint32_t*>(ram + at);
+                words.insert(words.end(), from, from + n);  // copied, not first zeroed
+                addrs.reserve(addrs.size() + n);
                 for (std::size_t k = 0; k < n; ++k) {
-                    addrs[was + k] = at + 4 * static_cast<std::uint32_t>(k);
+                    addrs.push_back(at + 4 * static_cast<std::uint32_t>(k));
                 }
                 return;
             }
@@ -1368,9 +1370,24 @@ struct Translator::Impl {
                     while (i < n && (addrs[i] & 15) != 0) {
                         ++i;
                     }
-                    while (qw-- > 0 && i + 4 <= n) {
+                    while (qw > 0 && i + 4 <= n) {
+                        // Image data: a run of its qwords in one piece.
+                        if ((gif.mode == 2 || gif.mode == 3) && gif.loops > 1) {
+                            std::uint32_t k = std::min<std::uint32_t>(gif.loops, qw);
+                            k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>((n - i) / 4));
+                            write_pixels(reinterpret_cast<const std::uint8_t*>(&words[i]), std::size_t{k} * 16);
+                            out->stats.gif_qwords += k;
+                            gif.loops -= k;
+                            if (gif.loops == 0) {
+                                gif.mode = -1;
+                            }
+                            qw -= k;
+                            i += std::size_t{k} * 4;
+                            continue;
+                        }
                         gif_qword(&words[i]);
                         i += 4;
+                        --qw;
                     }
                     break;
                 }
