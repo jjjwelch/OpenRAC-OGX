@@ -491,6 +491,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             world._43 += c->eye[2];
         }
         D3DDevice_SetTransform(D3DTS_WORLD, &world);
+        /* The chip keeps transformed vertices by index between draws: the same mesh again at
+         * another matrix (or another mesh at the same stream) could reuse a vertex transformed
+         * for the last one, a triangle reaching from there to here. */
+        D3DDevice_FlushVertexCache();
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
         D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, sky ? depth_clip_was : D3DDCC_CULLPRIMITIVE);
 
@@ -519,6 +523,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             continue;
         memcpy(&world, m->matrix, sizeof world);
         D3DDevice_SetTransform(D3DTS_WORLD, &world);
+        /* The chip keeps transformed vertices by index between draws: the same mesh again at
+         * another matrix (or another mesh at the same stream) could reuse a vertex transformed
+         * for the last one, a triangle reaching from there to here. */
+        D3DDevice_FlushVertexCache();
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
     }
