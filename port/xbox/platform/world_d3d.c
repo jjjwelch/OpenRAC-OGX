@@ -406,6 +406,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         D3DVSD_STREAM(1), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
         D3DVSD_END()};
     D3DMATRIX view, proj, world;
+    DWORD depth_clip_was = 0;
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
     const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0;
@@ -468,6 +469,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
     forget_state();
     g_draws = 0;
+    /* The chip does not clip a triangle at the near plane: one with a corner behind the camera
+     * is drawn smeared across the screen (long streaks from buildings near the camera). Such
+     * triangles are dropped instead (D3DDCC_CULLPRIMITIVE: any corner outside the depth range),
+     * as the PS2's own renderers cull them; not the sky's, which surround the camera. */
+    D3DDevice_GetRenderState(D3DRS_DEPTHCLIPCONTROL, &depth_clip_was);
 
     nvis = cull(c);
     for (v = 0; v < nvis; ++v) {
@@ -486,6 +492,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         D3DDevice_SetTransform(D3DTS_WORLD, &world);
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
+        D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, sky ? depth_clip_was : D3DDCC_CULLPRIMITIVE);
 
         if (own_colours != current_decl) {
             D3DDevice_SetVertexShader(own_colours ? g_decl_colours : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
@@ -497,6 +504,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     mobys_drawn = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
     D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
         const openrac_gs_moby *m = &c->mobys[v];
@@ -540,6 +548,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, depth_clip_was);
     D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
     D3DDevice_SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 }
