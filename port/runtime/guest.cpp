@@ -148,18 +148,20 @@ private:
 
     // Returns the slot `key` hashes to.
     static std::size_t slot(const Key& key) {
-        std::uint64_t h = 0;
+        std::uint32_t h = 0;
 
-        // Mix in each part, multiplying by 2^64 over the golden ratio (Fibonacci hashing).
+        // Mix in each part, multiplying by 2^32 over the golden ratio (Fibonacci hashing), in
+        // 32 bits: the parts are 32-bit, and the Xbox's processor multiplies 64-bit numbers in
+        // several steps (this runs tens of thousands of times a frame).
         std::apply(
             [&h](const auto&... part) {
-                ((h = (h ^ static_cast<std::uint64_t>(part)) * 0x9E3779B97F4A7C15ull), ...);
+                ((h = (h ^ static_cast<std::uint32_t>(part)) * 0x9E3779B1u), ...);
             },
             key
         );
 
         // The top bits are the best mixed, so they pick the slot.
-        return static_cast<std::size_t>(h >> (64 - kSlotBits));
+        return static_cast<std::size_t>(h >> (32 - kSlotBits));
     }
 
     std::array<Entry, std::size_t{1} << kSlotBits> m_entries{};  // The slots.
@@ -1173,9 +1175,28 @@ int loaded_overlay() {
 extern "C" {
 
 openrac_host_fn openrac_guest_function(gaddr address) {
+    // The answers found here, by address and the overlay loaded: each look-up below is a few
+    // hash tables (several percent of the Xbox's game thread, which calls through function
+    // pointers all the time). Emptied when the functions change (forget_answers).
+    struct Kept {
+        gaddr address;
+        int overlay;
+        unsigned generation;
+        openrac_host_fn fn;
+    };
+    OPENRAC_GUEST_TLS Kept kept[512];
+    const int overlay = g_functions.overlay_source != nullptr ? g_functions.overlay_source() : g_functions.overlay;
+    const unsigned generation = g_answer_generation.load(std::memory_order_relaxed) + 1;
+    Kept& k = kept[(address >> 2) & 511];
+    if (k.generation == generation && k.address == address && k.overlay == overlay) {
+        return k.fn;
+    }
+
     // The port has a function at this address: it, or where its folded wrapper goes.
     if (const Entry* e = find(address)) {
-        return follow_wrappers(address, e);
+        const openrac_host_fn fn = follow_wrappers(address, e);
+        k = Kept{address, overlay, generation, fn};
+        return fn;
     }
 
     // In another level's update (openrac_guest_foreign_enter), a callback the loaded program set

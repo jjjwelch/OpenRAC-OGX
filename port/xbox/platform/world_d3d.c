@@ -96,8 +96,13 @@ static struct {
 static int g_use_cells = 1;
 
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
- * view and projection in c4-c7 (rows for column vectors), 1.0 in c8. Two handles: colours from
- * the vertices (stream 0), or an instance's own (stream 1). */
+ * view and projection in c4-c7 (rows for column vectors), c8 = (1, the near plane, 0, -1). Two
+ * handles: colours from the vertices (stream 0), or an instance's own (stream 1).
+ *
+ * A corner nearer than the near plane (or behind the eye) gets a depth whose quotient by w is
+ * negative, so D3DDCC_CULLPRIMITIVE drops its triangle: the chip does not clip at the near plane,
+ * and the reciprocal of w that Direct3D's appended viewport code takes is clamped, so such a
+ * corner landed near the middle of the screen (the band from a building to Ratchet's feet). */
 static DWORD g_shader_own, g_shader_inst;
 static int g_shader_tried;
 static const char kShader[] =
@@ -106,10 +111,14 @@ static const char kShader[] =
     "dp4 r0.y, v0, c1\n"
     "dp4 r0.z, v0, c2\n"
     "mov r0.w, c8.x\n"
-    "dp4 oPos.x, r0, c4\n"
-    "dp4 oPos.y, r0, c5\n"
-    "dp4 oPos.z, r0, c6\n"
-    "dp4 oPos.w, r0, c7\n"
+    "dp4 r1.x, r0, c4\n"
+    "dp4 r1.y, r0, c5\n"
+    "dp4 r1.z, r0, c6\n"
+    "dp4 r1.w, r0, c7\n"
+    "slt r2.x, r1.w, c8.y\n"
+    "mad r2.y, r1.w, c8.w, -r1.z\n"
+    "mad oPos.z, r2.x, r2.y, r1.z\n"
+    "mov oPos.xyw, r1\n"
     "mov oD0, v3\n"
     "mov oT0, v9\n";
 
@@ -832,7 +841,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         for (i = 0; i < 4; ++i)
             for (k = 0; k < 4; ++k)
                 cam[i * 4 + k] = vp.m[k][i];
-        cam[16] = cam[17] = cam[18] = cam[19] = 1.0f;
+        cam[16] = 1.0f;
+        cam[17] = n_plane;
+        cam[18] = 0.0f;
+        cam[19] = -1.0f;
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
         for (v = 0; v < g_w.cell_count; ++v) {
             const struct Cell *cell = &g_w.cells[v];

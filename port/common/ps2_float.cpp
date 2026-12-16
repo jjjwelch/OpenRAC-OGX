@@ -148,22 +148,21 @@ s32 ftoi(u32 x, int n) {
         return negative ? std::numeric_limits<s32>::min() : std::numeric_limits<s32>::max();
     }
 
-    // The magnitude times 2^n, exact in a double, truncated toward zero.
-    double v = std::trunc(static_cast<double>(to_float(x & ~kSign)) * std::ldexp(1.0, n));
+    // The magnitude times 2^n, truncated toward zero, in integers (the long-double trunc and
+    // ldexp this replaces were a few percent of the Xbox's game thread): the 24-bit mantissa
+    // shifted by the exponent less 150, plus n. From 2^31 up it saturates (documented).
+    const int shift = e - 150 + n;
+    const u32 m = (x & 0x7f'ffff) | 0x80'0000;
 
-    // The sign goes back on after truncation, so negative values also truncate toward zero.
-    if (negative) {
-        v = -v;
+    if (shift >= 8) {
+        return negative ? std::numeric_limits<s32>::min() : std::numeric_limits<s32>::max();
     }
 
-    // Values past the s32 range saturate, as the VU's ftoi does (documented).
-    v = std::clamp(
-        v,
-        static_cast<double>(std::numeric_limits<s32>::min()),
-        static_cast<double>(std::numeric_limits<s32>::max())
-    );
-
-    return static_cast<s32>(v);
+    if (shift <= -24) {
+        return 0;
+    }
+    const u32 magnitude = shift >= 0 ? m << shift : m >> -shift;
+    return negative ? -static_cast<s32>(magnitude) : static_cast<s32>(magnitude);
 }
 
 }  // namespace openrac::ps2
