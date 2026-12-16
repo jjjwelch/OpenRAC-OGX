@@ -67,6 +67,12 @@ extern "C" void openrac_ee_float_mode(int round_nearest, int keep_denormals) {
     // when FXSAVE's MXCSR mask lists it. Every x86-64 processor has it.
     std::uint32_t mode = 0x8000u;
 
+    // SSE's own rounding control (bits 13-14) toward zero too: where the C library's fesetround
+    // only keeps a software flag (the Xbox's picolibc), SSE would still round to nearest.
+    if (!round_nearest) {
+        mode |= 0x6000u;
+    }
+
     if (denormals_are_zero_supported()) {
         mode |= 0x0040u;
     }

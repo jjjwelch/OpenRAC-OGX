@@ -6,6 +6,8 @@
 // port's own C that computes as the console does. The games' library links it
 // (cmake/Games.cmake).
 
+// The functions themselves: not the inline fast paths that call them.
+#define OPENRAC_PS2FLOAT_NO_FAST 1
 #include "openrac/ps2float.h"
 
 #include <bit>

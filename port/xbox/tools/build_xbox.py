@@ -38,7 +38,10 @@ BUILTINS = next((LLVM / "lib/clang").glob("*/lib/windows/libclang_rt.builtins-i3
 # _WIN32 is undefined: OpenRAC's code must take neither its desktop-Windows paths nor assume a
 # POSIX system without asking for OPENRAC_XBOX.
 COMMON = [
-    "-target", "i686-pc-windows-gnu", "-march=pentium3", "-mlong-double-64", "-O2", "-g0",
+    # Floats in SSE, not x87: single precision as on the EE and the port's other hosts, the
+    # game thread's SSE rounding toward zero (openrac_ee_float_mode), and faster.
+    "-target", "i686-pc-windows-gnu", "-march=pentium3", "-mfpmath=sse", "-mlong-double-64",
+    "-O2", "-g0",
     # Not -ffreestanding / -fno-builtin (RXDK's recipe has them): with them every small memcpy
     # (the port reads game memory through 4-byte ones), memset and sqrtf is a call into picolibc's
     # byte-at-a-time routines; the compiler's builtins are what the port is written for.
