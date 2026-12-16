@@ -74,6 +74,8 @@ static struct {
     XlvSubmesh *submeshes;
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
+    uint8_t *cpu_vertices;          /* the vertices again in cached memory, for clipping (24 bytes each) */
+    uint32_t *cpu_colours;          /* the instances' colours again, likewise */
     D3DVertexBuffer *colour_streams; /* per instance's submeshes, for instances with colours */
     uint32_t *colour_stream_first;   /* per instance: its first in colour_streams, or ~0 */
     D3DIndexBuffer index_header;
@@ -152,6 +154,8 @@ static void unload(void) {
     free(g_w.submeshes);
     free(g_w.instances);
     free(g_w.sub_streams);
+    free(g_w.cpu_vertices);
+    free(g_w.cpu_colours);
     free(g_w.colour_streams);
     free(g_w.colour_stream_first);
     free(g_w.visible);
@@ -255,15 +259,21 @@ static int load(int number) {
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
     g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                   g_w.h.moby_classes.count * sizeof(XlvMobyClass));
+    /* The vertices and colours are read into cached memory first and kept there: the triangles
+     * that reach behind the camera are clipped on the CPU from these (write-combined memory is
+     * slow to read). */
+    g_w.cpu_vertices = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
+    g_w.cpu_colours = (uint32_t *)alloc_read(f, g_w.h.colours.offset, g_w.h.colours.count * 4);
     if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !read_at(f, g_w.h.vertices.offset, g_w.vertex_mem, g_w.h.vertices.count * 24)
-        || !read_at(f, g_w.h.colours.offset, g_w.colour_mem, g_w.h.colours.count * 4)) {
+        || !g_w.cpu_vertices || !g_w.cpu_colours) {
         CloseHandle(f);
         log_line("world: level %d did not fit or could not be read", number, 0, 0);
         unload();
         return 0;
     }
     CloseHandle(f);
+    memcpy(g_w.vertex_mem, g_w.cpu_vertices, g_w.h.vertices.count * 24);
+    memcpy(g_w.colour_mem, g_w.cpu_colours, g_w.h.colours.count * 4);
 
     /* A stream per submesh: its vertices. */
     g_w.sub_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
@@ -379,15 +389,12 @@ static uint32_t g_draws; /* draw calls this frame */
 
 /* Sets what `sub` needs and draws it, with its vertices from `stream` and colours from `colours`
  * (NULL: its own). Sets only what changed since the last (g_set). */
-static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVertexBuffer *colours, int sky) {
+static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
                           ? g_w.textures[sub->texture] : NULL;
     const int textured = tex != NULL;
     const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky, zwrite = !sky && sub->alpha != 2;
 
-    D3DDevice_SetStreamSource(0, stream, 24);
-    if (colours)
-        D3DDevice_SetStreamSource(1, colours, 4);
     if (tex != g_set.tex) {
         D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
         g_set.tex = tex;
@@ -419,6 +426,13 @@ static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVert
         D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
         g_set.zwrite = zwrite;
     }
+}
+
+static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVertexBuffer *colours, int sky) {
+    D3DDevice_SetStreamSource(0, stream, 24);
+    if (colours)
+        D3DDevice_SetStreamSource(1, colours, 4);
+    submesh_state(sub, sky);
     D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
     ++g_draws;
 }
@@ -721,6 +735,139 @@ void openrac_xbox_world_toggle(void) {
     openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
 }
 
+/* ---- Triangles reaching behind the camera ----
+ *
+ * The chip does not clip at the near plane, and the shader drops a triangle with a corner nearer
+ * than it; the part of such a triangle in front is drawn here instead, clipped on the CPU (the
+ * ground behind Ratchet stays whole). Only meshes whose sphere crosses the plane are looked at. */
+
+#define CLIP_NEAR 0.105f /* just past the near plane (0.1), which the shader's test uses */
+
+typedef struct {
+    float x, y, z;
+    DWORD colour;
+    float u, v;
+} ClipVertex;
+
+static ClipVertex g_clip[3 * 1024];
+static uint32_t g_clip_count, g_clip_tris;
+
+static DWORD lerp_colour(DWORD a, DWORD b, float t) {
+    DWORD out = 0;
+    int shift;
+    for (shift = 0; shift < 32; shift += 8) {
+        const float ca = (float)((a >> shift) & 0xFF), cb = (float)((b >> shift) & 0xFF);
+        out |= ((DWORD)(ca + (cb - ca) * t + 0.5f) & 0xFF) << shift;
+    }
+    return out;
+}
+
+static void clip_flush(const XlvSubmesh *sub, int sky) {
+    if (g_clip_count == 0)
+        return;
+    submesh_state(sub, sky);
+    D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, g_clip_count, g_clip, sizeof(ClipVertex));
+    g_clip_tris += g_clip_count / 3;
+    g_clip_count = 0;
+    ++g_draws;
+}
+
+/* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles that cross the
+ * plane CLIP_NEAR in front of the eye, clipped to it, in world space (the fixed pipeline, world
+ * identity). `colours`: the instance's own colours (cpu_colours from its first), or NULL. */
+static void clip_mesh(const openrac_gs_world *c, const float *m, const float *offset, const XlvMesh *mesh,
+                      const uint32_t *colours, int sky) {
+    float rows[12];
+    uint32_t s, at = 0;
+    int r, k;
+    for (r = 0; r < 3; ++r)
+        for (k = 0; k < 4; ++k)
+            rows[r * 4 + k] = m[k * 4 + r];
+    if (offset) {
+        rows[3] += offset[0];
+        rows[7] += offset[1];
+        rows[11] += offset[2];
+    }
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+        const uint16_t *idx = g_w.indices + sub->first_index;
+        uint32_t t;
+        for (t = 0; t + 2 < sub->indices; t += 3) {
+            ClipVertex v[3], out[4];
+            float d[3];
+            int inside = 0, n = 0, a;
+            for (k = 0; k < 3; ++k) {
+                const uint32_t i = idx[t + k];
+                const float *p = (const float *)(g_w.cpu_vertices + (size_t)(sub->first_vertex + i) * 24);
+                float rel[3];
+                v[k].x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
+                v[k].y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
+                v[k].z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
+                memcpy(&v[k].colour, p + 3, 4);
+                if (colours)
+                    v[k].colour = colours[at + i];
+                v[k].u = p[4];
+                v[k].v = p[5];
+                rel[0] = v[k].x - c->eye[0];
+                rel[1] = v[k].y - c->eye[1];
+                rel[2] = v[k].z - c->eye[2];
+                d[k] = dot3(rel, c->forward) - CLIP_NEAR;
+                inside += d[k] >= 0.0f;
+            }
+            if (inside == 0 || inside == 3)
+                continue;
+            /* The triangle's corners in front, and where its edges cross the plane. */
+            for (a = 0; a < 3; ++a) {
+                const int b = (a + 1) % 3;
+                if (d[a] >= 0.0f)
+                    out[n++] = v[a];
+                if ((d[a] >= 0.0f) != (d[b] >= 0.0f)) {
+                    const float f = d[a] / (d[a] - d[b]);
+                    ClipVertex *o = &out[n++];
+                    o->x = v[a].x + (v[b].x - v[a].x) * f;
+                    o->y = v[a].y + (v[b].y - v[a].y) * f;
+                    o->z = v[a].z + (v[b].z - v[a].z) * f;
+                    o->u = v[a].u + (v[b].u - v[a].u) * f;
+                    o->v = v[a].v + (v[b].v - v[a].v) * f;
+                    o->colour = lerp_colour(v[a].colour, v[b].colour, f);
+                }
+            }
+            if (g_clip_count + 6 > sizeof g_clip / sizeof g_clip[0])
+                clip_flush(sub, sky);
+            for (a = 1; a + 1 < n; ++a) {
+                g_clip[g_clip_count++] = out[0];
+                g_clip[g_clip_count++] = out[a];
+                g_clip[g_clip_count++] = out[a + 1];
+            }
+        }
+        clip_flush(sub, sky);
+        at += sub->vertices;
+    }
+}
+
+/* Whether a sphere crosses the clipping plane in front of the eye. */
+static int crosses_near(const openrac_gs_world *c, const float *centre, float radius) {
+    const float rel[3] = {centre[0] - c->eye[0], centre[1] - c->eye[1], centre[2] - c->eye[2]};
+    const float z = dot3(rel, c->forward);
+    return z - radius < CLIP_NEAR && z + radius > CLIP_NEAR;
+}
+
+/* The shader's matrix (c0-c2): the column-major `m` (plus `offset`, or NULL) as rows. */
+static void shader_matrix(const float *m, const float *offset) {
+    float rows[12];
+    int r, k;
+    for (r = 0; r < 3; ++r)
+        for (k = 0; k < 4; ++k)
+            rows[r * 4 + k] = m[k * 4 + r];
+    if (offset) {
+        rows[3] += offset[0];
+        rows[7] += offset[1];
+        rows[11] += offset[2];
+    }
+    D3DDevice_SetVertexShaderConstant(0, rows, 3);
+    D3DDevice_FlushVertexCache();
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     static const DWORD decl[] = {
         D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
@@ -732,7 +879,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
     const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
-    int current_decl = -1, use_cells;
+    int current_decl = -1, use_cells, shaders;
+    uint32_t clipped_mobys[64], nclipped = 0;
+    static const D3DMATRIX identity = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
 
@@ -791,13 +940,34 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
     forget_state();
     g_draws = 0;
+    g_clip_tris = 0;
     /* The chip does not clip a triangle at the near plane: one with a corner behind the camera
      * is drawn smeared across the screen (long streaks from buildings near the camera). Such
      * triangles are dropped instead (D3DDCC_CULLPRIMITIVE: any corner outside the depth range),
      * as the PS2's own renderers cull them; not the sky's, which surround the camera. */
     D3DDevice_GetRenderState(D3DRS_DEPTHCLIPCONTROL, &depth_clip_was);
 
-    use_cells = g_use_cells && g_w.cells != NULL;
+    /* The shader's camera (c4-c8), for the cells and the mobys. */
+    shaders = make_shaders();
+    if (shaders) {
+        D3DMATRIX vp;
+        float cam[20];
+        int i, k;
+        for (i = 0; i < 4; ++i)
+            for (k = 0; k < 4; ++k)
+                vp.m[i][k] = view.m[i][0] * proj.m[0][k] + view.m[i][1] * proj.m[1][k]
+                             + view.m[i][2] * proj.m[2][k] + view.m[i][3] * proj.m[3][k];
+        /* Rows for column vectors: the row-vector matrix's columns. */
+        for (i = 0; i < 4; ++i)
+            for (k = 0; k < 4; ++k)
+                cam[i * 4 + k] = vp.m[k][i];
+        cam[16] = 1.0f;
+        cam[17] = n_plane;
+        cam[18] = 0.0f;
+        cam[19] = -1.0f;
+        D3DDevice_SetVertexShaderConstant(4, cam, 5);
+    }
+    use_cells = g_use_cells && g_w.cells != NULL && shaders;
     nvis = cull(c, !use_cells);
     for (v = 0; v < nvis; ++v) {
         const uint32_t ii = g_w.visible[v];
@@ -830,22 +1000,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
     /* The static level: the command buffers of the cells in view, the camera in c4-c8. */
     if (use_cells) {
-        D3DMATRIX vp;
-        float cam[20];
-        int i, k;
-        for (i = 0; i < 4; ++i)
-            for (k = 0; k < 4; ++k)
-                vp.m[i][k] = view.m[i][0] * proj.m[0][k] + view.m[i][1] * proj.m[1][k]
-                             + view.m[i][2] * proj.m[2][k] + view.m[i][3] * proj.m[3][k];
-        /* Rows for column vectors: the row-vector matrix's columns. */
-        for (i = 0; i < 4; ++i)
-            for (k = 0; k < 4; ++k)
-                cam[i * 4 + k] = vp.m[k][i];
-        cam[16] = 1.0f;
-        cam[17] = n_plane;
-        cam[18] = 0.0f;
-        cam[19] = -1.0f;
-        D3DDevice_SetVertexShaderConstant(4, cam, 5);
         for (v = 0; v < g_w.cell_count; ++v) {
             const struct Cell *cell = &g_w.cells[v];
             float d[3];
@@ -869,13 +1023,27 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
          * idea of it is true (record_start's states, outside a recording). */
         record_start();
         current_decl = -1;
+
+        /* The parts in front of the camera of the static triangles that reach behind it. */
+        D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+        for (v = 0; v < g_w.h.instances.count; ++v) {
+            const XlvInstance *in = &g_w.instances[v];
+            if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !crosses_near(c, in->centre, in->radius)
+                || !sphere_in_view(c, in->centre, in->radius))
+                continue;
+            clip_mesh(c, in->matrix, NULL, &g_w.meshes[in->mesh],
+                      in->first_colour != 0xFFFFFFFFu ? g_w.cpu_colours + in->first_colour : NULL, 0);
+        }
     }
 
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     mobys_drawn = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
-    D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    /* Through the shader when there is one (its near-plane test; the parts in front of what it
+     * drops are clipped after), else the fixed pipeline. */
+    D3DDevice_SetVertexShader(shaders ? g_shader_own : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
         const openrac_gs_moby *m = &c->mobys[v];
         const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
@@ -887,14 +1055,36 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 break;
         if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
             continue;
-        memcpy(&world, m->matrix, sizeof world);
-        D3DDevice_SetTransform(D3DTS_WORLD, &world);
-        /* The chip keeps transformed vertices by index between draws: the same mesh again at
-         * another matrix (or another mesh at the same stream) could reuse a vertex transformed
-         * for the last one, a triangle reaching from there to here. */
-        D3DDevice_FlushVertexCache();
+        if (shaders) {
+            const XlvMesh *mesh = &g_w.meshes[g_w.moby_classes[k].mesh];
+            const float scale = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1]
+                                      + m->matrix[2] * m->matrix[2]);
+            const float reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
+            shader_matrix(m->matrix, NULL);
+            if (nclipped < 64 && crosses_near(c, &m->matrix[12], reach))
+                clipped_mobys[nclipped++] = v;
+        } else {
+            memcpy(&world, m->matrix, sizeof world);
+            D3DDevice_SetTransform(D3DTS_WORLD, &world);
+            /* The chip keeps transformed vertices by index between draws: the same mesh again
+             * at another matrix could reuse a vertex transformed for the last one. */
+            D3DDevice_FlushVertexCache();
+        }
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
+    }
+    /* The parts in front of the camera of the mobys' triangles that reach behind it. */
+    if (nclipped) {
+        D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+        D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+        for (v = 0; v < nclipped; ++v) {
+            const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
+            uint32_t k;
+            for (k = 0; k < g_w.h.moby_classes.count; ++k)
+                if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
+                    break;
+            clip_mesh(c, m->matrix, NULL, &g_w.meshes[g_w.moby_classes[k].mesh], NULL, 0);
+        }
     }
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
@@ -906,10 +1096,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         char line[200];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys; %lu cells run",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys; %lu cells run; %lu triangles clipped",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
-                  (unsigned long)c->moby_count, (unsigned long)cells_run);
+                  (unsigned long)c->moby_count, (unsigned long)cells_run, (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         report_at = GetTickCount();
