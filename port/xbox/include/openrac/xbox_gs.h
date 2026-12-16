@@ -58,6 +58,8 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
+/* Switches the world between its recorded cells and drawing each instance directly. */
+void openrac_xbox_world_toggle(void);
 
 /* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);

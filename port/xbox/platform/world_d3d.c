@@ -79,21 +79,26 @@ static struct {
     D3DIndexBuffer index_header;
     uint32_t *visible;
     XlvMobyClass *moby_classes;
-    D3DVertexBuffer *mesh_colour_streams; /* per submesh: its own vertices' colours (stride 24) */
-    /* The push buffer path (the vertex shader's): the static level recorded in cells, each moby
-     * class's draws once. */
+    /* The static level (terrain, ties, shrubs) recorded at load into command buffers by area:
+     * each cell's buffer sets each instance's matrix (vertex shader constants) and draws its
+     * submeshes, indices and all; a frame runs the buffers of the cells in view. */
     struct Cell {
         float centre[3], radius;
-        float near_reach;           /* how far its near buffer is drawn from (its draw distances) */
+        float reach;        /* the near buffer's: drawn while the eye is this close (draw distances) */
         D3DPushBuffer *far_pb, *near_pb;
     } *cells;
     uint32_t cell_count;
-    D3DPushBuffer **class_pbs;      /* per moby class, or NULL */
+    uint32_t cell_bytes;    /* the buffers' total size */
 } g_w = {-1};
 
+/* Off: the direct path (an instance a draw), as before the command buffers; Black and White
+ * together switch (openrac_xbox_world_toggle). */
+static int g_use_cells = 1;
+
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
- * view and projection in c4-c7 (rows of its transpose), 1.0 in c8. */
-static DWORD g_shader;
+ * view and projection in c4-c7 (rows for column vectors), 1.0 in c8. Two handles: colours from
+ * the vertices (stream 0), or an instance's own (stream 1). */
+static DWORD g_shader_own, g_shader_inst;
 static int g_shader_tried;
 static const char kShader[] =
     "xvs.1.1\n"
@@ -142,7 +147,6 @@ static void unload(void) {
     free(g_w.colour_stream_first);
     free(g_w.visible);
     free(g_w.moby_classes);
-    free(g_w.mesh_colour_streams);
     if (g_w.cells) {
         for (i = 0; i < g_w.cell_count; ++i) {
             if (g_w.cells[i].far_pb)
@@ -151,12 +155,6 @@ static void unload(void) {
                 D3DResource_Release((D3DResource *)g_w.cells[i].near_pb);
         }
         free(g_w.cells);
-    }
-    if (g_w.class_pbs) {
-        for (i = 0; i < g_w.h.moby_classes.count; ++i)
-            if (g_w.class_pbs[i])
-                D3DResource_Release((D3DResource *)g_w.class_pbs[i]);
-        free(g_w.class_pbs);
     }
     memset(&g_w, 0, sizeof g_w);
     g_w.number = -1;
@@ -184,6 +182,8 @@ static void *alloc_read(HANDLE f, uint32_t offset, uint32_t bytes) {
     }
     return p;
 }
+
+static void build_cells(void);
 
 static int load(int number) {
     char path[64];
@@ -294,6 +294,7 @@ static int load(int number) {
     g_w.number = number;
     n = g_w.h.instances.count;
     log_line("world: level %d loaded, %d instances, in %d ms", number, (int)n, (int)(GetTickCount() - start));
+    build_cells();
     return 1;
 }
 
@@ -303,14 +304,32 @@ static float dot3(const float *a, const float *b) {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
-static uint32_t cull(const openrac_gs_world *c) {
+/* Whether a sphere is within the view's cone and its 2000 units. */
+static int sphere_in_view(const openrac_gs_world *c, const float *centre, float radius) {
+    const float r[3] = {-c->left[0], -c->left[1], -c->left[2]};
+    const float hx = sqrtf(1.0f + c->tan_x * c->tan_x), hy = sqrtf(1.0f + c->tan_y * c->tan_y);
+    float d[3], z, x, y;
+    d[0] = centre[0] - c->eye[0];
+    d[1] = centre[1] - c->eye[1];
+    d[2] = centre[2] - c->eye[2];
+    z = dot3(d, c->forward);
+    if (z < -radius || z > 2000.0f + radius)
+        return 0;
+    x = dot3(d, r);
+    y = dot3(d, c->up);
+    return !(fabsf(x) - z * c->tan_x > radius * hx || fabsf(y) - z * c->tan_y > radius * hy);
+}
+
+/* The instances to draw directly: the sky's shells first, then (`statics`) the static ones in
+ * view. */
+static uint32_t cull(const openrac_gs_world *c, int statics) {
     const float r[3] = {-c->left[0], -c->left[1], -c->left[2]};
     const float hx = sqrtf(1.0f + c->tan_x * c->tan_x), hy = sqrtf(1.0f + c->tan_y * c->tan_y);
     uint32_t i, n = 0;
     for (i = 0; i < g_w.h.instances.count; ++i)
         if (g_w.instances[i].kind == 3)
             g_w.visible[n++] = i;
-    for (i = 0; i < g_w.h.instances.count; ++i) {
+    for (i = 0; statics && i < g_w.h.instances.count; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         float d[3], z, x, y;
         if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
@@ -349,54 +368,348 @@ static void forget_state(void) {
 
 static uint32_t g_draws; /* draw calls this frame */
 
+/* Sets what `sub` needs and draws it, with its vertices from `stream` and colours from `colours`
+ * (NULL: its own). Sets only what changed since the last (g_set). */
+static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVertexBuffer *colours, int sky) {
+    D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
+                          ? g_w.textures[sub->texture] : NULL;
+    const int textured = tex != NULL;
+    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky, zwrite = !sky && sub->alpha != 2;
+
+    D3DDevice_SetStreamSource(0, stream, 24);
+    if (colours)
+        D3DDevice_SetStreamSource(1, colours, 4);
+    if (tex != g_set.tex) {
+        D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
+        g_set.tex = tex;
+    }
+    if (textured != g_set.textured) {
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
+        D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
+        D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
+        g_set.textured = textured;
+    }
+    if (textured) {
+        const int address = g_w.tex_flags[sub->texture] & 3;
+        if (address != g_set.address) {
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (address & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (address & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
+            g_set.address = address;
+        }
+    }
+    if (alpha_test != g_set.alpha_test) {
+        D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, alpha_test);
+        g_set.alpha_test = alpha_test;
+    }
+    if (blend != g_set.blend) {
+        D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
+        g_set.blend = blend;
+    }
+    if (zwrite != g_set.zwrite) {
+        D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
+        g_set.zwrite = zwrite;
+    }
+    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+    ++g_draws;
+}
+
 /* Draws `mesh`'s submeshes, with the colour streams from `colour_first` (~0: the mesh's own). */
 static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
     uint32_t s;
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
-        const XlvSubmesh *sub = &g_w.submeshes[si];
-        D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
-                              ? g_w.textures[sub->texture] : NULL;
-        const int textured = tex != NULL;
-        const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky, zwrite = !sky && sub->alpha != 2;
-
-        D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
-        if (colour_first != ~0u)
-            D3DDevice_SetStreamSource(1, &g_w.colour_streams[colour_first + s], 4);
-        if (tex != g_set.tex) {
-            D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
-            g_set.tex = tex;
-        }
-        if (textured != g_set.textured) {
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
-            g_set.textured = textured;
-        }
-        if (textured) {
-            const int address = g_w.tex_flags[sub->texture] & 3;
-            if (address != g_set.address) {
-                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (address & 1) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-                D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (address & 2) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
-                g_set.address = address;
-            }
-        }
-        if (alpha_test != g_set.alpha_test) {
-            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, alpha_test);
-            g_set.alpha_test = alpha_test;
-        }
-        if (blend != g_set.blend) {
-            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
-            g_set.blend = blend;
-        }
-        if (zwrite != g_set.zwrite) {
-            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
-            g_set.zwrite = zwrite;
-        }
-        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
-        ++g_draws;
+        draw_submesh(&g_w.submeshes[si], &g_w.sub_streams[si],
+                     colour_first != ~0u ? &g_w.colour_streams[colour_first + s] : NULL, sky);
     }
+}
+
+/* ---- The static level in command buffers ---- */
+
+static const DWORD kDeclOwn[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+    D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR), D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+    D3DVSD_END()};
+static const DWORD kDeclInst[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
+    D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+    D3DVSD_STREAM(1), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+    D3DVSD_END()};
+
+/* The shader, assembled once (XGAssembleShader, which also adds the viewport's scale). */
+static int make_shaders(void) {
+    LPXGBUFFER code = NULL, errors = NULL;
+    int ok;
+    if (g_shader_tried)
+        return g_shader_own != 0 && g_shader_inst != 0;
+    g_shader_tried = 1;
+    if (FAILED(XGAssembleShader("world.vsh", kShader, sizeof kShader - 1, 0, NULL, &code, &errors, NULL,
+                                NULL, NULL, NULL)) || !code) {
+        char line[240];
+        _snprintf(line, sizeof line, "world: the vertex shader did not assemble: %s",
+                  errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        if (errors)
+            XGBuffer_Release(errors);
+        return 0;
+    }
+    ok = SUCCEEDED(D3DDevice_CreateVertexShader(kDeclOwn, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                &g_shader_own, 0))
+         && SUCCEEDED(D3DDevice_CreateVertexShader(kDeclInst, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                   &g_shader_inst, 0));
+    XGBuffer_Release(code);
+    if (errors)
+        XGBuffer_Release(errors);
+    if (!ok) {
+        g_shader_own = g_shader_inst = 0;
+        log_line("world: the vertex shader could not be created", 0, 0, 0);
+    }
+    return ok;
+}
+
+/* Every state the cells' draws depend on, set inside the buffer at its start. Direct3D leaves out
+ * a call that sets what it believes the device holds, and what it believes after recording is
+ * not what the device holds when the buffer runs; each state is set to another value first, so
+ * that the real one is always written. */
+static void record_start(void) {
+    static const struct { D3DRENDERSTATETYPE s; DWORD v, other; } rs[] = {
+        {D3DRS_ZENABLE, D3DZB_TRUE, D3DZB_FALSE},
+        {D3DRS_ZFUNC, D3DCMP_LESSEQUAL, D3DCMP_ALWAYS},
+        {D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE, 0},
+        {D3DRS_CULLMODE, D3DCULL_NONE, D3DCULL_CW},
+        {D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu, 0},
+        {D3DRS_ALPHAFUNC, D3DCMP_GREATEREQUAL, D3DCMP_ALWAYS},
+        {D3DRS_ALPHAREF, 0x80, 0},
+        {D3DRS_SRCBLEND, D3DBLEND_SRCALPHA, D3DBLEND_ONE},
+        {D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA, D3DBLEND_ZERO},
+        {D3DRS_BLENDOP, D3DBLENDOP_ADD, D3DBLENDOP_SUBTRACT},
+        {D3DRS_ALPHATESTENABLE, FALSE, TRUE},
+        {D3DRS_ALPHABLENDENABLE, FALSE, TRUE},
+        {D3DRS_ZWRITEENABLE, TRUE, FALSE},
+    };
+    static const struct { D3DTEXTURESTAGESTATETYPE s; DWORD v, other; } ts[] = {
+        {D3DTSS_COLOROP, D3DTOP_MODULATE2X, D3DTOP_MODULATE},
+        {D3DTSS_ALPHAOP, D3DTOP_MODULATE2X, D3DTOP_MODULATE},
+        {D3DTSS_COLORARG1, D3DTA_DIFFUSE, D3DTA_TEXTURE},
+        {D3DTSS_COLORARG2, D3DTA_TFACTOR, D3DTA_DIFFUSE},
+        {D3DTSS_ALPHAARG1, D3DTA_DIFFUSE, D3DTA_TEXTURE},
+        {D3DTSS_ALPHAARG2, D3DTA_TFACTOR, D3DTA_DIFFUSE},
+        {D3DTSS_ADDRESSU, D3DTADDRESS_WRAP, D3DTADDRESS_CLAMP},
+        {D3DTSS_ADDRESSV, D3DTADDRESS_WRAP, D3DTADDRESS_CLAMP},
+        {D3DTSS_MAGFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT},
+        {D3DTSS_MINFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT},
+        {D3DTSS_MIPFILTER, D3DTEXF_NONE, D3DTEXF_POINT},
+    };
+    uint32_t i;
+    for (i = 0; i < sizeof rs / sizeof rs[0]; ++i) {
+        D3DDevice_SetRenderState(rs[i].s, rs[i].other);
+        D3DDevice_SetRenderState(rs[i].s, rs[i].v);
+    }
+    for (i = 0; i < sizeof ts / sizeof ts[0]; ++i) {
+        D3DDevice_SetTextureStageState(0, ts[i].s, ts[i].other);
+        D3DDevice_SetTextureStageState(0, ts[i].s, ts[i].v);
+    }
+    D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    D3DDevice_SetVertexShader(g_shader_own);
+    D3DDevice_SetStreamSource(0, NULL, 0);
+    D3DDevice_SetStreamSource(1, NULL, 0);
+    D3DDevice_SetTexture(0, NULL);
+    /* What g_set must match: the values just set (no texture, untextured arguments, wrapping). */
+    g_set.tex = NULL;
+    g_set.textured = 0;
+    g_set.address = 0;
+    g_set.alpha_test = 0;
+    g_set.blend = 0;
+    g_set.zwrite = 1;
+}
+
+/* Records instance `ii`'s submeshes of one kind (blended or not) into the open buffer. */
+static void record_instance(uint32_t ii, int blended, int *shader) {
+    const XlvInstance *in = &g_w.instances[ii];
+    const XlvMesh *mesh = &g_w.meshes[in->mesh];
+    const int own = g_w.colour_stream_first[ii] == ~0u;
+    int matrix_set = 0;
+    uint32_t s;
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const uint32_t si = mesh->first_submesh + s;
+        const XlvSubmesh *sub = &g_w.submeshes[si];
+        if ((sub->alpha == 2) != blended || sub->indices == 0)
+            continue;
+        if (!matrix_set) {
+            /* The instance's matrix as three rows (column-major in the file). */
+            float rows[12];
+            int r, k;
+            for (r = 0; r < 3; ++r)
+                for (k = 0; k < 4; ++k)
+                    rows[r * 4 + k] = in->matrix[k * 4 + r];
+            D3DDevice_SetVertexShaderConstant(0, rows, 3);
+            /* The chip keeps transformed vertices by index between draws (boot35's band). */
+            D3DDevice_FlushVertexCache();
+            matrix_set = 1;
+        }
+        if (*shader != own) {
+            D3DDevice_SetVertexShader(own ? g_shader_own : g_shader_inst);
+            *shader = own;
+        }
+        draw_submesh(sub, &g_w.sub_streams[si], own ? NULL : &g_w.colour_streams[g_w.colour_stream_first[ii] + s], 0);
+    }
+}
+
+/* One buffer of `n` instances: the opaque and cut-out submeshes, then the blended. NULL when it
+ * could not be made (out of memory). */
+static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
+    uint32_t i, size = 8192, attempt;
+    for (i = 0; i < n; ++i) {
+        const XlvMesh *mesh = &g_w.meshes[g_w.instances[list[i]].mesh];
+        uint32_t s;
+        size += 128;
+        for (s = 0; s < mesh->submeshes; ++s)
+            size += g_w.submeshes[mesh->first_submesh + s].indices * 2 + 160;
+    }
+    size = (size + 4095) & ~4095u;
+    for (attempt = 0; attempt < 3; ++attempt, size *= 2) {
+        D3DPushBuffer *pb = D3DDevice_CreatePushBuffer2(size, FALSE);
+        int shader = 1;
+        if (!pb)
+            return NULL;
+        D3DDevice_BeginPushBuffer(pb);
+        record_start();
+        for (i = 0; i < n; ++i)
+            record_instance(list[i], 0, &shader);
+        for (i = 0; i < n; ++i)
+            record_instance(list[i], 1, &shader);
+        if (SUCCEEDED(D3DDevice_EndPushBuffer())) {
+            g_w.cell_bytes += pb->Size;
+            return pb;
+        }
+        D3DResource_Release((D3DResource *)pb);
+    }
+    return NULL;
+}
+
+/* The static instances by area (a grid on the ground, 64 units a side), each cell recorded as two
+ * buffers: what is always drawn, and what has a draw distance (shrubs), drawn while the eye is
+ * near enough. Any failure leaves the direct path. */
+static void build_cells(void) {
+    const float side = 64.0f;
+    float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
+    uint32_t i, nx, ny, c, statics = 0, recorded = 0;
+    uint32_t *cell_of, *order, *first, *count;
+    DWORD start = GetTickCount();
+
+    if (!make_shaders())
+        return;
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
+            continue;
+        ++statics;
+        if (in->centre[0] < lo[0]) lo[0] = in->centre[0];
+        if (in->centre[1] < lo[1]) lo[1] = in->centre[1];
+        if (in->centre[0] > hi[0]) hi[0] = in->centre[0];
+        if (in->centre[1] > hi[1]) hi[1] = in->centre[1];
+    }
+    if (statics == 0)
+        return;
+    nx = (uint32_t)((hi[0] - lo[0]) / side) + 1;
+    ny = (uint32_t)((hi[1] - lo[1]) / side) + 1;
+    if (nx > 64) nx = 64;
+    if (ny > 64) ny = 64;
+
+    /* Each static instance's cell (times two: the near half second), then the instances by cell. */
+    cell_of = (uint32_t *)malloc(g_w.h.instances.count * 4 + 4);
+    order = (uint32_t *)malloc(statics * 4 + 4);
+    first = (uint32_t *)calloc(nx * ny * 2 + 1, 4);
+    count = (uint32_t *)calloc(nx * ny * 2 + 1, 4);
+    g_w.cells = (struct Cell *)calloc(nx * ny, sizeof(struct Cell));
+    if (!cell_of || !order || !first || !count || !g_w.cells) {
+        free(cell_of); free(order); free(first); free(count); free(g_w.cells);
+        g_w.cells = NULL;
+        return;
+    }
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        uint32_t x, y;
+        cell_of[i] = ~0u;
+        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
+            continue;
+        x = (uint32_t)((in->centre[0] - lo[0]) / side);
+        y = (uint32_t)((in->centre[1] - lo[1]) / side);
+        if (x >= nx) x = nx - 1;
+        if (y >= ny) y = ny - 1;
+        cell_of[i] = (y * nx + x) * 2 + (in->draw_distance > 0.0f ? 1 : 0);
+        ++count[cell_of[i]];
+    }
+    for (c = 1; c < nx * ny * 2; ++c)
+        first[c] = first[c - 1] + count[c - 1];
+    memset(count, 0, (nx * ny * 2 + 1) * 4);
+    for (i = 0; i < g_w.h.instances.count; ++i)
+        if (cell_of[i] != ~0u)
+            order[first[cell_of[i]] + count[cell_of[i]]++] = i;
+
+    g_w.cell_count = nx * ny;
+    for (c = 0; c < nx * ny; ++c) {
+        struct Cell *cell = &g_w.cells[c];
+        const uint32_t *far_list = order + first[c * 2], *near_list = order + first[c * 2 + 1];
+        const uint32_t nfar = count[c * 2], nnear = count[c * 2 + 1];
+        float bl[3] = {1e30f, 1e30f, 1e30f}, bh[3] = {-1e30f, -1e30f, -1e30f};
+        uint32_t k, axis;
+        if (nfar + nnear == 0)
+            continue;
+        /* The cell's bounds: its instances' spheres. */
+        for (k = 0; k < nfar + nnear; ++k) {
+            const XlvInstance *in = &g_w.instances[k < nfar ? far_list[k] : near_list[k - nfar]];
+            for (axis = 0; axis < 3; ++axis) {
+                if (in->centre[axis] - in->radius < bl[axis]) bl[axis] = in->centre[axis] - in->radius;
+                if (in->centre[axis] + in->radius > bh[axis]) bh[axis] = in->centre[axis] + in->radius;
+            }
+            if (k >= nfar && in->draw_distance + in->radius > cell->reach)
+                cell->reach = in->draw_distance + in->radius;
+        }
+        for (axis = 0; axis < 3; ++axis)
+            cell->centre[axis] = 0.5f * (bl[axis] + bh[axis]);
+        cell->radius = 0.5f * sqrtf((bh[0] - bl[0]) * (bh[0] - bl[0]) + (bh[1] - bl[1]) * (bh[1] - bl[1])
+                                    + (bh[2] - bl[2]) * (bh[2] - bl[2]));
+        if (nfar) {
+            cell->far_pb = record_buffer(far_list, nfar);
+            if (!cell->far_pb)
+                break;
+            recorded += nfar;
+        }
+        if (nnear) {
+            cell->near_pb = record_buffer(near_list, nnear);
+            if (!cell->near_pb)
+                break;
+            recorded += nnear;
+        }
+    }
+    free(cell_of); free(order); free(first); free(count);
+    /* What recording left Direct3D believing: forgotten (the frame sets what it uses). */
+    forget_state();
+    if (recorded != statics) {
+        log_line("world: recording the level stopped after %d of %d instances (out of memory?); drawing directly",
+                 (int)recorded, (int)statics, 0);
+        for (c = 0; c < g_w.cell_count; ++c) {
+            if (g_w.cells[c].far_pb)
+                D3DResource_Release((D3DResource *)g_w.cells[c].far_pb);
+            if (g_w.cells[c].near_pb)
+                D3DResource_Release((D3DResource *)g_w.cells[c].near_pb);
+        }
+        free(g_w.cells);
+        g_w.cells = NULL;
+        g_w.cell_count = 0;
+        return;
+    }
+    log_line("world: %d instances recorded in %d cells' command buffers, %d KB", (int)statics, (int)(nx * ny),
+             (int)(g_w.cell_bytes / 1024));
+    log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
+}
+
+/* Black and White together: the recorded cells or the direct path (to compare). */
+void openrac_xbox_world_toggle(void) {
+    g_use_cells = !g_use_cells;
+    openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
 }
 
 void openrac_xbox_world_render(const openrac_gs_world *c) {
@@ -409,8 +722,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     DWORD depth_clip_was = 0;
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
     const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
-    uint32_t v, nvis, mobys_drawn = 0;
-    int current_decl = -1;
+    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
+    int current_decl = -1, use_cells;
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
 
@@ -475,7 +788,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
      * as the PS2's own renderers cull them; not the sky's, which surround the camera. */
     D3DDevice_GetRenderState(D3DRS_DEPTHCLIPCONTROL, &depth_clip_was);
 
-    nvis = cull(c);
+    use_cells = g_use_cells && g_w.cells != NULL;
+    nvis = cull(c, !use_cells);
     for (v = 0; v < nvis; ++v) {
         const uint32_t ii = g_w.visible[v];
         const XlvInstance *in = &g_w.instances[ii];
@@ -503,6 +817,46 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             current_decl = own_colours;
         }
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
+    }
+
+    /* The static level: the command buffers of the cells in view, the camera in c4-c8. */
+    if (use_cells) {
+        D3DMATRIX vp;
+        float cam[20];
+        int i, k;
+        for (i = 0; i < 4; ++i)
+            for (k = 0; k < 4; ++k)
+                vp.m[i][k] = view.m[i][0] * proj.m[0][k] + view.m[i][1] * proj.m[1][k]
+                             + view.m[i][2] * proj.m[2][k] + view.m[i][3] * proj.m[3][k];
+        /* Rows for column vectors: the row-vector matrix's columns. */
+        for (i = 0; i < 4; ++i)
+            for (k = 0; k < 4; ++k)
+                cam[i * 4 + k] = vp.m[k][i];
+        cam[16] = cam[17] = cam[18] = cam[19] = 1.0f;
+        D3DDevice_SetVertexShaderConstant(4, cam, 5);
+        for (v = 0; v < g_w.cell_count; ++v) {
+            const struct Cell *cell = &g_w.cells[v];
+            float d[3];
+            if (!cell->far_pb && !cell->near_pb)
+                continue;
+            if (!sphere_in_view(c, cell->centre, cell->radius))
+                continue;
+            if (cell->far_pb) {
+                D3DDevice_RunPushBuffer(cell->far_pb, NULL);
+                ++cells_run;
+            }
+            d[0] = cell->centre[0] - c->eye[0];
+            d[1] = cell->centre[1] - c->eye[1];
+            d[2] = cell->centre[2] - c->eye[2];
+            if (cell->near_pb && dot3(d, d) < (cell->reach + cell->radius) * (cell->reach + cell->radius)) {
+                D3DDevice_RunPushBuffer(cell->near_pb, NULL);
+                ++cells_run;
+            }
+        }
+        /* What the buffers left the device holding, set again directly, so that Direct3D's
+         * idea of it is true (record_start's states, outside a recording). */
+        record_start();
+        current_decl = -1;
     }
 
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
@@ -540,10 +894,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         char line[200];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys; %lu cells run",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
-                  (unsigned long)c->moby_count);
+                  (unsigned long)c->moby_count, (unsigned long)cells_run);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         report_at = GetTickCount();

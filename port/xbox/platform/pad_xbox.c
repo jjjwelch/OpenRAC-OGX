@@ -19,6 +19,8 @@
 #include "openrac/xbox_pad.h"
 #include "openrac/xbox_console.h"
 
+void openrac_xbox_world_toggle(void); /* world_d3d.c */
+
 #define PORTS 4
 
 static HANDLE g_pads[PORTS];
@@ -74,6 +76,14 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
         if (both && !both_before)
             openrac_xbox_console_toggle();
         both_before = both;
+    }
+    /* Black and White together: the world's recorded cells or its direct drawing (to compare). */
+    {
+        static int pair_before;
+        const int pair = PRESSED(XINPUT_GAMEPAD_WHITE) && PRESSED(XINPUT_GAMEPAD_BLACK);
+        if (pair && !pair_before)
+            openrac_xbox_world_toggle();
+        pair_before = pair;
     }
     if (g->wButtons & XINPUT_GAMEPAD_BACK) held |= 1u << 0;        /* Select */
     if (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) held |= 1u << 1;  /* L3 */
