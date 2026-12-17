@@ -850,9 +850,9 @@ void openrac_xbox_world_toggle(void) {
  * roughly from the small copy of the positions, and the few near a plane exactly from the GPU's
  * own vertices, as the shader tests them. */
 
-#define NEAR_PLANE 0.1f   /* the shader's (c8.y) */
+#define NEAR_PLANE 0.5f   /* the shader's (c8.y), the projection's */
 #define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
-#define CLIP_NEAR 0.105f  /* where the CPU clips, just inside both */
+#define CLIP_NEAR 0.51f   /* where the CPU clips, just inside both */
 #define CLIP_GUARD 2.95f
 
 typedef struct {
@@ -1116,7 +1116,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DMATRIX view, proj, world;
     DWORD depth_clip_was = 0;
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
-    const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
+    /* The near plane half a unit out: what comes nearer (a ledge the camera brushes past) is cut
+     * away, not drawn across the whole screen. */
+    const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
     int current_decl = -1, use_cells, shaders;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
