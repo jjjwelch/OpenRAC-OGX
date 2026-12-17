@@ -1324,11 +1324,34 @@ struct Translator::Impl {
     // Words of the VIF stream with their addresses (DIRECT data starts at a qword boundary of
     // memory; a DMA tag adds its upper two words to the stream).
     std::vector<std::uint32_t> words;
-    std::vector<std::uint32_t> addrs;
+    // Where each run of words read from one place starts: its first word and its address (the
+    // VIF codes that align to a qword ask for a word's address; a word's own list of them was a
+    // second copy of the whole stream, 2 MB a frame in the pause menu).
+    struct Run {
+        std::size_t first;
+        std::uint32_t at;
+    };
+    std::vector<Run> runs;
+
+    void run_at(std::uint32_t at) {
+        if (runs.empty() || at != runs.back().at + 4 * static_cast<std::uint32_t>(words.size() - runs.back().first)) {
+            runs.push_back(Run{words.size(), at});
+        }
+    }
+
+    // The address word `i` was read from.
+    std::uint32_t address_of(std::size_t i) const {
+        auto it = std::upper_bound(runs.begin(), runs.end(), i, [](std::size_t x, const Run& r) { return x < r.first; });
+        if (it == runs.begin()) {
+            return 0;
+        }
+        --it;
+        return it->at + 4 * static_cast<std::uint32_t>(i - it->first);
+    }
 
     void walk_chain(const std::uint8_t* ram, std::uint32_t size, std::uint32_t tag) {
         words.clear();
-        addrs.clear();
+        runs.clear();
         const std::uint32_t mask = size - 1;  // a power of two
         auto ra = [&](std::uint32_t a) { return a & mask & ~0xFu; };
         auto data = [&](std::uint32_t at, std::uint32_t q) {
@@ -1337,19 +1360,16 @@ struct Translator::Impl {
             if (at + q * 16 <= size) {
                 const std::size_t n = std::size_t{q} * 4;
                 const auto* from = reinterpret_cast<const std::uint32_t*>(ram + at);
+                run_at(at);
                 words.insert(words.end(), from, from + n);  // copied, not first zeroed
-                addrs.reserve(addrs.size() + n);
-                for (std::size_t k = 0; k < n; ++k) {
-                    addrs.push_back(at + 4 * static_cast<std::uint32_t>(k));
-                }
                 return;
             }
             for (std::uint32_t k = 0; k < q * 4; ++k) {
                 const std::uint32_t a = (at + 4 * k) & mask;
                 std::uint32_t v;
                 std::memcpy(&v, ram + a, 4);
+                run_at(a);
                 words.push_back(v);
-                addrs.push_back(a);
             }
         };
         std::uint32_t addr = ra(tag);
@@ -1369,8 +1389,8 @@ struct Translator::Impl {
             for (std::uint32_t k = 2; k < 4; ++k) {
                 std::uint32_t v;
                 std::memcpy(&v, ram + addr + 4 * k, 4);
+                run_at(addr + 4 * k);
                 words.push_back(v);
-                addrs.push_back(addr + 4 * k);
             }
             const std::uint32_t next = (addr + 16) & mask;
             switch (id) {
@@ -1450,7 +1470,7 @@ struct Translator::Impl {
                     i += 4;
                     break;
                 case 0x4A:
-                    while (i < n && (addrs[i] & 7) != 0) {
+                    while (i < n && (address_of(i) & 7) != 0) {
                         ++i;
                     }
                     i += static_cast<std::size_t>(num == 0 ? 256 : num) * 2;
@@ -1458,7 +1478,7 @@ struct Translator::Impl {
                 case 0x50:
                 case 0x51: {
                     std::uint32_t qw = imm == 0 ? 65536 : imm;
-                    while (i < n && (addrs[i] & 15) != 0) {
+                    while (i < n && (address_of(i) & 15) != 0) {
                         ++i;
                     }
                     while (qw > 0 && i + 4 <= n) {
