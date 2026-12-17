@@ -425,6 +425,8 @@ struct Translator::Impl {
     // Off-screen targets ever drawn into (their FBPs), and the scale of the coordinates of a draw
     // that samples one (texture size over the target's).
     std::vector<std::uint32_t> offscreen_pages;
+    // Full-width frames drawn with the picture's whole height: the screen's pages.
+    std::vector<std::uint32_t> tall_pages;
     float uscale = 1.0f, vscale = 1.0f;
     std::uint32_t target_now = 0;
 
@@ -831,10 +833,16 @@ struct Translator::Impl {
         const auto te = gs::Test::decode(cx.test);
         const auto zb = gs::Zbuf::decode(cx.zbuf);
 
-        // A narrow target is an off-screen picture (the menu's panels): drawn into a target of
-        // its own, which a later texture at its address samples.
+        // A narrow target, or a full-width one with a short scissor (the save screen's 512 x 128
+        // panels), is an off-screen picture (the menu's panels): drawn into a target of its own,
+        // which a later texture at its address samples. The screen's draws have the picture's
+        // whole height.
         target_now = 0;
-        if (fr.fbw * 64 < static_cast<std::uint32_t>(out->width)) {
+        const bool narrow = fr.fbw * 64 < static_cast<std::uint32_t>(out->width);
+        if (!narrow && sc.y1 >= 256 && std::find(tall_pages.begin(), tall_pages.end(), fr.fbp) == tall_pages.end()) {
+            tall_pages.push_back(fr.fbp);  // a page the screen is drawn in: never a panel
+        }
+        if (narrow || (sc.y1 < 256 && std::find(tall_pages.begin(), tall_pages.end(), fr.fbp) == tall_pages.end())) {
             ++out->stats.offscreen;
             target_now = fr.fbp + 1;
             bool listed = false;
@@ -842,7 +850,7 @@ struct Translator::Impl {
                 listed = listed || tg.fbp == fr.fbp;
             }
             if (!listed) {
-                out->targets.push_back(Target{fr.fbp, static_cast<int>(std::max<std::uint32_t>(fr.fbw, 1) * 64), kTargetHeight});
+                out->targets.push_back(Target{fr.fbp, kTargetWidth, kTargetHeight});
             }
             if (std::find(offscreen_pages.begin(), offscreen_pages.end(), fr.fbp) == offscreen_pages.end()) {
                 offscreen_pages.push_back(fr.fbp);

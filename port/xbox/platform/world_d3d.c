@@ -963,7 +963,7 @@ static int dropped(const float *vv) {
 }
 
 /* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles the shader drops,
- * clipped to the guard frustum, in world space (the fixed pipeline, world identity). `colours`:
+ * clipped to the guard frustum, in world space (drawn through the shader with identity rows, clip_shader). `colours`:
  * the instance's own colours in the GPU's memory, or NULL. */
 static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
@@ -1096,6 +1096,16 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
     }
 }
 
+/* The clipped pieces through the same shader as the rest (world-space corners, identity rows):
+ * depth worked out the same way, so a piece and the triangles beside or under it (a path over the
+ * ground) do not fight over which is in front, as with the fixed pipeline's own arithmetic. */
+static void clip_shader(void) {
+    static const float rows[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    D3DDevice_SetVertexShader(g_shader_own);
+    D3DDevice_SetVertexShaderConstant(0, rows, 3);
+    D3DDevice_FlushVertexCache();
+}
+
 /* The shader's matrix (c0-c2): the column-major `m` (plus `offset`, or NULL) as rows. */
 static void shader_matrix(const float *m, const float *offset) {
     float rows[12];
@@ -1130,7 +1140,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     uint32_t nclipped = 0;
     static const float guard_normal[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f},
                        guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f};
-    static const D3DMATRIX identity = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
     uint64_t tp = cycles_now(), tn;
@@ -1243,9 +1252,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
             /* Its dropped triangles, clipped, at once: the sky's must go under the level. */
             if (sky || leaves_guard(in->centre, in->radius)) {
-                D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, sky ? depth_clip_was : D3DDCC_CULLPRIMITIVE);
-                D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-                D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+                clip_shader();
                 current_decl = -1;
                 clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
                           in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL,
@@ -1308,8 +1315,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         current_decl = -1;
 
         /* The static triangles the shader dropped, clipped. */
-        D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-        D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+        clip_shader();
         for (v = 0; v < g_w.h.instances.count; ++v) {
             const XlvInstance *in = &g_w.instances[v];
             if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !leaves_guard(in->centre, in->radius)
@@ -1360,8 +1366,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     PART(3);
     /* The mobys' triangles the shader dropped, clipped. */
     if (nclipped) {
-        D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
-        D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+        clip_shader();
         for (v = 0; v < nclipped; ++v) {
             const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
             uint32_t k;

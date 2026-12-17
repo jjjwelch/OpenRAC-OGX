@@ -72,11 +72,13 @@ struct DrawState {
 // A texture id that names an off-screen target's picture.
 constexpr std::uint32_t kTargetTexture = 0x80000000u;
 
-// An off-screen target: kTargetWidth(fbw) x kTargetHeight pixels.
+// An off-screen target: kTargetWidth x kTargetHeight pixels, whatever width the game gives its
+// frame (one page holds panels of 128, 256 and 512 in the same frame: the save screen's).
 struct Target {
     std::uint32_t fbp = 0;  // Its frame buffer page.
     int width = 0, height = 0;
 };
+constexpr int kTargetWidth = 512;
 constexpr int kTargetHeight = 512;
 
 // A run of triangles (or lines) drawn with one state.
