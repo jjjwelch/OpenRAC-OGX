@@ -939,9 +939,51 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
     // hands; left unposed, the panels shrink to a point and the wrench flies off.
 #if defined(OPENRAC_FRONTEND) || defined(OPENRAC_MOBY_POSE)
         const auto* ram = runtime::Memory::get().base();
-        const auto pose = scene::moby_pose_matrices(
-            std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby
-        );
+        // The game asks for the same moby's joints several times a tick (its collision probes,
+        // the items in a hand): its pose is worked out once a tick for the same record. On the
+        // Xbox every pose was a large share of the game's tick.
+        struct Kept {
+            gaddr moby = 0;
+            long frame = -1;
+            std::uint64_t hash = 0;
+            decltype(scene::moby_pose_matrices(std::span<const std::uint8_t>{}, 0u)) pose;
+        };
+        static Kept kept[64];
+        static unsigned next_slot = 0;
+        std::uint64_t hash = 1469598103934665603ull;
+        {
+            const auto* rec = guest_at<const std::uint32_t>(moby & ~0xFu);
+            for (int k = 0; k < 64; ++k) {
+                hash = (hash ^ rec[k]) * 1099511628211ull;
+            }
+        }
+        const decltype(Kept::pose)* found = nullptr;
+        for (const Kept& e : kept) {
+            if (e.moby == moby && e.frame == g_frame && e.hash == hash) {
+                found = &e.pose;
+                break;
+            }
+        }
+        // How often the game asks, and how often a pose is worked out: in the log every 600 ticks.
+        static long calls = 0, worked = 0, report_at = 0;
+        ++calls;
+        if (g_frame - report_at >= 600) {
+            log::info("joint poses: {} asked for, {} worked out, in {} ticks", calls, worked, g_frame - report_at);
+            calls = worked = 0;
+            report_at = g_frame;
+        }
+        if (found == nullptr) {
+            ++worked;
+            Kept& e = kept[next_slot++ % 64];
+            e.moby = moby;
+            e.frame = g_frame;
+            e.hash = hash;
+            e.pose = scene::moby_pose_matrices(
+                std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby
+            );
+            found = &e.pose;
+        }
+        const auto& pose = *found;
         const auto* mark = guest_at<const std::uint8_t>(marks);
         // The marks' byte 0x7F is the joint count (game_host.h); never more than the pose has.
         const std::size_t count = std::min<std::size_t>(mark[0x7F], pose.size());
