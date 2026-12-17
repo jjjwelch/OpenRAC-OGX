@@ -110,7 +110,7 @@ static int g_use_cells = 1;
 static DWORD g_shader_own, g_shader_inst;
 static int g_shader_tried;
 /* The shader for the level's meshes: c0-c2 the instance's rows, c4-c7 the camera's, c8 (1, near,
- * 0, -1), c9 (guard, 0, z scale, w scale: 1, 0 for depth as is; 0, 0.5 for the sky, at mid depth
+ * 0, -1), c9 (guard, 1 / guard, z scale, w scale: 1, 0 for depth as is; 0, 0.5 for the sky, at mid depth
  * whatever its distance). A corner nearer than the near plane, or further aside than `guard`
  * screens' halves, gets depth -1, so the chip drops its triangle (D3DDCC_CULLPRIMITIVE): the chip
  * neither clips at the near plane nor rasterises corners far off screen (streaks across the
@@ -127,14 +127,11 @@ static const char kShader[] =
     "dp4 r1.w, r0, c7\n"
     "mul r3.x, r1.z, c9.z\n"
     "mad r3.x, r1.w, c9.w, r3.x\n"
-    "mul r4.xy, r1.w, c9.x\n"
-    "slt r5.xy, r4.xy, r1.xy\n"
-    "slt r6.xy, r4.xy, -r1.xy\n"
-    "add r5.xy, r5.xy, r6.xy\n"
-    "slt r2.x, r1.w, c8.y\n"
-    "add r2.x, r2.x, r5.x\n"
-    "add r2.x, r2.x, r5.y\n"
-    "min r2.x, r2.x, c8.x\n"
+    "max r5.xy, r1.xy, -r1.xy\n"
+    "mul r5.xy, r5.xy, c9.y\n"
+    "max r5.x, r5.x, r5.y\n"
+    "max r5.x, r5.x, c8.y\n"
+    "slt r2.x, r1.w, r5.x\n"
     "mad r2.y, r1.w, c8.w, -r3.x\n"
     "mad oPos.z, r2.x, r2.y, r3.x\n"
     "mov oPos.xyw, r1\n"
@@ -842,6 +839,14 @@ void openrac_xbox_world_toggle(void) {
     openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
 }
 
+/* The processor's cycle counter, for the time each part of the world takes. */
+static uint64_t cycles_now(void) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((uint64_t)hi << 32) | lo;
+}
+static uint64_t g_part[6];
+
 /* ---- Triangles the shader drops ----
  *
  * The shader drops a triangle with a corner nearer than the near plane or further aside than the
@@ -1123,10 +1128,13 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     int current_decl = -1, use_cells, shaders;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
     uint32_t nclipped = 0;
-    static const float guard_normal[4] = {GUARD, 0.0f, 1.0f, 0.0f}, guard_sky[4] = {GUARD, 0.0f, 0.0f, 0.5f};
+    static const float guard_normal[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f},
+                       guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f};
     static const D3DMATRIX identity = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
+    uint64_t tp = cycles_now(), tn;
+#define PART(k) (tn = cycles_now(), g_part[k] += tn - tp, tp = tn)
 
     if (!c || !c->valid || c->level < 0)
         return;
@@ -1266,6 +1274,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
+    PART(0);
     if (shaders)
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -1294,6 +1303,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         /* What the buffers left the device holding, set again directly, so that Direct3D's
          * idea of it is true (record_start's states, outside a recording). */
+        PART(1);
         record_start();
         current_decl = -1;
 
@@ -1310,6 +1320,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
     }
 
+    PART(2);
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     mobys_drawn = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -1346,6 +1357,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
     }
+    PART(3);
     /* The mobys' triangles the shader dropped, clipped. */
     if (nclipped) {
         D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
@@ -1361,6 +1373,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
+    PART(4);
     ++frames;
     spent += GetTickCount() - t0;
     if (report_at == 0)
@@ -1375,6 +1388,15 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)c->moby_count, (unsigned long)cells_run, (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
+        _snprintf(line, sizeof line,
+                  "world: parts (0.1 ms a frame): sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
+                  (unsigned long)(g_part[0] / 73300 / frames), (unsigned long)(g_part[1] / 73300 / frames),
+                  (unsigned long)(g_part[2] / 73300 / frames), (unsigned long)(g_part[3] / 73300 / frames),
+                  (unsigned long)(g_part[4] / 73300 / frames));
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        memset(g_part, 0, sizeof g_part);
         report_at = GetTickCount();
         frames = spent = 0;
     }
