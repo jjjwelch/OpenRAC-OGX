@@ -98,9 +98,19 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
 #if !defined(OPENRAC_XBOX)
         ++g_dump_frame;
 #endif
-        static std::vector<std::uint32_t> drawn;
+        static std::vector<std::uint32_t> drawn, last, both;
         game::rac1::drawn_mobys(span, a, drawn);
-        for (const std::uint32_t at : drawn) {
+        // With those the pass drew the frame before: the game draws some mobys every other frame
+        // only (Veldin's stones by the path came and went, boot47's video), so a moby seen in
+        // either of the last two stays. One gone from memory meanwhile fails the reads below.
+        both = drawn;
+        for (const std::uint32_t at : last) {
+            if (ram[at + 0x20] < 0x80 && std::find(drawn.begin(), drawn.end(), at) == drawn.end()) {
+                both.push_back(at);
+            }
+        }
+        last = drawn;
+        for (const std::uint32_t at : both) {
             const std::uint8_t* b = ram + at;
             if ((b[0x32] | b[0x33]) == 0) {
                 continue;
@@ -181,6 +191,18 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
         }
 
     }
+#if !defined(OPENRAC_XBOX)
+    if (mobys != nullptr) {
+        static const char* count_dump = std::getenv("OPENRAC_MOBY_COUNT");
+        if (count_dump != nullptr) {
+            std::uint32_t sum = 0;
+            for (const MobyDraw& m : *mobys) {
+                sum = sum * 31 + m.class_id;
+            }
+            std::fprintf(stderr, "mobys %zu %08x\n", mobys->size(), sum);
+        }
+    }
+#endif
     c.valid = std::isfinite(c.eye[0]) && std::isfinite(c.eye[1]) && std::isfinite(c.eye[2]) && f2 > 0.5f
               && f2 < 1.5f;
     return c;

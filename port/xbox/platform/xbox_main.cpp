@@ -75,6 +75,10 @@ int main() {
 // operator new for the port: as the library's, but a request the heap cannot meet is logged with
 // its size, the free memory and the caller before std::bad_alloc goes up, since the Xbox has no
 // backtrace to say which allocation failed.
+// The memory itself: new_cache.cpp (malloc's, with the middle sizes kept for reuse).
+extern "C" void* openrac_xbox_take(std::size_t bytes);
+extern "C" void openrac_xbox_give(void* p);
+
 namespace {
 [[noreturn]] void out_of_memory(std::size_t size, void* caller) {
     xbox_memory_status status{};
@@ -93,7 +97,7 @@ void* allocate(std::size_t size, void* caller) {
         size = 1;
     }
     for (;;) {
-        if (void* p = std::malloc(size)) {
+        if (void* p = openrac_xbox_take(size)) {
             return p;
         }
         std::new_handler handler = std::get_new_handler();
@@ -107,7 +111,7 @@ void* allocate(std::size_t size, void* caller) {
 
 void* operator new(std::size_t size) { return allocate(size, __builtin_return_address(0)); }
 void* operator new[](std::size_t size) { return allocate(size, __builtin_return_address(0)); }
-void operator delete(void* p) noexcept { std::free(p); }
-void operator delete[](void* p) noexcept { std::free(p); }
-void operator delete(void* p, std::size_t) noexcept { std::free(p); }
-void operator delete[](void* p, std::size_t) noexcept { std::free(p); }
+void operator delete(void* p) noexcept { openrac_xbox_give(p); }
+void operator delete[](void* p) noexcept { openrac_xbox_give(p); }
+void operator delete(void* p, std::size_t) noexcept { openrac_xbox_give(p); }
+void operator delete[](void* p, std::size_t) noexcept { openrac_xbox_give(p); }

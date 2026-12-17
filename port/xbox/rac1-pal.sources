@@ -234,3 +234,4 @@ game/common/moby_proc.cpp
 game/common/draw_distance_list.cpp
 xbox/platform/world_d3d.c
 xbox/platform/fastmem.c
+xbox/platform/new_cache.cpp

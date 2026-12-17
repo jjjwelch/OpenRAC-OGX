@@ -905,13 +905,21 @@ static void clip_camera(const openrac_gs_world *c) {
     }
 }
 
-/* Whether a sphere leaves the guard frustum (so some of its triangles may be dropped). */
+/* Whether a sphere crosses a wall of the guard frustum (so some of its triangles may be dropped
+ * and have a part on screen). One wholly outside a wall has nothing to show: the chip drops all
+ * of its triangles, and the clipping would only find that out triangle by triangle (the sky
+ * behind the camera, the level behind it: most of a frame's clipping time, boot47). */
 static int leaves_guard(const float *centre, float radius) {
-    int i;
-    for (i = 0; i < 5; ++i)
-        if (dot3(g_cc.plane[i], centre) + g_cc.plane[i][3] < radius * 1.06f + 0.05f)
-            return 1;
-    return 0;
+    const float r = radius * 1.06f + 0.05f;
+    int i, crosses = 0;
+    for (i = 0; i < 5; ++i) {
+        const float d = dot3(g_cc.plane[i], centre) + g_cc.plane[i][3];
+        if (d < -r)
+            return 0;
+        if (d < r)
+            crosses = 1;
+    }
+    return crosses;
 }
 
 static DWORD lerp_colour(DWORD a, DWORD b, float t) {
