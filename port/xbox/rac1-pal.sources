@@ -97,6 +97,7 @@ game/common/lib/vu0_sine.c
 game/common/lib/wad.cpp
 game/common/lib/wad_routine.c
 game/common/main.cpp
+scene/moby_pose.cpp
 game/common/mod_api/camera.cpp
 game/common/mod_api/core.cpp
 game/common/mod_api/figures.cpp

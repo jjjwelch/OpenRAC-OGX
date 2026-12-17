@@ -975,6 +975,18 @@ struct Translator::Impl {
         bool skip = false;
         const DrawState st = state_now(skip);
         ++out->stats.primitives;
+#if !defined(OPENRAC_XBOX)
+        static const char* trace = std::getenv("OPENRAC_GSVIEW_TRACE");
+        if (trace != nullptr && static_cast<long>(frame_no) >= std::atol(trace) && static_cast<long>(frame_no) < std::atol(trace) + 100000) {
+            const auto fr = gs::Frame::decode(context().frame);
+            const auto t0 = gs::Tex0::decode(context().tex0);
+            const Vertex a0 = make_vertex(queue[0]), a1 = make_vertex(queue[type == 6 ? 1 : 0]);
+            std::fprintf(stderr, "prim f%u %d fbp %u fbw %u msk %08x tme %d tbp %u psm %u skip %d tgt %u rgba %08x  %.0f,%.0f - %.0f,%.0f z %.4f abe %d zte %d\n",
+                         frame_no, type, fr.fbp, fr.fbw, fr.fbmsk, prim_attr(4) ? 1 : 0, t0.tbp0, t0.psm, skip ? 1 : 0, target_now,
+                         queue[type == 6 ? 1 : 0].rgba, a0.x, a0.y, a1.x, a1.y, a1.z, prim_attr(6) ? 1 : 0,
+                         gs::Test::decode(context().test).zte ? 1 : 0);
+        }
+#endif
         if (skip) {
             return;
         }

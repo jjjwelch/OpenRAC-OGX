@@ -49,7 +49,7 @@ COMMON = [
     "-include", "picolibc.h", "-include", str(PORT / "xbox/include/openrac_xbox_compat.h"),
     "-fms-extensions", "-fno-stack-protector", "-femulated-tls", "-fno-sanitize=undefined",
     "-D_XBOX", "-DXBOX", "-DOPENRAC_XBOX=1", "-U_WIN32", "-U__MINGW32__", "-U_WIN64",
-    "-DOPENRAC_HAS_DISC=1", "-DNDEBUG",
+    "-DOPENRAC_HAS_DISC=1", "-DNDEBUG", "-DOPENRAC_MOBY_POSE=1",
     # The picture: the game's GS packets translated (xbox/gfx, drawn by xbox/platform/gs_d3d.c).
     "-DOPENRAC_GS_VIEW=1",
     "-fno-strict-aliasing", "-fwrapv", "-fsigned-char", "-ffp-contract=off", "-w",

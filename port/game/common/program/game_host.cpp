@@ -73,6 +73,9 @@ extern "C" void openrac_gsview_frame(
 #include "scene/moby_pose.h"
 #include "settings.h"
 #endif
+#if !defined(OPENRAC_FRONTEND) && defined(OPENRAC_MOBY_POSE)
+#include "scene/moby_pose.h"
+#endif
 
 #ifndef OPENRAC_FRONTEND
 // A headless game has no enhanced simulation to replace the original water.
@@ -931,7 +934,10 @@ void openrac_game_sky_sprite(const uint8_t* record, uint64_t tex0) {
 
 void openrac_game_moby_chain(gaddr moby, gaddr marks) {
     c_boundary::call("openrac_game_moby_chain", [&] {
-#ifdef OPENRAC_FRONTEND
+    // Without a window too (OPENRAC_MOBY_POSE: the Xbox, the window-less runs): the game reads
+    // these matrices itself, for the corners of the menus' panels and the items in Ratchet's
+    // hands; left unposed, the panels shrink to a point and the wrench flies off.
+#if defined(OPENRAC_FRONTEND) || defined(OPENRAC_MOBY_POSE)
         const auto* ram = runtime::Memory::get().base();
         const auto pose = scene::moby_pose_matrices(
             std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby

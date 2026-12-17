@@ -665,6 +665,11 @@ function(openrac_add_game config)
         target_link_libraries(${target} PRIVATE openrac_media)
         target_compile_definitions(${target} PRIVATE OPENRAC_MOVIES=1)
       endif()
+    else()
+      # Without a window the game still reads the joint poses it asks for (game_host.cpp,
+      # openrac_game_moby_chain: the menus' panels, the items in Ratchet's hands).
+      target_sources(${target} PRIVATE "${PROJECT_SOURCE_DIR}/scene/moby_pose.cpp")
+      target_compile_definitions(${target} PRIVATE OPENRAC_MOBY_POSE=1)
     endif()
     openrac_warnings(${target})
   endforeach()

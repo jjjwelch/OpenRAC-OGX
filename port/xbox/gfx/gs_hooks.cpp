@@ -274,6 +274,23 @@ extern "C" void openrac_gsview_frame(
                     cam.forward[1], cam.forward[2]
                 );
             }
+            if (std::getenv("OPENRAC_GSVIEW_TRACE") != nullptr) {
+                std::fprintf(stderr, "dump %ld: %zu draws, %zu targets, world_at %d\n", frame_number, s.frame.draws.size(),
+                             s.frame.targets.size(), s.frame.world_at);
+                for (const auto& d : s.frame.draws) {
+                    const auto& v0 = s.frame.vertices[d.first];
+                    std::fprintf(stderr, "  draw target %u tex %08x count %u blend %d a%u b%u c%u d%u fix %u sc %u,%u-%u,%u zt %d/%u at %d v0 %.1f,%.1f z%.4f q%.3f uv %.3f,%.3f rgba %08x\n", d.target,
+                                 d.state.texture, d.count, d.state.blend ? 1 : 0, d.state.a, d.state.b, d.state.c, d.state.d,
+                                 d.state.fix, d.state.sx0, d.state.sy0, d.state.sx1, d.state.sy1, d.state.depth_test ? 1 : 0,
+                                 d.state.ztst, d.state.alpha_test ? 1 : 0, v0.x, v0.y, v0.z, v0.q, v0.u, v0.v, v0.rgba);
+                    if (d.count == 6) {
+                        for (std::uint32_t k = 0; k < 6; ++k) {
+                            const auto& vk = s.frame.vertices[d.first + k];
+                            std::fprintf(stderr, "     %.1f,%.1f uv %.3f,%.3f\n", vk.x, vk.y, vk.u, vk.v);
+                        }
+                    }
+                }
+            }
             render_soft(s.frame, s.translator, rgb, under);
             char path[64];
             std::snprintf(path, sizeof(path), "/tmp/gsview_%ld.ppm", frame_number);
