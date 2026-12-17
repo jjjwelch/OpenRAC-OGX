@@ -371,6 +371,15 @@ void read_track(std::uint32_t sector, std::shared_ptr<Track> track) {
             return;
         }
     }
+#if defined(OPENRAC_XBOX)
+    // The Xbox plays no sound yet: a song decoded whole is 10 MB the world's level needs
+    // (boot40, boot48: out of memory at Veldin). Left undecoded until it has an output.
+    {
+        std::lock_guard lock(g_lock);
+        track->failed = true;
+        return;
+    }
+#endif
     std::vector<std::int16_t> samples;
     std::uint32_t rate = 0;
     int channels = 1;

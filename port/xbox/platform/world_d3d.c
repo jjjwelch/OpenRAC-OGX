@@ -845,7 +845,8 @@ static uint64_t cycles_now(void) {
     __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
 }
-static uint64_t g_part[6];
+static uint64_t g_part[7];
+static DWORD g_fence;
 
 /* ---- Triangles the shader drops ----
  *
@@ -1150,8 +1151,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                        guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
-    uint64_t tp = cycles_now(), tn;
+    uint64_t tp, tn;
 #define PART(k) (tn = cycles_now(), g_part[k] += tn - tp, tp = tn)
+    /* The chip's work on the last frame's world, waited for (and timed): whether the chip or the
+     * processor is what holds the frame back. */
+    tp = cycles_now();
+    if (g_fence)
+        D3DDevice_BlockOnFence(g_fence);
+    PART(5);
 
     if (!c || !c->valid || c->level < 0)
         return;
@@ -1387,6 +1394,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
     PART(4);
+    g_fence = D3DDevice_InsertFence();
     ++frames;
     spent += GetTickCount() - t0;
     if (report_at == 0)
@@ -1403,7 +1411,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         openrac_xbox_log_info(line);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
         _snprintf(line, sizeof line,
-                  "world: parts (0.1 ms a frame): sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
+                  "world: parts (0.1 ms a frame): waiting for the chip %lu, sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
+                  (unsigned long)(g_part[5] / 73300 / frames),
                   (unsigned long)(g_part[0] / 73300 / frames), (unsigned long)(g_part[1] / 73300 / frames),
                   (unsigned long)(g_part[2] / 73300 / frames), (unsigned long)(g_part[3] / 73300 / frames),
                   (unsigned long)(g_part[4] / 73300 / frames));
