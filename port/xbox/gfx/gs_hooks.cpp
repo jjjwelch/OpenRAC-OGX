@@ -248,6 +248,10 @@ extern "C" void openrac_gsview_frame(
     hand_over(s);
     g_spent_hand += cycles() - t2;
 #else
+    if (std::getenv("OPENRAC_MOBY_DUMP") != nullptr && openrac_game_loaded_overlay() >= 0 && s.frame.world_at >= 0) {
+        std::vector<MobyDraw> mobys;
+        (void)read_camera(ram, ram_size, openrac_game_loaded_overlay(), &mobys);
+    }
     for (long f : s.dump) {
         if (f == frame_number) {
             std::vector<std::uint32_t> rgb, world;

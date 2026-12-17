@@ -122,13 +122,53 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
             if (!finite) {
                 continue;
             }
+            // Rows of unequal lengths (the wrench in Ratchet's hand keeps rows of its own, which
+            // at times are not a rotation): drawn as they are, the mesh is a long needle from
+            // the moby across the screen. Each row is put back to the moby's scale.
+            {
+                float len[3], lo = 1e30f, hi = 0.0f;
+                for (int r = 0; r < 3; ++r) {
+                    len[r] = std::sqrt(d.matrix[r * 4] * d.matrix[r * 4] + d.matrix[r * 4 + 1] * d.matrix[r * 4 + 1]
+                                       + d.matrix[r * 4 + 2] * d.matrix[r * 4 + 2]);
+                    lo = std::fmin(lo, len[r]);
+                    hi = std::fmax(hi, len[r]);
+                }
+                if (hi > lo * 1.05f) {
+                    float scale = 0.0f;
+                    std::memcpy(&scale, b + 0x2C, 4);
+                    if (!(lo > 1.0e-6f) || !(scale > 0.0f) || !(scale < 1000.0f)) {
+                        continue;
+                    }
+                    for (int r = 0; r < 3; ++r) {
+                        for (int k = 0; k < 3; ++k) {
+                            d.matrix[r * 4 + k] *= scale / len[r];
+                        }
+                    }
+                }
+            }
             for (int i = 0; i < 4; ++i) {
                 d.sphere[i] = m.world_sphere[static_cast<std::size_t>(i)];
             }
             mobys->push_back(d);
 #if !defined(OPENRAC_XBOX)
             static const char* dump = std::getenv("OPENRAC_MOBY_DUMP");
-            if (dump != nullptr && g_dump_frame % 600 == 1) {
+            auto axis = [&](int k) {
+                return std::sqrt(d.matrix[k] * d.matrix[k] + d.matrix[k + 1] * d.matrix[k + 1] + d.matrix[k + 2] * d.matrix[k + 2]);
+            };
+            const float lo = std::fmin(axis(0), std::fmin(axis(4), axis(8))), hi = std::fmax(axis(0), std::fmax(axis(4), axis(8)));
+            bool bitnan = false;
+            for (int i = 0; i < 16; ++i) {
+                std::uint32_t u;
+                std::memcpy(&u, &d.matrix[i], 4);
+                bitnan = bitnan || ((u >> 23) & 0xFF) == 0xFF;
+            }
+            if (dump != nullptr && dump[0] == 'o' && (bitnan || hi > 1.5f * lo || d.matrix[3] != 0 || d.matrix[7] != 0 || d.matrix[11] != 0)) {
+                std::fprintf(stderr, "odd %ld moby %u at %08x m %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f / %.1f %.1f %.1f %.3f\n",
+                             g_dump_frame, d.class_id, at, d.matrix[0], d.matrix[1], d.matrix[2], d.matrix[3], d.matrix[4], d.matrix[5],
+                             d.matrix[6], d.matrix[7], d.matrix[8], d.matrix[9], d.matrix[10], d.matrix[11], d.matrix[12],
+                             d.matrix[13], d.matrix[14], d.matrix[15]);
+            }
+            if (dump != nullptr && dump[0] != 'o' && g_dump_frame % 600 == 1) {
                 auto len = [&](int k) {
                     return std::sqrt(d.matrix[k] * d.matrix[k] + d.matrix[k + 1] * d.matrix[k + 1]
                                      + d.matrix[k + 2] * d.matrix[k + 2]);

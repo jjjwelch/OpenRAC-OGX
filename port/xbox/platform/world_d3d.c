@@ -76,6 +76,8 @@ static struct {
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
     int16_t *qpos;                  /* the vertices' positions, 16 bits a coordinate in their mesh's box */
     float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
+    float *groups;                  /* per 32 triangles of a submesh: a sphere round them (4 floats) */
+    uint32_t *sub_groups;           /* per submesh: its first group */
     D3DVertexBuffer *colour_streams; /* per instance's submeshes, for instances with colours */
     uint32_t *colour_stream_first;   /* per instance: its first in colour_streams, or ~0 */
     D3DIndexBuffer index_header;
@@ -171,6 +173,8 @@ static void unload(void) {
     free(g_w.sub_streams);
     free(g_w.qpos);
     free(g_w.qbox);
+    free(g_w.groups);
+    free(g_w.sub_groups);
     free(g_w.colour_streams);
     free(g_w.colour_stream_first);
     free(g_w.visible);
@@ -215,8 +219,54 @@ static void build_cells(void);
 
 /* The small copy of the vertices' positions: per mesh, its box (from its vertices), and each
  * coordinate in 16 bits within it. */
+#define GROUP 32 /* triangles */
+
+static float dot3(const float *a, const float *b);
+
 static void quantise(const uint8_t *vertices) {
-    uint32_t m, s, v;
+    uint32_t m, s, v, ngroups = 0;
+    /* The groups: per submesh, a sphere round each GROUP triangles (centre of their box, and
+     * the furthest corner), so the clipping skips most of a big mesh at once. */
+    g_w.sub_groups = (uint32_t *)malloc((g_w.h.submeshes.count + 1) * sizeof(uint32_t));
+    for (s = 0; s < g_w.h.submeshes.count; ++s)
+        ngroups += (g_w.submeshes[s].indices / 3 + GROUP - 1) / GROUP;
+    g_w.groups = (float *)malloc((size_t)ngroups * 16 + 16);
+    if (g_w.sub_groups && g_w.groups) {
+        uint32_t at = 0;
+        for (s = 0; s < g_w.h.submeshes.count; ++s) {
+            const XlvSubmesh *sub = &g_w.submeshes[s];
+            const uint16_t *idx = g_w.indices + sub->first_index;
+            uint32_t t;
+            g_w.sub_groups[s] = at;
+            for (t = 0; t + 2 < sub->indices; t += 3 * GROUP, ++at) {
+                const uint32_t end = t + 3 * GROUP < sub->indices ? t + 3 * GROUP : sub->indices - sub->indices % 3;
+                float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, r2 = 0, *g = g_w.groups + at * 4;
+                uint32_t k;
+                int j;
+                for (k = t; k < end; ++k) {
+                    const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + idx[k]) * 24);
+                    for (j = 0; j < 3; ++j) {
+                        if (p[j] < lo[j]) lo[j] = p[j];
+                        if (p[j] > hi[j]) hi[j] = p[j];
+                    }
+                }
+                for (j = 0; j < 3; ++j)
+                    g[j] = (lo[j] + hi[j]) * 0.5f;
+                for (k = t; k < end; ++k) {
+                    const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + idx[k]) * 24);
+                    const float d[3] = {p[0] - g[0], p[1] - g[1], p[2] - g[2]};
+                    const float dd = dot3(d, d);
+                    if (dd > r2) r2 = dd;
+                }
+                g[3] = sqrtf(r2) * 1.001f + 1e-4f;
+            }
+        }
+    } else {
+        free(g_w.sub_groups);
+        free(g_w.groups);
+        g_w.sub_groups = NULL;
+        g_w.groups = NULL;
+    }
     for (m = 0; m < g_w.h.meshes.count; ++m) {
         const XlvMesh *mesh = &g_w.meshes[m];
         float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, *box = g_w.qbox + m * 4, half = 0;
@@ -854,7 +904,7 @@ static void clip_camera(const openrac_gs_world *c) {
 static int leaves_guard(const float *centre, float radius) {
     int i;
     for (i = 0; i < 5; ++i)
-        if (dot3(g_cc.plane[i], centre) + g_cc.plane[i][3] < radius)
+        if (dot3(g_cc.plane[i], centre) + g_cc.plane[i][3] < radius * 1.06f + 0.05f)
             return 1;
     return 0;
 }
@@ -913,7 +963,7 @@ static int dropped(const float *vv) {
 static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
     const float *box = g_w.qbox + mesh_index * 4;
-    float rows[12], qrows[12], slack;
+    float rows[12], qrows[12], slack, scale;
     uint32_t s, at = 0;
     int r, k;
     for (r = 0; r < 3; ++r)
@@ -934,15 +984,35 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
     slack = box[3] * 2.0f * (fabsf(rows[0]) + fabsf(rows[1]) + fabsf(rows[2]) + fabsf(rows[4]) + fabsf(rows[5])
                              + fabsf(rows[6]) + fabsf(rows[8]) + fabsf(rows[9]) + fabsf(rows[10])) + 0.001f;
 
+    scale = sqrtf(rows[0] * rows[0] + rows[4] * rows[4] + rows[8] * rows[8]);
+    {
+        const float s1 = sqrtf(rows[1] * rows[1] + rows[5] * rows[5] + rows[9] * rows[9]),
+                    s2 = sqrtf(rows[2] * rows[2] + rows[6] * rows[6] + rows[10] * rows[10]);
+        if (s1 > scale) scale = s1;
+        if (s2 > scale) scale = s2;
+    }
+
     for (s = 0; s < mesh->submeshes; ++s) {
         const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
         const uint16_t *idx = g_w.indices + sub->first_index;
         const int16_t *q = g_w.qpos + (size_t)sub->first_vertex * 3;
+        const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[mesh->first_submesh + s] * 4 : NULL;
         const uint8_t *gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
         uint32_t t;
         for (t = 0; t + 2 < sub->indices; t += 3) {
             Corner c3[3], poly[2][9];
             int near_any = 0, drop = 0, n, plane, a;
+            /* A group wholly inside the guard frustum: none of its triangles is dropped. */
+            if (group && t % (3 * GROUP) == 0) {
+                const float *g = group + (t / (3 * GROUP)) * 4;
+                const float w[3] = {rows[0] * g[0] + rows[1] * g[1] + rows[2] * g[2] + rows[3],
+                                    rows[4] * g[0] + rows[5] * g[1] + rows[6] * g[2] + rows[7],
+                                    rows[8] * g[0] + rows[9] * g[1] + rows[10] * g[2] + rows[11]};
+                if (!leaves_guard(w, g[3] * scale)) {
+                    t += 3 * GROUP - 3;
+                    continue;
+                }
+            }
             /* Roughly, from the copy: is any corner within reach of the guard frustum's walls? */
             for (k = 0; k < 3 && !near_any; ++k) {
                 const int16_t *p = q + (size_t)idx[t + k] * 3;
