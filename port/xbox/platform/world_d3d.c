@@ -74,8 +74,8 @@ static struct {
     XlvSubmesh *submeshes;
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
-    uint8_t *cpu_vertices;          /* the vertices again in cached memory, for clipping (24 bytes each) */
-    uint32_t *cpu_colours;          /* the instances' colours again, likewise */
+    int16_t *qpos;                  /* the vertices' positions, 16 bits a coordinate in their mesh's box */
+    float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
     D3DVertexBuffer *colour_streams; /* per instance's submeshes, for instances with colours */
     uint32_t *colour_stream_first;   /* per instance: its first in colour_streams, or ~0 */
     D3DIndexBuffer index_header;
@@ -107,6 +107,12 @@ static int g_use_cells = 1;
  * corner landed near the middle of the screen (the band from a building to Ratchet's feet). */
 static DWORD g_shader_own, g_shader_inst;
 static int g_shader_tried;
+/* The shader for the level's meshes: c0-c2 the instance's rows, c4-c7 the camera's, c8 (1, near,
+ * 0, -1), c9 (guard, 0, z scale, w scale: 1, 0 for depth as is; 0, 0.5 for the sky, at mid depth
+ * whatever its distance). A corner nearer than the near plane, or further aside than `guard`
+ * screens' halves, gets depth -1, so the chip drops its triangle (D3DDCC_CULLPRIMITIVE): the chip
+ * neither clips at the near plane nor rasterises corners far off screen (streaks across the
+ * picture); what such triangles show is clipped on the CPU and drawn apart. */
 static const char kShader[] =
     "xvs.1.1\n"
     "dp4 r0.x, v0, c0\n"
@@ -117,9 +123,18 @@ static const char kShader[] =
     "dp4 r1.y, r0, c5\n"
     "dp4 r1.z, r0, c6\n"
     "dp4 r1.w, r0, c7\n"
+    "mul r3.x, r1.z, c9.z\n"
+    "mad r3.x, r1.w, c9.w, r3.x\n"
+    "mul r4.xy, r1.w, c9.x\n"
+    "slt r5.xy, r4.xy, r1.xy\n"
+    "slt r6.xy, r4.xy, -r1.xy\n"
+    "add r5.xy, r5.xy, r6.xy\n"
     "slt r2.x, r1.w, c8.y\n"
-    "mad r2.y, r1.w, c8.w, -r1.z\n"
-    "mad oPos.z, r2.x, r2.y, r1.z\n"
+    "add r2.x, r2.x, r5.x\n"
+    "add r2.x, r2.x, r5.y\n"
+    "min r2.x, r2.x, c8.x\n"
+    "mad r2.y, r1.w, c8.w, -r3.x\n"
+    "mad oPos.z, r2.x, r2.y, r3.x\n"
     "mov oPos.xyw, r1\n"
     "mov oD0, v3\n"
     "mov oT0, v9\n";
@@ -154,8 +169,8 @@ static void unload(void) {
     free(g_w.submeshes);
     free(g_w.instances);
     free(g_w.sub_streams);
-    free(g_w.cpu_vertices);
-    free(g_w.cpu_colours);
+    free(g_w.qpos);
+    free(g_w.qbox);
     free(g_w.colour_streams);
     free(g_w.colour_stream_first);
     free(g_w.visible);
@@ -198,11 +213,50 @@ static void *alloc_read(HANDLE f, uint32_t offset, uint32_t bytes) {
 
 static void build_cells(void);
 
+/* The small copy of the vertices' positions: per mesh, its box (from its vertices), and each
+ * coordinate in 16 bits within it. */
+static void quantise(const uint8_t *vertices) {
+    uint32_t m, s, v;
+    for (m = 0; m < g_w.h.meshes.count; ++m) {
+        const XlvMesh *mesh = &g_w.meshes[m];
+        float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, *box = g_w.qbox + m * 4, half = 0;
+        int k;
+        for (s = 0; s < mesh->submeshes; ++s) {
+            const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+            for (v = 0; v < sub->vertices; ++v) {
+                const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + v) * 24);
+                for (k = 0; k < 3; ++k) {
+                    if (p[k] < lo[k]) lo[k] = p[k];
+                    if (p[k] > hi[k]) hi[k] = p[k];
+                }
+            }
+        }
+        for (k = 0; k < 3; ++k) {
+            box[k] = lo[k] <= hi[k] ? (lo[k] + hi[k]) * 0.5f : 0.0f;
+            if (lo[k] <= hi[k] && (hi[k] - lo[k]) * 0.5f > half)
+                half = (hi[k] - lo[k]) * 0.5f;
+        }
+        box[3] = (half > 1e-6f ? half : 1e-6f) / 32000.0f;
+        for (s = 0; s < mesh->submeshes; ++s) {
+            const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+            for (v = 0; v < sub->vertices; ++v) {
+                const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + v) * 24);
+                int16_t *q = g_w.qpos + (size_t)(sub->first_vertex + v) * 3;
+                for (k = 0; k < 3; ++k) {
+                    const float f = (p[k] - box[k]) / box[3];
+                    q[k] = (int16_t)(f >= 0 ? f + 0.5f : f - 0.5f);
+                }
+            }
+        }
+    }
+}
+
 static int load(int number) {
     char path[64];
     HANDLE f;
     uint32_t i, n, colour_streams = 0;
     uint16_t *texels = NULL;
+    uint8_t *staged = NULL;
     DWORD start = GetTickCount();
 
     unload();
@@ -259,21 +313,24 @@ static int load(int number) {
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
     g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                   g_w.h.moby_classes.count * sizeof(XlvMobyClass));
-    /* The vertices and colours are read into cached memory first and kept there: the triangles
-     * that reach behind the camera are clipped on the CPU from these (write-combined memory is
-     * slow to read). */
-    g_w.cpu_vertices = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
-    g_w.cpu_colours = (uint32_t *)alloc_read(f, g_w.h.colours.offset, g_w.h.colours.count * 4);
+    /* The vertices are read into cached memory first, to make the small copy of their positions
+     * the clipping looks through (write-combined memory is slow to read), then handed over. */
+    staged = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
+    g_w.qpos = (int16_t *)malloc((size_t)g_w.h.vertices.count * 6 + 6);
+    g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
     if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !g_w.cpu_vertices || !g_w.cpu_colours) {
+        || !staged || !g_w.qpos || !g_w.qbox
+        || !read_at(f, g_w.h.colours.offset, g_w.colour_mem, g_w.h.colours.count * 4)) {
+        free(staged);
         CloseHandle(f);
         log_line("world: level %d did not fit or could not be read", number, 0, 0);
         unload();
         return 0;
     }
     CloseHandle(f);
-    memcpy(g_w.vertex_mem, g_w.cpu_vertices, g_w.h.vertices.count * 24);
-    memcpy(g_w.colour_mem, g_w.cpu_colours, g_w.h.colours.count * 4);
+    memcpy(g_w.vertex_mem, staged, g_w.h.vertices.count * 24);
+    quantise(staged);
+    free(staged);
 
     /* A stream per submesh: its vertices. */
     g_w.sub_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
@@ -735,13 +792,18 @@ void openrac_xbox_world_toggle(void) {
     openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
 }
 
-/* ---- Triangles reaching behind the camera ----
+/* ---- Triangles the shader drops ----
  *
- * The chip does not clip at the near plane, and the shader drops a triangle with a corner nearer
- * than it; the part of such a triangle in front is drawn here instead, clipped on the CPU (the
- * ground behind Ratchet stays whole). Only meshes whose sphere crosses the plane are looked at. */
+ * The shader drops a triangle with a corner nearer than the near plane or further aside than the
+ * guard band (see kShader); the part of it on screen is drawn here, clipped on the CPU. Only
+ * meshes whose sphere leaves the guard frustum are looked at; their triangles are first tested
+ * roughly from the small copy of the positions, and the few near a plane exactly from the GPU's
+ * own vertices, as the shader tests them. */
 
-#define CLIP_NEAR 0.105f /* just past the near plane (0.1), which the shader's test uses */
+#define NEAR_PLANE 0.1f   /* the shader's (c8.y) */
+#define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
+#define CLIP_NEAR 0.105f  /* where the CPU clips, just inside both */
+#define CLIP_GUARD 2.95f
 
 typedef struct {
     float x, y, z;
@@ -751,6 +813,51 @@ typedef struct {
 
 static ClipVertex g_clip[3 * 1024];
 static uint32_t g_clip_count, g_clip_tris;
+
+/* This frame's camera for the clipping: right, up, forward rows and the eye. */
+static struct {
+    float r[3], u[3], f[3], eye[3], tx, ty;
+    float plane[5][4]; /* the guard frustum, world space: n.p + d >= 0 inside, n of length 1 */
+} g_cc;
+
+static void clip_camera(const openrac_gs_world *c) {
+    int k, i;
+    for (k = 0; k < 3; ++k) {
+        g_cc.r[k] = -c->left[k];
+        g_cc.u[k] = c->up[k];
+        g_cc.f[k] = c->forward[k];
+        g_cc.eye[k] = c->eye[k];
+    }
+    g_cc.tx = c->tan_x;
+    g_cc.ty = c->tan_y;
+    /* near: f.(p-eye) - near; sides: G*t*f.(p-eye) -/+ r.(p-eye) (and u). */
+    for (i = 0; i < 5; ++i) {
+        float n[3], len, d;
+        for (k = 0; k < 3; ++k) {
+            switch (i) {
+            case 0: n[k] = g_cc.f[k]; break;
+            case 1: n[k] = GUARD * g_cc.tx * g_cc.f[k] - g_cc.r[k]; break;
+            case 2: n[k] = GUARD * g_cc.tx * g_cc.f[k] + g_cc.r[k]; break;
+            case 3: n[k] = GUARD * g_cc.ty * g_cc.f[k] - g_cc.u[k]; break;
+            default: n[k] = GUARD * g_cc.ty * g_cc.f[k] + g_cc.u[k]; break;
+            }
+        }
+        len = sqrtf(dot3(n, n));
+        d = -dot3(n, g_cc.eye) - (i == 0 ? NEAR_PLANE : 0.0f);
+        for (k = 0; k < 3; ++k)
+            g_cc.plane[i][k] = n[k] / len;
+        g_cc.plane[i][3] = d / len;
+    }
+}
+
+/* Whether a sphere leaves the guard frustum (so some of its triangles may be dropped). */
+static int leaves_guard(const float *centre, float radius) {
+    int i;
+    for (i = 0; i < 5; ++i)
+        if (dot3(g_cc.plane[i], centre) + g_cc.plane[i][3] < radius)
+            return 1;
+    return 0;
+}
 
 static DWORD lerp_colour(DWORD a, DWORD b, float t) {
     DWORD out = 0;
@@ -772,12 +879,41 @@ static void clip_flush(const XlvSubmesh *sub, int sky) {
     ++g_draws;
 }
 
-/* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles that cross the
- * plane CLIP_NEAR in front of the eye, clipped to it, in world space (the fixed pipeline, world
- * identity). `colours`: the instance's own colours (cpu_colours from its first), or NULL. */
-static void clip_mesh(const openrac_gs_world *c, const float *m, const float *offset, const XlvMesh *mesh,
-                      const uint32_t *colours, int sky) {
-    float rows[12];
+/* A clipping plane's distance for a vertex in view space (x right, y up, z forward). */
+static float clip_distance(int plane, const float *vv) {
+    switch (plane) {
+    case 0: return vv[2] - CLIP_NEAR;
+    case 1: return CLIP_GUARD * g_cc.tx * vv[2] - vv[0];
+    case 2: return CLIP_GUARD * g_cc.tx * vv[2] + vv[0];
+    case 3: return CLIP_GUARD * g_cc.ty * vv[2] - vv[1];
+    default: return CLIP_GUARD * g_cc.ty * vv[2] + vv[1];
+    }
+}
+
+typedef struct {
+    ClipVertex v;
+    float view[3];
+} Corner;
+
+static void to_view(Corner *o) {
+    const float rel[3] = {o->v.x - g_cc.eye[0], o->v.y - g_cc.eye[1], o->v.z - g_cc.eye[2]};
+    o->view[0] = dot3(rel, g_cc.r);
+    o->view[1] = dot3(rel, g_cc.u);
+    o->view[2] = dot3(rel, g_cc.f);
+}
+
+/* Whether the shader drops a corner (view space). */
+static int dropped(const float *vv) {
+    return vv[2] < NEAR_PLANE || fabsf(vv[0]) > GUARD * g_cc.tx * vv[2] || fabsf(vv[1]) > GUARD * g_cc.ty * vv[2];
+}
+
+/* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles the shader drops,
+ * clipped to the guard frustum, in world space (the fixed pipeline, world identity). `colours`:
+ * the instance's own colours in the GPU's memory, or NULL. */
+static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky) {
+    const XlvMesh *mesh = &g_w.meshes[mesh_index];
+    const float *box = g_w.qbox + mesh_index * 4;
+    float rows[12], qrows[12], slack;
     uint32_t s, at = 0;
     int r, k;
     for (r = 0; r < 3; ++r)
@@ -788,68 +924,101 @@ static void clip_mesh(const openrac_gs_world *c, const float *m, const float *of
         rows[7] += offset[1];
         rows[11] += offset[2];
     }
+    /* The same for the small copy: p = box + q * step. */
+    for (r = 0; r < 3; ++r) {
+        for (k = 0; k < 3; ++k)
+            qrows[r * 4 + k] = rows[r * 4 + k] * box[3];
+        qrows[r * 4 + 3] = rows[r * 4 + 3] + rows[r * 4] * box[0] + rows[r * 4 + 1] * box[1] + rows[r * 4 + 2] * box[2];
+    }
+    /* How far off the copy's corners can be: a step's half each way, scaled. */
+    slack = box[3] * 2.0f * (fabsf(rows[0]) + fabsf(rows[1]) + fabsf(rows[2]) + fabsf(rows[4]) + fabsf(rows[5])
+                             + fabsf(rows[6]) + fabsf(rows[8]) + fabsf(rows[9]) + fabsf(rows[10])) + 0.001f;
+
     for (s = 0; s < mesh->submeshes; ++s) {
         const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
         const uint16_t *idx = g_w.indices + sub->first_index;
+        const int16_t *q = g_w.qpos + (size_t)sub->first_vertex * 3;
+        const uint8_t *gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
         uint32_t t;
         for (t = 0; t + 2 < sub->indices; t += 3) {
-            ClipVertex v[3], out[4];
-            float d[3];
-            int inside = 0, n = 0, a;
+            Corner c3[3], poly[2][9];
+            int near_any = 0, drop = 0, n, plane, a;
+            /* Roughly, from the copy: is any corner within reach of the guard frustum's walls? */
+            for (k = 0; k < 3 && !near_any; ++k) {
+                const int16_t *p = q + (size_t)idx[t + k] * 3;
+                float w[3];
+                int i;
+                for (r = 0; r < 3; ++r)
+                    w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
+                for (i = 0; i < 5; ++i)
+                    if (dot3(g_cc.plane[i], w) + g_cc.plane[i][3] < slack) {
+                        near_any = 1;
+                        break;
+                    }
+            }
+            if (!near_any)
+                continue;
+            /* Exactly, from the GPU's vertices, as the shader tests them. */
             for (k = 0; k < 3; ++k) {
                 const uint32_t i = idx[t + k];
-                const float *p = (const float *)(g_w.cpu_vertices + (size_t)(sub->first_vertex + i) * 24);
-                float rel[3];
-                v[k].x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
-                v[k].y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
-                v[k].z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
-                memcpy(&v[k].colour, p + 3, 4);
+                float p[6];
+                memcpy(p, gpu + (size_t)i * 24, 24);
+                c3[k].v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
+                c3[k].v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
+                c3[k].v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
+                memcpy(&c3[k].v.colour, p + 3, 4);
                 if (colours)
-                    v[k].colour = colours[at + i];
-                v[k].u = p[4];
-                v[k].v = p[5];
-                rel[0] = v[k].x - c->eye[0];
-                rel[1] = v[k].y - c->eye[1];
-                rel[2] = v[k].z - c->eye[2];
-                d[k] = dot3(rel, c->forward) - CLIP_NEAR;
-                inside += d[k] >= 0.0f;
+                    c3[k].v.colour = colours[at + i];
+                c3[k].v.u = p[4];
+                c3[k].v.v = p[5];
+                to_view(&c3[k]);
+                drop |= dropped(c3[k].view);
             }
-            if (inside == 0 || inside == 3)
+            if (!drop)
                 continue;
-            /* The triangle's corners in front, and where its edges cross the plane. */
-            for (a = 0; a < 3; ++a) {
-                const int b = (a + 1) % 3;
-                if (d[a] >= 0.0f)
-                    out[n++] = v[a];
-                if ((d[a] >= 0.0f) != (d[b] >= 0.0f)) {
-                    const float f = d[a] / (d[a] - d[b]);
-                    ClipVertex *o = &out[n++];
-                    o->x = v[a].x + (v[b].x - v[a].x) * f;
-                    o->y = v[a].y + (v[b].y - v[a].y) * f;
-                    o->z = v[a].z + (v[b].z - v[a].z) * f;
-                    o->u = v[a].u + (v[b].u - v[a].u) * f;
-                    o->v = v[a].v + (v[b].v - v[a].v) * f;
-                    o->colour = lerp_colour(v[a].colour, v[b].colour, f);
+            /* Clipped to the five planes in turn. */
+            memcpy(poly[0], c3, sizeof c3);
+            n = 3;
+            for (plane = 0; plane < 5 && n >= 3; ++plane) {
+                const Corner *in = poly[plane & 1];
+                Corner *out = poly[(plane + 1) & 1];
+                int m2 = 0;
+                for (a = 0; a < n; ++a) {
+                    const Corner *pa = &in[a], *pb = &in[(a + 1) % n];
+                    const float da = clip_distance(plane, pa->view), db = clip_distance(plane, pb->view);
+                    if (da >= 0.0f)
+                        out[m2++] = *pa;
+                    if ((da >= 0.0f) != (db >= 0.0f)) {
+                        const float f = da / (da - db);
+                        Corner *o = &out[m2++];
+                        o->v.x = pa->v.x + (pb->v.x - pa->v.x) * f;
+                        o->v.y = pa->v.y + (pb->v.y - pa->v.y) * f;
+                        o->v.z = pa->v.z + (pb->v.z - pa->v.z) * f;
+                        o->v.u = pa->v.u + (pb->v.u - pa->v.u) * f;
+                        o->v.v = pa->v.v + (pb->v.v - pa->v.v) * f;
+                        o->v.colour = lerp_colour(pa->v.colour, pb->v.colour, f);
+                        for (r = 0; r < 3; ++r)
+                            o->view[r] = pa->view[r] + (pb->view[r] - pa->view[r]) * f;
+                    }
                 }
+                n = m2;
             }
-            if (g_clip_count + 6 > sizeof g_clip / sizeof g_clip[0])
-                clip_flush(sub, sky);
-            for (a = 1; a + 1 < n; ++a) {
-                g_clip[g_clip_count++] = out[0];
-                g_clip[g_clip_count++] = out[a];
-                g_clip[g_clip_count++] = out[a + 1];
+            if (n < 3)
+                continue;
+            {
+                const Corner *done = poly[5 & 1];
+                if (g_clip_count + 3 * (n - 2) > sizeof g_clip / sizeof g_clip[0])
+                    clip_flush(sub, sky);
+                for (a = 1; a + 1 < n; ++a) {
+                    g_clip[g_clip_count++] = done[0].v;
+                    g_clip[g_clip_count++] = done[a].v;
+                    g_clip[g_clip_count++] = done[a + 1].v;
+                }
             }
         }
         clip_flush(sub, sky);
         at += sub->vertices;
     }
-}
-
-/* Whether a sphere crosses the clipping plane in front of the eye. */
-static int crosses_near(const openrac_gs_world *c, const float *centre, float radius) {
-    const float rel[3] = {centre[0] - c->eye[0], centre[1] - c->eye[1], centre[2] - c->eye[2]};
-    const float z = dot3(rel, c->forward);
-    return z - radius < CLIP_NEAR && z + radius > CLIP_NEAR;
 }
 
 /* The shader's matrix (c0-c2): the column-major `m` (plus `offset`, or NULL) as rows. */
@@ -880,7 +1049,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     const float n_plane = 0.1f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
     int current_decl = -1, use_cells, shaders;
-    uint32_t clipped_mobys[64], nclipped = 0;
+    static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
+    uint32_t nclipped = 0;
+    static const float guard_normal[4] = {GUARD, 0.0f, 1.0f, 0.0f}, guard_sky[4] = {GUARD, 0.0f, 0.0f, 0.5f};
     static const D3DMATRIX identity = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
@@ -966,7 +1137,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         cam[18] = 0.0f;
         cam[19] = -1.0f;
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
+        D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
     }
+    clip_camera(c);
     use_cells = g_use_cells && g_w.cells != NULL && shaders;
     nvis = cull(c, !use_cells);
     for (v = 0; v < nvis; ++v) {
@@ -976,6 +1149,30 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
 
+        D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
+        if (shaders) {
+            /* Through the shader (its near and guard tests; what it drops is clipped below), the
+             * sky at mid depth however far its shells are. */
+            D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
+            D3DDevice_SetVertexShaderConstant(9, sky ? guard_sky : guard_normal, 1);
+            if (own_colours != current_decl) {
+                D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
+                current_decl = own_colours;
+            }
+            shader_matrix(in->matrix, sky ? c->eye : NULL);
+            draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
+            /* Its dropped triangles, clipped, at once: the sky's must go under the level. */
+            if (sky || leaves_guard(in->centre, in->radius)) {
+                D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, sky ? depth_clip_was : D3DDCC_CULLPRIMITIVE);
+                D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+                D3DDevice_SetTransform(D3DTS_WORLD, &identity);
+                current_decl = -1;
+                clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
+                          in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL,
+                          sky);
+            }
+            continue;
+        }
         /* The instance's matrix: column-major for column vectors, which is D3D's row-vector one. */
         memcpy(&world, in->matrix, sizeof world);
         if (sky) {
@@ -997,6 +1194,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
+    if (shaders)
+        D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
+    D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
 
     /* The static level: the command buffers of the cells in view, the camera in c4-c8. */
     if (use_cells) {
@@ -1024,16 +1225,16 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         record_start();
         current_decl = -1;
 
-        /* The parts in front of the camera of the static triangles that reach behind it. */
+        /* The static triangles the shader dropped, clipped. */
         D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
         D3DDevice_SetTransform(D3DTS_WORLD, &identity);
         for (v = 0; v < g_w.h.instances.count; ++v) {
             const XlvInstance *in = &g_w.instances[v];
-            if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !crosses_near(c, in->centre, in->radius)
+            if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !leaves_guard(in->centre, in->radius)
                 || !sphere_in_view(c, in->centre, in->radius))
                 continue;
-            clip_mesh(c, in->matrix, NULL, &g_w.meshes[in->mesh],
-                      in->first_colour != 0xFFFFFFFFu ? g_w.cpu_colours + in->first_colour : NULL, 0);
+            clip_mesh(in->matrix, NULL, in->mesh,
+                      in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0);
         }
     }
 
@@ -1061,7 +1262,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                                       + m->matrix[2] * m->matrix[2]);
             const float reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
             shader_matrix(m->matrix, NULL);
-            if (nclipped < 64 && crosses_near(c, &m->matrix[12], reach))
+            if (leaves_guard(&m->matrix[12], reach))
                 clipped_mobys[nclipped++] = v;
         } else {
             memcpy(&world, m->matrix, sizeof world);
@@ -1073,7 +1274,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
     }
-    /* The parts in front of the camera of the mobys' triangles that reach behind it. */
+    /* The mobys' triangles the shader dropped, clipped. */
     if (nclipped) {
         D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
         D3DDevice_SetTransform(D3DTS_WORLD, &identity);
@@ -1083,7 +1284,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             for (k = 0; k < g_w.h.moby_classes.count; ++k)
                 if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
                     break;
-            clip_mesh(c, m->matrix, NULL, &g_w.meshes[g_w.moby_classes[k].mesh], NULL, 0);
+            clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0);
         }
     }
 
