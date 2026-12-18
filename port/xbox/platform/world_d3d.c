@@ -63,6 +63,11 @@ typedef struct {
 
 void openrac_xbox_log_info(const char *text); /* xbox/platform/xbox_main.cpp */
 
+/* The skinned classes of the loaded level, for the game thread (openrac_xbox_world_skinned): the
+ * count is cleared before the level goes and set once the list is filled. */
+static int32_t g_skinned_ids[512];
+static volatile LONG g_skinned_count;
+
 static struct {
     int number;            /* the level loaded, -1 none */
     int failed;            /* the level asked for could not be loaded */
@@ -621,11 +626,6 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
  * A skinned class's mesh, each vertex moved by its joints' matrices from the frame's palette
  * (blended by its weights), on the processor; then drawn through the shader at the moby's matrix
  * like any other. A class or a moby without a palette is drawn in its bind pose. */
-
-/* The skinned classes of the loaded level, for the game thread (openrac_xbox_world_skinned): the
- * count is cleared before the level goes and set once the list is filled. */
-static int32_t g_skinned_ids[512];
-static volatile LONG g_skinned_count;
 
 int openrac_xbox_world_skinned(int32_t class_id) {
     LONG n = g_skinned_count, i;
