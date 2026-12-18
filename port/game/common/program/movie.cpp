@@ -10,10 +10,12 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/breadcrumbs.h"
@@ -21,6 +23,16 @@
 #include "common/precise_wait.h"
 #include "openrac/game_host.h"
 #include "program/program.h"
+
+#if defined(OPENRAC_XBOX) && !defined(OPENRAC_FRONTEND)
+#include <algorithm>
+
+#include "assets/bytes.h"
+#include "assets/sound/pss.h"
+#include "media/movie.h"
+#include "media/mpeg2.h"
+#include "openrac/xbox_gs.h"
+#endif
 
 #if defined(OPENRAC_FRONTEND) && defined(OPENRAC_MOVIES)
 #include "frontend.h"
@@ -312,6 +324,151 @@ void fade_out(MovieRun& run) {
 }  // namespace
 #endif
 
+#if defined(OPENRAC_XBOX) && !defined(OPENRAC_FRONTEND)
+namespace {
+
+// The Xbox's movie: its picture only (the Xbox plays no sound yet), shown through the GS mailbox
+// as one texture over the whole frame. The disc's file is read a piece at a time and only its
+// video kept (a whole PSS file and its streams at once would not fit beside the game).
+constexpr std::uint32_t kMovieTexture = 0x7FFFFF01u;
+
+int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
+    if (!openrac_disc_available() || bytes == 0) {
+        return 0;
+    }
+
+    // The video's stream, from 512 KB pieces (whole 2048-byte packs) of the file.
+    std::vector<std::uint8_t> video;
+    try {
+        video.reserve(bytes);
+        std::vector<std::uint8_t> piece(512u * 1024u);
+        for (std::uint32_t at = 0; at < bytes; at += static_cast<std::uint32_t>(piece.size())) {
+            const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(piece.size()), bytes - at);
+            if (!openrac_disc_read(static_cast<std::uint64_t>(lsn) * 2048 + at, piece.data(), n)) {
+                log::warn("movie at sector {}: the disc's files end before it does", lsn);
+                return 0;
+            }
+            assets::PssStreams streams = assets::demux_pss(assets::ByteView(std::span<const std::uint8_t>(piece.data(), n)));
+            video.insert(video.end(), streams.video.begin(), streams.video.end());
+        }
+        video.shrink_to_fit();
+    } catch (const std::exception& e) {
+        log::warn("movie at sector {}: {}", lsn, e.what());
+        return 0;
+    }
+
+    std::optional<media::Mpeg2Decoder> decoder;
+    std::optional<media::VideoSequence> sequence;
+    try {
+        decoder.emplace(std::move(video));
+        sequence = decoder->sequence();
+    } catch (const std::exception& e) {
+        log::warn("movie at sector {}: {}", lsn, e.what());
+        return 0;
+    }
+    if (!sequence || sequence->width == 0 || sequence->height == 0 || sequence->width > 1024 || sequence->height > 1024) {
+        log::warn("movie at sector {}: no usable sequence header", lsn);
+        return 0;
+    }
+    const int w = static_cast<int>(sequence->width), h = static_cast<int>(sequence->height);
+    int tw = 1, th = 1;
+    while (tw < w) tw *= 2;
+    while (th < h) th *= 2;
+    const double fps = sequence->fps() > 1.0 ? sequence->fps() : 25.0;
+    log::info("movie at sector {}: {}x{}, {:.2f} fps, {} KB of video (no sound on the Xbox yet)", lsn, w, h, fps, bytes / 1024);
+
+    // The frame's one draw: the texture over the whole frame, as it is (DECAL), no blending.
+    openrac_gs_draw draw{};
+    draw.texture = kMovieTexture;
+    draw.tfx = 1;
+    draw.tcc = 0;
+    draw.linear = 1;
+    draw.clamp_u = draw.clamp_v = 1;
+    draw.sx1 = static_cast<std::uint16_t>(w - 1);
+    draw.sy1 = static_cast<std::uint16_t>(h - 1);
+    draw.first = 0;
+    draw.count = 6;
+    const float u1 = static_cast<float>(w) / tw, v1 = static_cast<float>(h) / th;
+    const openrac_gs_vertex corner[4] = {
+        {0, 0, 0, 0, 0, 1, 0x80808080u},
+        {static_cast<float>(w), 0, 0, u1, 0, 1, 0x80808080u},
+        {0, static_cast<float>(h), 0, 0, v1, 1, 0x80808080u},
+        {static_cast<float>(w), static_cast<float>(h), 0, u1, v1, 1, 0x80808080u},
+    };
+    const openrac_gs_vertex quad[6] = {corner[0], corner[1], corner[2], corner[1], corner[3], corner[2]};
+
+    std::vector<std::uint8_t> rgba;
+    std::vector<std::uint32_t> texels(static_cast<std::size_t>(tw) * th, 0xFF000000u);
+    const auto start = std::chrono::steady_clock::now();
+    std::uint16_t previous = 0xFFFF;
+    std::uint64_t shown = 0;
+    int skipped = 0;
+
+    for (;;) {
+        // The frames due by now decoded (every one: the next ones are predicted from them), the
+        // last of them shown.
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const auto due = static_cast<std::uint64_t>(now * fps);
+        std::shared_ptr<const media::VideoFrame> frame;
+        bool ended = false;
+        do {
+            std::shared_ptr<const media::VideoFrame> next;
+            try {
+                next = decoder->next_frame();
+            } catch (const std::exception& e) {
+                log::warn("movie at sector {}: {}", lsn, e.what());
+                next = nullptr;
+            }
+            if (!next) {
+                ended = true;
+                break;
+            }
+            frame = std::move(next);
+            ++shown;
+        } while (shown <= due);
+
+        if (frame) {
+            media::frame_to_rgba(*frame, rgba);
+            const int fw = std::min(w, static_cast<int>(frame->width)), fh = std::min(h, static_cast<int>(frame->height));
+            for (int y = 0; y < fh; ++y) {
+                std::memcpy(&texels[static_cast<std::size_t>(y) * tw], &rgba[static_cast<std::size_t>(y) * frame->width * 4], static_cast<std::size_t>(fw) * 4);
+            }
+            openrac_xbox_gs_upload(kMovieTexture, tw, th, texels.data());
+            openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
+        }
+        if (ended) {
+            break;
+        }
+
+        // Start skips, when the game lets it.
+        std::uint16_t buttons = 0xFFFF;
+        std::uint8_t analog[4];
+        openrac_game_pad_through_mods(0, &buttons, analog);
+        const bool start_now = (buttons & 0x0008) == 0, start_before = (previous & 0x0008) == 0;
+        previous = buttons;
+        if (start_skips && start_now && !start_before) {
+            skipped = 1;
+            break;
+        }
+
+        // Ahead of the clock: wait for the next frame's time.
+        const double next_at = static_cast<double>(shown) / fps;
+        const double left = next_at - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (left > 0.002) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(left - 0.001));
+        }
+    }
+
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second)", lsn,
+              skipped ? "skipped" : "played", shown, took, took > 0 ? shown / took : 0.0);
+    openrac_xbox_gs_evict(kMovieTexture);
+    return skipped;
+}
+
+}  // namespace
+#endif
+
 /*
  * The movie player, after ReRAC's movie mode (crates/rc-game/src/movie_player.rs,
  * crates/rc-engine/src/movie_render.rs; ISC License, Copyright (c) 2026 ReRAC contributors):
@@ -377,6 +534,10 @@ int play_movie(
     crash::breadcrumb(crash::BreadcrumbThread::Main, "movie returning to game");
     log::info("movie at sector {}: {}", lsn, skipped ? "skipped" : "played");
     return skipped;
+#elif defined(OPENRAC_XBOX)
+    (void)channel;
+    (void)overlay;
+    return play_movie_xbox(lsn, bytes, start_skips);
 #else
     (void)lsn;
     (void)bytes;

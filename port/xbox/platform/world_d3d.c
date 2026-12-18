@@ -846,7 +846,7 @@ static uint64_t cycles_now(void) {
     return ((uint64_t)hi << 32) | lo;
 }
 static uint64_t g_part[7];
-static DWORD g_fence;
+static DWORD g_fence, g_busy;
 
 /* ---- Triangles the shader drops ----
  *
@@ -1156,9 +1156,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The chip's work on the last frame's world, waited for (and timed): whether the chip or the
      * processor is what holds the frame back. */
     tp = cycles_now();
-    if (g_fence)
-        D3DDevice_BlockOnFence(g_fence);
-    PART(5);
+    /* Not waited for (boot49 waited, and the game hung at Veldin's start): only counted. */
+    if (g_fence && D3DDevice_IsFencePending(g_fence))
+        ++g_busy;
 
     if (!c || !c->valid || c->level < 0)
         return;
@@ -1411,14 +1411,15 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         openrac_xbox_log_info(line);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
         _snprintf(line, sizeof line,
-                  "world: parts (0.1 ms a frame): waiting for the chip %lu, sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
-                  (unsigned long)(g_part[5] / 73300 / frames),
+                  "world: chip still on the last frame at %lu of the frames; parts (0.1 ms a frame): sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
+                  (unsigned long)g_busy,
                   (unsigned long)(g_part[0] / 73300 / frames), (unsigned long)(g_part[1] / 73300 / frames),
                   (unsigned long)(g_part[2] / 73300 / frames), (unsigned long)(g_part[3] / 73300 / frames),
                   (unsigned long)(g_part[4] / 73300 / frames));
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         memset(g_part, 0, sizeof g_part);
+        g_busy = 0;
         report_at = GetTickCount();
         frames = spent = 0;
     }
