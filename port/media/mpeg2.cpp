@@ -1672,7 +1672,7 @@ std::size_t Mpeg2Decoder::picture(std::size_t sc) {
     // Find the end of the slices either way: a skipped B picture still has
     // to be stepped over.
     auto frame = new_frame(seq.width, seq.height, params.type, temporal_reference, decode_index);
-    const bool skip = params.type == PictureType::B && (!fwd || !bwd);
+    const bool skip = params.type == PictureType::B && (m_skip_b || !fwd || !bwd);
 
     SliceContext ctx{
         *frame, params, m_intra_matrix, m_non_intra_matrix, fwd.get(), bwd.get(), m_stats

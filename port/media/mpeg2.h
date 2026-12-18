@@ -142,12 +142,17 @@ public:
     // is: the original Xbox). Without a feed the stream given at construction is all there is.
     void set_feed(std::function<bool(std::vector<std::uint8_t>&)> feed) { m_feed = std::move(feed); }
 
+    // While on, B pictures are stepped over undecoded (counted in skipped_b): nothing predicts
+    // from them, so a player that has fallen behind catches up at the cost of those frames.
+    void set_skip_b(bool on) { m_skip_b = on; }
+
 private:
     // With a feed: keeps at least kAhead bytes past m_pos, dropping what is behind it.
     void top_up();
     static constexpr std::size_t kAhead = 1u << 20;
 
     std::function<bool(std::vector<std::uint8_t>&)> m_feed;
+    bool m_skip_b = false;
     bool m_fed_all = false;
 
     // Reads the next start code and what it introduces. False when the stream has run out.

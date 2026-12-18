@@ -275,7 +275,13 @@ extern "C" void openrac_gsview_frame(
 #if defined(OPENRAC_XBOX)
     // The world: the level the game has loaded and its camera, when the frame has one.
     const std::uint64_t t1 = cycles();
+    // The title screen draws a world with no level program loaded: its own scene, which the
+    // level export numbers 99 (D:\data\xbox\level_99.xlv). Its mobys and camera are the boot
+    // program's (rac1_addresses: a number outside the levels' table).
     g_world.level = openrac_game_loaded_overlay();
+    if (g_world.level < 0 && s.frame.world_at >= 0) {
+        g_world.level = 99;
+    }
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
     g_world.moby_count = 0;

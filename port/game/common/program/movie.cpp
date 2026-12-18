@@ -416,6 +416,11 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
     const openrac_gs_vertex quad[6] = {corner[0], corner[1], corner[2], corner[1], corner[3], corner[2]};
 
     std::uint64_t presented = 0;
+    // Where the movie is: the frames handed out and the B pictures stepped over.
+    const std::size_t skipped_at_start = decoder->stats().skipped_b;
+    auto position = [&]() -> std::uint64_t {
+        return decoder->stats().frames_out + (decoder->stats().skipped_b - skipped_at_start);
+    };
     const auto start = std::chrono::steady_clock::now();
     std::uint16_t previous = 0xFFFF;
     std::uint64_t shown = 0;
@@ -426,8 +431,13 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
         // last of them shown.
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         const auto due = static_cast<std::uint64_t>(now * fps);
+        // More than a frame behind the clock: B pictures are stepped over until it has caught
+        // up. At most two frames are decoded before one is shown, so a decoder that cannot keep
+        // up still shows every other frame instead of chasing the clock with none.
+        decoder->set_skip_b(due > position() + 1);
         std::shared_ptr<const media::VideoFrame> frame;
         bool ended = false;
+        int decoded = 0;
         do {
             std::shared_ptr<const media::VideoFrame> next;
             try {
@@ -442,7 +452,8 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
             }
             frame = std::move(next);
             ++shown;
-        } while (shown <= due);
+            ++decoded;
+        } while (position() <= due && decoded < 2);
 
         if (frame) {
             // Straight to the chip's order (B low) in a buffer the picture takes: one pass, no
@@ -510,7 +521,7 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
         }
 
         // Ahead of the clock: wait for the next frame's time.
-        const double next_at = static_cast<double>(shown) / fps;
+        const double next_at = static_cast<double>(position()) / fps;
         const double left = next_at - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         if (left > 0.002) {
             std::this_thread::sleep_for(std::chrono::duration<double>(left - 0.001));
