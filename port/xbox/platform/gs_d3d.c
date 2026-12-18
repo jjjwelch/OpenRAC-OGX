@@ -42,7 +42,13 @@ typedef struct Upload {
 
 static CRITICAL_SECTION g_box;
 static volatile LONG g_box_ready;
-static Frame g_next, g_now;
+/* Two frames, handed over by swapping pointers: a frame holds the world and its joint palettes
+ * (some 100 KB), which copied through the stack overflowed the render thread's (boot51-54: a black
+ * screen at the first picture). */
+static Frame g_frame_a, g_frame_b;
+static Frame *g_next_p = &g_frame_a, *g_now_p = &g_frame_b;
+#define g_next (*g_next_p)
+#define g_now (*g_now_p)
 static int g_next_fresh;
 static DWORD g_last_submit;
 static Upload *g_uploads;
@@ -433,9 +439,9 @@ int openrac_xbox_gs_render(void *device) {
         return 0;
     }
     if (g_next_fresh) {
-        Frame t = g_now;
-        g_now = g_next;
-        g_next = t;
+        Frame *t = g_now_p;
+        g_now_p = g_next_p;
+        g_next_p = t;
         g_next_fresh = 0;
     }
     ups = g_uploads;
