@@ -1029,6 +1029,7 @@ void create_guest_memory() {
     }
 
     runtime::Memory::create(ram_size);
+    log::info("start: crash handler");
     runtime::install_crash_handler();
     // The threads reading a track are stopped before the program exits, whichever way it ends
     // (a window closed, a run of so many frames, an error): a reader that is still working
@@ -1043,6 +1044,7 @@ void load_executable(const fs::path& exe) {
     runtime::ElfImage image;
     std::string reason;
 
+    log::info("start: reading {}", exe.string());
     // An executable that cannot be read or loaded leaves nothing to run, so the program stops.
     if (!runtime::read_file(exe, &file) || !runtime::read_elf(file, &image, &reason)
         || !runtime::load_elf(file, image, &reason)) {
