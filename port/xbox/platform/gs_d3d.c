@@ -38,7 +38,10 @@ typedef struct Upload {
     uint32_t id;
     int w, h;
     uint32_t *rgba;
+    int argb; /* already the chip's order (B low): swizzled as it is */
 } Upload;
+
+static volatile LONG g_drawn; /* frames drawn (openrac_xbox_gs_drawn) */
 
 static CRITICAL_SECTION g_box;
 static volatile LONG g_box_ready;
@@ -83,24 +86,53 @@ static int grow(void **p, uint32_t *cap, uint32_t need, size_t item) {
     return 1;
 }
 
+/* Queues a picture for a texture, taking the buffer (malloc'd). A newer picture for the same
+ * texture replaces one still waiting: only the latest is worth the chip's time (a movie's frames
+ * pile up otherwise while the picture is behind). */
+static void queue_upload(uint32_t id, int width, int height, uint32_t *buffer, int argb) {
+    uint32_t i;
+    box_init();
+    EnterCriticalSection(&g_box);
+    for (i = 0; i < g_nup; ++i) {
+        if (g_uploads[i].id == id) {
+            uint32_t *old = g_uploads[i].rgba;
+            g_uploads[i].w = width;
+            g_uploads[i].h = height;
+            g_uploads[i].rgba = buffer;
+            g_uploads[i].argb = argb;
+            LeaveCriticalSection(&g_box);
+            free(old);
+            return;
+        }
+    }
+    if (grow((void **)&g_uploads, &g_capup, g_nup + 1, sizeof(Upload))) {
+        g_uploads[g_nup].id = id;
+        g_uploads[g_nup].w = width;
+        g_uploads[g_nup].h = height;
+        g_uploads[g_nup].rgba = buffer;
+        g_uploads[g_nup].argb = argb;
+        ++g_nup;
+        buffer = NULL;
+    }
+    LeaveCriticalSection(&g_box);
+    free(buffer);
+}
+
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba) {
     size_t bytes = (size_t)width * (size_t)height * 4;
     uint32_t *copy = (uint32_t *)malloc(bytes);
     if (!copy)
         return;
     memcpy(copy, rgba, bytes);
-    box_init();
-    EnterCriticalSection(&g_box);
-    if (grow((void **)&g_uploads, &g_capup, g_nup + 1, sizeof(Upload))) {
-        g_uploads[g_nup].id = id;
-        g_uploads[g_nup].w = width;
-        g_uploads[g_nup].h = height;
-        g_uploads[g_nup].rgba = copy;
-        ++g_nup;
-        copy = NULL;
-    }
-    LeaveCriticalSection(&g_box);
-    free(copy);
+    queue_upload(id, width, height, copy, 0);
+}
+
+void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *argb) {
+    queue_upload(id, width, height, argb, 1);
+}
+
+uint32_t openrac_xbox_gs_drawn(void) {
+    return (uint32_t)g_drawn;
 }
 
 void openrac_xbox_gs_evict(uint32_t id) {
@@ -225,15 +257,19 @@ static void tex_upload(const Upload *u) {
         t->w = u->w;
         t->h = u->h;
     }
-    if (!grow((void **)&g_swz, &g_swz_cap, n, 4))
-        return;
-    /* RGBA (R low) to ARGB (B low). */
-    for (i = 0; i < n; ++i) {
-        uint32_t c = u->rgba[i];
-        g_swz[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+    const uint32_t *from = u->rgba;
+    if (!u->argb) {
+        if (!grow((void **)&g_swz, &g_swz_cap, n, 4))
+            return;
+        /* RGBA (R low) to ARGB (B low). */
+        for (i = 0; i < n; ++i) {
+            uint32_t c = u->rgba[i];
+            g_swz[i] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+        }
+        from = g_swz;
     }
     D3DTexture_LockRect(t->tex, 0, &lr, NULL, 0);
-    XGSwizzleRect(g_swz, 0, NULL, lr.pBits, u->w, u->h, NULL, 4);
+    XGSwizzleRect(from, 0, NULL, lr.pBits, u->w, u->h, NULL, 4);
     D3DTexture_UnlockRect(t->tex, 0);
 }
 
@@ -566,5 +602,6 @@ int openrac_xbox_gs_render(void *device) {
     D3DSurface_Release(back);
     if (depth)
         D3DSurface_Release(depth);
+    InterlockedIncrement(&g_drawn);
     return 1;
 }

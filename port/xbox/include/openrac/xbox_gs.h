@@ -75,6 +75,11 @@ void openrac_xbox_world_toggle(void);
 
 /* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);
+/* The same, from a malloc'd picture already in the chip's order (B low, A high), which the
+ * picture takes and frees. */
+void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *argb);
+/* How many frames the picture has drawn: a producer can wait for its frame to be taken. */
+uint32_t openrac_xbox_gs_drawn(void);
 /* The game thread: a texture no frame uses any more. */
 void openrac_xbox_gs_evict(uint32_t id);
 /* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */

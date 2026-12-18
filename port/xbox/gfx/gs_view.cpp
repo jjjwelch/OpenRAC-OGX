@@ -1184,10 +1184,22 @@ struct Translator::Impl {
                     const auto b = gs::Bitbltbuf::decode(bitbltbuf);
                     const auto p = gs::Trxpos::decode(trxpos);
                     const auto r = gs::Trxreg::decode(trxreg);
+#if !defined(OPENRAC_XBOX)
+                    if (std::getenv("OPENRAC_GSVIEW_TRX"))
+                        std::fprintf(stderr, "trx up dbp %u dbw %u psm %u at %u,%u %ux%u\n", b.dbp, b.dbw, b.dpsm,
+                                     p.dsax, p.dsay, r.rrw, r.rrh);
+#endif
                     start_transfer(b.dbp, b.dbw, b.dpsm, static_cast<int>(p.dsax),
                                    static_cast<int>(p.dsay), static_cast<int>(r.rrw),
                                    static_cast<int>(r.rrh));
                 } else if (dir == 2) {
+#if !defined(OPENRAC_XBOX)
+                    if (std::getenv("OPENRAC_GSVIEW_TRX")) {
+                        const auto b = gs::Bitbltbuf::decode(bitbltbuf);
+                        const auto r = gs::Trxreg::decode(trxreg);
+                        std::fprintf(stderr, "trx local sbp %u -> dbp %u dbw %u %ux%u\n", b.sbp, b.dbp, b.dbw, r.rrw, r.rrh);
+                    }
+#endif
                     copy_local();
                 }
                 break;

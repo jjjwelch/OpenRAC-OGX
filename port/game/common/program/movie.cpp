@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -414,8 +415,7 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
     };
     const openrac_gs_vertex quad[6] = {corner[0], corner[1], corner[2], corner[1], corner[3], corner[2]};
 
-    std::vector<std::uint8_t> rgba;
-    std::vector<std::uint32_t> texels(static_cast<std::size_t>(tw) * th, 0xFF000000u);
+    std::uint64_t presented = 0;
     const auto start = std::chrono::steady_clock::now();
     std::uint16_t previous = 0xFFFF;
     std::uint64_t shown = 0;
@@ -445,13 +445,54 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
         } while (shown <= due);
 
         if (frame) {
-            media::frame_to_rgba(*frame, rgba);
-            const int fw = std::min(w, static_cast<int>(frame->width)), fh = std::min(h, static_cast<int>(frame->height));
-            for (int y = 0; y < fh; ++y) {
-                std::memcpy(&texels[static_cast<std::size_t>(y) * tw], &rgba[static_cast<std::size_t>(y) * frame->width * 4], static_cast<std::size_t>(fw) * 4);
+            // Straight to the chip's order (B low) in a buffer the picture takes: one pass, no
+            // copies. Each chroma pair serves a 2x2 block.
+            auto* argb = static_cast<std::uint32_t*>(std::malloc(static_cast<std::size_t>(tw) * th * 4));
+            if (argb != nullptr) {
+                const int fw = std::min(w, static_cast<int>(frame->width)) & ~1;
+                const int fh = std::min(h, static_cast<int>(frame->height)) & ~1;
+                const std::size_t fwid = frame->width, cw = frame->width / 2;
+                for (int y = 0; y < fh; y += 2) {
+                    const std::uint8_t* y0 = frame->y.data() + y * fwid;
+                    const std::uint8_t* y1 = y0 + fwid;
+                    const std::uint8_t* cb = frame->cb.data() + (y / 2) * cw;
+                    const std::uint8_t* cr = frame->cr.data() + (y / 2) * cw;
+                    std::uint32_t* o0 = argb + static_cast<std::size_t>(y) * tw;
+                    std::uint32_t* o1 = o0 + tw;
+                    for (int x = 0; x < fw; x += 2) {
+                        const int u = cb[x / 2] - 128, v = cr[x / 2] - 128;
+                        const int rr = 104'597 * v, gg = -25'675 * u - 53'279 * v, bb = 132'201 * u;
+                        const std::uint8_t ys[4] = {y0[x], y0[x + 1], y1[x], y1[x + 1]};
+                        std::uint32_t px[4];
+                        for (int k = 0; k < 4; ++k) {
+                            const int l = (ys[k] - 16) * 76'309 + 32'768;
+                            const int r = std::clamp((l + rr) >> 16, 0, 255);
+                            const int g = std::clamp((l + gg) >> 16, 0, 255);
+                            const int b = std::clamp((l + bb) >> 16, 0, 255);
+                            px[k] = 0xFF000000u | (static_cast<std::uint32_t>(r) << 16) | (static_cast<std::uint32_t>(g) << 8)
+                                    | static_cast<std::uint32_t>(b);
+                        }
+                        o0[x] = px[0];
+                        o0[x + 1] = px[1];
+                        o1[x] = px[2];
+                        o1[x + 1] = px[3];
+                    }
+                    std::memset(o0 + fw, 0, static_cast<std::size_t>(tw - fw) * 4);
+                    std::memset(o1 + fw, 0, static_cast<std::size_t>(tw - fw) * 4);
+                }
+                std::memset(argb + static_cast<std::size_t>(fh) * tw, 0, static_cast<std::size_t>(th - fh) * tw * 4);
+                const std::uint32_t drawn = openrac_xbox_gs_drawn();
+                openrac_xbox_gs_upload_argb(kMovieTexture, tw, th, argb);
+                openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
+                ++presented;
+                // The picture's thread sits below this one: give it the processor until it has
+                // put this frame up (or 50 ms), or a busy decoder starves it and the movie stalls.
+                const auto asked = std::chrono::steady_clock::now();
+                while (openrac_xbox_gs_drawn() == drawn
+                       && std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(50)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
             }
-            openrac_xbox_gs_upload(kMovieTexture, tw, th, texels.data());
-            openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
         }
         if (ended) {
             break;
@@ -477,8 +518,9 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
     }
 
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second)", lsn,
-              skipped ? "skipped" : "played", shown, took, took > 0 ? shown / took : 0.0);
+    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second decoded, {:.1f} shown)", lsn,
+              skipped ? "skipped" : "played", shown, took, took > 0 ? shown / took : 0.0,
+              took > 0 ? presented / took : 0.0);
     openrac_xbox_gs_evict(kMovieTexture);
     return skipped;
 }
