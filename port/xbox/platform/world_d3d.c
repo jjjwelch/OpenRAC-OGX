@@ -152,6 +152,7 @@ static void log_line(const char *fmt, int a, int b, int c) {
 
 static void unload(void) {
     uint32_t i;
+    InterlockedExchange(&g_skinned_count, 0);
     if (g_w.number < 0 && !g_w.textures)
         return;
     D3DDevice_BlockUntilIdle();
@@ -474,6 +475,13 @@ static int load(int number) {
     g_w.number = number;
     n = g_w.h.instances.count;
     log_line("world: level %d loaded, %d instances, in %d ms", number, (int)n, (int)(GetTickCount() - start));
+    {
+        LONG k = 0;
+        for (i = 0; g_w.class_vertices && i < g_w.h.moby_classes.count && k < 512; ++i)
+            if (g_w.class_vertices[i])
+                g_skinned_ids[k++] = (int32_t)g_w.moby_classes[i].class_id;
+        InterlockedExchange(&g_skinned_count, k);
+    }
     build_cells();
     return 1;
 }
@@ -613,6 +621,19 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
  * A skinned class's mesh, each vertex moved by its joints' matrices from the frame's palette
  * (blended by its weights), on the processor; then drawn through the shader at the moby's matrix
  * like any other. A class or a moby without a palette is drawn in its bind pose. */
+
+/* The skinned classes of the loaded level, for the game thread (openrac_xbox_world_skinned): the
+ * count is cleared before the level goes and set once the list is filled. */
+static int32_t g_skinned_ids[512];
+static volatile LONG g_skinned_count;
+
+int openrac_xbox_world_skinned(int32_t class_id) {
+    LONG n = g_skinned_count, i;
+    for (i = 0; i < n; ++i)
+        if (g_skinned_ids[i] == class_id)
+            return 1;
+    return 0;
+}
 
 static uint8_t *g_posed;
 static uint32_t g_posed_cap, g_posed_vertices;

@@ -78,7 +78,7 @@ std::vector<openrac_gs_target> g_targets;
 // The joint palettes of the mobys worth animating this frame: the hero always, then the nearest
 // others in front of the camera, up to kPosed in all (each a few hundred microseconds of the
 // game's thread at 733 MHz), within the palette's room.
-constexpr int kPosed = 8;
+constexpr int kPosed = 4;
 
 void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector<MobyDraw>& mobys, const Camera& cam) {
     struct Pick {
@@ -93,9 +93,13 @@ void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector
         const float d[3] = {m.matrix[12] - cam.eye[0], m.matrix[13] - cam.eye[1], m.matrix[14] - cam.eye[2]};
         const float ahead = d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2];
         const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        // Only classes the level's file can pose (no use working a palette out for the rest).
+        if (!openrac_xbox_world_skinned(m.class_id)) {
+            continue;
+        }
         if (m.class_id == 0) {
             picks[n++] = Pick{-1.0f, i};  // the hero first
-        } else if (ahead > -2.0f && distance < 60.0f) {
+        } else if (ahead > -2.0f && distance < 30.0f) {
             picks[n++] = Pick{distance, i};
         }
     }

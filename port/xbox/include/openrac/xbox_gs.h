@@ -67,6 +67,9 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
+/* The game thread: whether the loaded level's file has a skin for moby class `class_id` (worth
+ * working its joint palette out for; the render thread poses only those). */
+int openrac_xbox_world_skinned(int32_t class_id);
 /* Switches the world between its recorded cells and drawing each instance directly. */
 void openrac_xbox_world_toggle(void);
 
