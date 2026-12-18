@@ -43,6 +43,7 @@ typedef struct openrac_gs_target {
 /* A frame's world: the level the game has loaded (-1 none), where in the frame's draws it goes
  * (-1: the frame has none), and the game's camera. */
 #define OPENRAC_GS_MOBYS 384
+#define OPENRAC_GS_JOINTS 1536
 typedef struct openrac_gs_moby {
     int32_t class_id;
     float matrix[16]; /* column-major, game units, its scale included */
@@ -53,6 +54,14 @@ typedef struct openrac_gs_world {
     float tan_x, tan_y;
     uint32_t moby_count; /* the mobys the game's moby renderer draws this frame */
     openrac_gs_moby mobys[OPENRAC_GS_MOBYS];
+    /* The posed mobys' joint palettes (the game's animation, scene/moby_pose.h's moby_palette):
+     * for moby i, palette_joints[i] matrices from joints[palette_first[i]] (0 joints: its bind
+     * pose). A joint: the images of the model's x, y and z axes, then its translation, in the
+     * class's mesh units; indexed by the game's joint numbers. */
+    uint16_t palette_first[OPENRAC_GS_MOBYS];
+    uint16_t palette_joints[OPENRAC_GS_MOBYS];
+    uint32_t joint_count;
+    float joints[OPENRAC_GS_JOINTS][12];
 } openrac_gs_world;
 
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),

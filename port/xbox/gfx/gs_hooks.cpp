@@ -8,7 +8,10 @@
 // writes those frames to /tmp/gsview_<frame>.ppm through the software rasteriser (gs_soft.h).
 // Every 600 frames a line of the frame's figures goes to the log.
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
+#include <span>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -22,6 +25,9 @@
 
 #if defined(OPENRAC_XBOX)
 #include "openrac/xbox_gs.h"
+#if defined(OPENRAC_XBOX)
+#include "scene/moby_pose.h"
+#endif
 #else
 #include <cstdio>
 #include "xbox/gfx/gs_soft.h"
@@ -68,6 +74,54 @@ static_assert(sizeof(openrac_gs_vertex) == sizeof(Vertex), "the mailbox's vertex
 std::vector<openrac_gs_draw> g_draws;
 openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
+
+// The joint palettes of the mobys worth animating this frame: the hero always, then the nearest
+// others in front of the camera, up to kPosed in all (each a few hundred microseconds of the
+// game's thread at 733 MHz), within the palette's room.
+constexpr int kPosed = 8;
+
+void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector<MobyDraw>& mobys, const Camera& cam) {
+    struct Pick {
+        float distance;
+        std::uint32_t index;
+    };
+    Pick picks[OPENRAC_GS_MOBYS];
+    std::uint32_t n = 0;
+    const std::uint32_t count = std::min<std::uint32_t>(static_cast<std::uint32_t>(mobys.size()), OPENRAC_GS_MOBYS);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const MobyDraw& m = mobys[i];
+        const float d[3] = {m.matrix[12] - cam.eye[0], m.matrix[13] - cam.eye[1], m.matrix[14] - cam.eye[2]};
+        const float ahead = d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2];
+        const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (m.class_id == 0) {
+            picks[n++] = Pick{-1.0f, i};  // the hero first
+        } else if (ahead > -2.0f && distance < 60.0f) {
+            picks[n++] = Pick{distance, i};
+        }
+    }
+    std::sort(picks, picks + n, [](const Pick& a, const Pick& b) { return a.distance < b.distance; });
+    const std::span<const std::uint8_t> span(ram, ram_size);
+    for (std::uint32_t k = 0; k < n && k < static_cast<std::uint32_t>(kPosed); ++k) {
+        const std::uint32_t i = picks[k].index;
+        const auto palette = openrac::scene::moby_palette(span, mobys[i].address);
+        if (palette.empty() || palette.size() > 255 || g_world.joint_count + palette.size() > OPENRAC_GS_JOINTS) {
+            continue;
+        }
+        g_world.palette_first[i] = static_cast<std::uint16_t>(g_world.joint_count);
+        g_world.palette_joints[i] = static_cast<std::uint16_t>(palette.size());
+        // The palette is in packed model units, 1024 to the mesh's unit: the axes are the same,
+        // the translation a 1024th (checked against Ratchet's mesh on the stand-in).
+        for (const auto& j : palette) {
+            float* o = g_world.joints[g_world.joint_count++];
+            for (int r = 0; r < 4; ++r) {
+                const float unit = r == 3 ? 1.0f / 1024.0f : 1.0f;
+                o[r * 3 + 0] = j[r][0] * unit;
+                o[r * 3 + 1] = j[r][1] * unit;
+                o[r * 3 + 2] = j[r][2] * unit;
+            }
+        }
+    }
+}
 
 void hand_over(State& s) {
     // The textures this frame draws with that the render thread has not got in this version.
@@ -226,14 +280,18 @@ extern "C" void openrac_gsview_frame(
         const Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
         g_world.valid = cam.valid ? 1 : 0;
         g_world.moby_count = 0;
+        g_world.joint_count = 0;
         for (const MobyDraw& m : mobys) {
             if (g_world.moby_count == OPENRAC_GS_MOBYS) {
                 break;
             }
+            g_world.palette_first[g_world.moby_count] = 0;
+            g_world.palette_joints[g_world.moby_count] = 0;
             openrac_gs_moby& o = g_world.mobys[g_world.moby_count++];
             o.class_id = m.class_id;
             std::memcpy(o.matrix, m.matrix, sizeof o.matrix);
         }
+        pose_mobys(ram, ram_size, mobys, cam);
         for (int i = 0; i < 3; ++i) {
             g_world.eye[i] = cam.eye[i];
             g_world.forward[i] = cam.forward[i];

@@ -99,6 +99,7 @@ struct Camera {
 // A moby the running game holds: its class, its matrix (column-major, game units, its scale
 // included) and its bounding sphere (world centre and radius; radius 0: none).
 struct MobyDraw {
+    std::uint32_t address;  // the moby's record in game memory
     std::int32_t class_id;
     float matrix[16];
     float sphere[4];

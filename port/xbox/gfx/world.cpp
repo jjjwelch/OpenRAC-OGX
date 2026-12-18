@@ -13,6 +13,9 @@
 
 #include "game/common/moby_proc.h"
 #include "game/rac1/game_state.h"
+#if !defined(OPENRAC_XBOX) && defined(OPENRAC_MOBY_POSE)
+#include "scene/moby_pose.h"
+#endif
 
 namespace openrac::gsview {
 
@@ -120,7 +123,21 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
                 continue;
             }
             const auto& m = *live;
+#if !defined(OPENRAC_XBOX) && defined(OPENRAC_MOBY_POSE)
+            if (m.class_id == 0 && std::getenv("OPENRAC_PALETTE_DUMP") != nullptr) {
+                const auto pal = openrac::scene::moby_palette(span, at);
+                if (FILE* f = std::fopen(std::getenv("OPENRAC_PALETTE_DUMP"), "wb")) {
+                    for (const auto& j : pal) {
+                        for (int r = 0; r < 4; ++r) {
+                            std::fwrite(j[r].data(), 4, 3, f);
+                        }
+                    }
+                    std::fclose(f);
+                }
+            }
+#endif
             MobyDraw d;
+            d.address = at;
             d.class_id = m.class_id;
             bool finite = true;
             for (int i = 0; i < 16; ++i) {

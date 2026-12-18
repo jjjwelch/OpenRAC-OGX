@@ -29,7 +29,7 @@ typedef struct {
     char magic[4];
     uint32_t version, level, background;
     struct { uint32_t count, offset; } textures, vertices, indices, meshes, submeshes, instances, colours,
-        moby_classes;
+        moby_classes, skins;
 } XlvHeader;
 typedef struct {
     uint16_t width, height;
@@ -57,6 +57,7 @@ typedef struct {
 typedef struct {
     uint32_t class_id, mesh;
     float scale;
+    uint32_t first_skin; /* 0xFFFFFFFF: not skinned */
 } XlvMobyClass;
 #pragma pack(pop)
 
@@ -75,6 +76,8 @@ static struct {
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
     int16_t *qpos;                  /* the vertices' positions, 16 bits a coordinate in their mesh's box */
+    uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
+    uint8_t **class_vertices;       /* per moby class: a skinned mesh's vertices in cached memory */
     float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
     float *groups;                  /* per 32 triangles of a submesh: a sphere round them (4 floats) */
     uint32_t *sub_groups;           /* per submesh: its first group */
@@ -170,6 +173,13 @@ static void unload(void) {
     free(g_w.sub_streams);
     free(g_w.qpos);
     free(g_w.qbox);
+    if (g_w.class_vertices) {
+        uint32_t k;
+        for (k = 0; k < g_w.h.moby_classes.count; ++k)
+            free(g_w.class_vertices[k]);
+        free(g_w.class_vertices);
+    }
+    free(g_w.skins);
     free(g_w.groups);
     free(g_w.sub_groups);
     free(g_w.colour_streams);
@@ -313,7 +323,7 @@ static int load(int number) {
         log_line("world: no D:\\data\\xbox\\level_%02d.xlv (convert it with xbox/tools/make_levels.py)", number, 0, 0);
         return 0;
     }
-    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || g_w.h.version != 2) {
+    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version != 2 && g_w.h.version != 3)) {
         log_line("world: level_%02d.xlv is not a level of this version", number, 0, 0);
         CloseHandle(f);
         return 0;
@@ -358,8 +368,24 @@ static int load(int number) {
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
-    g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
-                                                  g_w.h.moby_classes.count * sizeof(XlvMobyClass));
+    if (g_w.h.version == 2) {
+        /* Version 2: no skins (its header ends at the classes; its classes are 12 bytes). */
+        uint8_t *old = (uint8_t *)alloc_read(f, g_w.h.moby_classes.offset, g_w.h.moby_classes.count * 12);
+        g_w.h.skins.count = g_w.h.skins.offset = 0;
+        g_w.moby_classes = (XlvMobyClass *)malloc((g_w.h.moby_classes.count + 1) * sizeof(XlvMobyClass));
+        for (i = 0; old && g_w.moby_classes && i < g_w.h.moby_classes.count; ++i) {
+            memcpy(&g_w.moby_classes[i], old + i * 12, 12);
+            g_w.moby_classes[i].first_skin = 0xFFFFFFFFu;
+        }
+        if (!old) {
+            free(g_w.moby_classes);
+            g_w.moby_classes = NULL;
+        }
+        free(old);
+    } else {
+        g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
+                                                      g_w.h.moby_classes.count * sizeof(XlvMobyClass));
+    }
     /* The vertices are read into cached memory first, to make the small copy of their positions
      * the clipping looks through (write-combined memory is slow to read), then handed over. */
     staged = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
@@ -377,6 +403,32 @@ static int load(int number) {
     CloseHandle(f);
     memcpy(g_w.vertex_mem, staged, g_w.h.vertices.count * 24);
     quantise(staged);
+    /* The skinned classes: their joints and weights, and their meshes' vertices kept where the
+     * processor reads them fast, to pose each frame. */
+    g_w.class_vertices = (uint8_t **)calloc(g_w.h.moby_classes.count + 1, sizeof(uint8_t *));
+    if (g_w.h.skins.count) {
+        HANDLE f2 = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f2 != INVALID_HANDLE_VALUE) {
+            g_w.skins = (uint8_t *)alloc_read(f2, g_w.h.skins.offset, g_w.h.skins.count * 8);
+            CloseHandle(f2);
+        }
+    }
+    for (i = 0; g_w.skins && g_w.class_vertices && i < g_w.h.moby_classes.count; ++i) {
+        const XlvMobyClass *k = &g_w.moby_classes[i];
+        uint32_t first, count = 0, s2;
+        const XlvMesh *mesh;
+        if (k->first_skin == 0xFFFFFFFFu || k->mesh >= g_w.h.meshes.count)
+            continue;
+        mesh = &g_w.meshes[k->mesh];
+        first = g_w.submeshes[mesh->first_submesh].first_vertex;
+        for (s2 = 0; s2 < mesh->submeshes; ++s2)
+            count += g_w.submeshes[mesh->first_submesh + s2].vertices;
+        if (k->first_skin + count > g_w.h.skins.count)
+            continue;
+        g_w.class_vertices[i] = (uint8_t *)malloc((size_t)count * 24);
+        if (g_w.class_vertices[i])
+            memcpy(g_w.class_vertices[i], staged + (size_t)first * 24, (size_t)count * 24);
+    }
     free(staged);
 
     /* A stream per submesh: its vertices. */
@@ -549,6 +601,67 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
         draw_submesh(&g_w.submeshes[si], &g_w.sub_streams[si],
                      colour_first != ~0u ? &g_w.colour_streams[colour_first + s] : NULL, sky);
     }
+}
+
+/* ---- Mobys posed by the game's animation ----
+ *
+ * A skinned class's mesh, each vertex moved by its joints' matrices from the frame's palette
+ * (blended by its weights), on the processor; then drawn through the shader at the moby's matrix
+ * like any other. A class or a moby without a palette is drawn in its bind pose. */
+
+static uint8_t *g_posed;
+static uint32_t g_posed_cap, g_posed_vertices;
+
+static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
+    const XlvMobyClass *cls = &g_w.moby_classes[k];
+    const XlvMesh *mesh = &g_w.meshes[cls->mesh];
+    const float(*joints)[12] = (const float(*)[12])c->joints[c->palette_first[v]];
+    const uint32_t nj = c->palette_joints[v];
+    const uint8_t *src = g_w.class_vertices[k], *skin = g_w.skins + (size_t)cls->first_skin * 8;
+    const uint32_t first = g_w.submeshes[mesh->first_submesh].first_vertex;
+    uint32_t count = 0, s, i;
+    for (s = 0; s < mesh->submeshes; ++s)
+        count += g_w.submeshes[mesh->first_submesh + s].vertices;
+    if (count * 24 > g_posed_cap) {
+        uint8_t *grown = (uint8_t *)realloc(g_posed, count * 24);
+        if (!grown)
+            return 0;
+        g_posed = grown;
+        g_posed_cap = count * 24;
+    }
+    for (i = 0; i < count; ++i) {
+        const float *p = (const float *)(src + (size_t)i * 24);
+        float *o = (float *)(g_posed + (size_t)i * 24);
+        const uint8_t *sk = skin + (size_t)i * 8;
+        float m[12] = {0};
+        int j, e, any = 0;
+        for (j = 0; j < 4; ++j) {
+            const float w = sk[4 + j] * (1.0f / 255.0f);
+            const float *jm;
+            if (sk[4 + j] == 0 || sk[j] >= nj)
+                continue;
+            jm = joints[sk[j]];
+            for (e = 0; e < 12; ++e)
+                m[e] += w * jm[e];
+            any = 1;
+        }
+        memcpy(o, p, 24);
+        if (any) {
+            o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
+            o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
+            o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
+        }
+    }
+    g_posed_vertices += count;
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+        submesh_state(sub, 0);
+        D3DDevice_FlushVertexCache(); /* the chip keeps transformed vertices by index */
+        D3DDevice_DrawIndexedVerticesUP(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index,
+                                        g_posed + (size_t)(sub->first_vertex - first) * 24, 24);
+        ++g_draws;
+    }
+    return 1;
 }
 
 /* ---- The static level in command buffers ---- */
@@ -1144,6 +1257,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
+    static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
     uint32_t nclipped = 0;
@@ -1344,6 +1458,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     PART(2);
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     mobys_drawn = 0;
+    mobys_posed = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
     /* Through the shader when there is one (its near-plane test; the parts in front of what it
@@ -1360,6 +1475,16 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 break;
         if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
             continue;
+        if (shaders && c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
+            /* Posed: its triangles at the near plane are dropped, not clipped (the bind pose's
+             * clipping would not match). */
+            shader_matrix(m->matrix, NULL);
+            if (draw_posed(k, c, v)) {
+                ++mobys_posed;
+                ++mobys_drawn;
+                continue;
+            }
+        }
         if (shaders) {
             const XlvMesh *mesh = &g_w.meshes[g_w.moby_classes[k].mesh];
             const float scale = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1]
@@ -1400,13 +1525,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (report_at == 0)
         report_at = GetTickCount();
     if (GetTickCount() - report_at >= 10000) {
-        char line[200];
+        char line[260];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys; %lu cells run; %lu triangles clipped",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run; %lu triangles clipped",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
-                  (unsigned long)c->moby_count, (unsigned long)cells_run, (unsigned long)g_clip_tris);
+                  (unsigned long)c->moby_count, (unsigned long)mobys_posed, (unsigned long)(g_posed_vertices / frames),
+                  (unsigned long)cells_run, (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
@@ -1420,6 +1546,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         openrac_xbox_log_info(line);
         memset(g_part, 0, sizeof g_part);
         g_busy = 0;
+        g_posed_vertices = 0;
         report_at = GetTickCount();
         frames = spent = 0;
     }

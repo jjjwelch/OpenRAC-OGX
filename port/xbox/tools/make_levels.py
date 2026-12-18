@@ -24,11 +24,15 @@ What it keeps of the export, and how:
   - moby classes: each class's mesh in its bind pose (the characters and objects the game moves;
     their places are the running game's, read from its memory each frame), with its scale.
 
-The file, little-endian (version 2):
+  - skins: for each moby class whose mesh is skinned, each vertex's four joints (the game's
+    joint numbers, from the skin's joint_NNN nodes) and weights (summing to 255), so the Xbox can
+    pose the mesh with the joint palette the running game's animation gives.
+
+The file, little-endian (version 3):
 
   header   "OXLV", u32 version, u32 level, u32 background (0xAARRGGBB),
            then for textures, vertices, indices, meshes, submeshes, instances, colours, moby
-           classes: u32 count, u32 offset (from the start of the file)
+           classes, skins: u32 count, u32 offset (from the start of the file)
   texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4), u8 flags (1 clamp u,
            2 clamp v), u16 pad, u32 offset, u32 bytes
   vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
@@ -40,7 +44,10 @@ The file, little-endian (version 2):
            (column-major, game units, Z up), f32 centre x, y, z, radius (world), f32 draw
            distance (0 none), u32 first colour (0xFFFFFFFF: the mesh's own)
   colour   u32 (0xAARRGGBB), one per vertex of the instance's mesh, in its submeshes' order
-  class    u32 moby class, u32 mesh, f32 scale (the mesh drawn at the moby's matrix times it)
+  class    u32 moby class, u32 mesh, f32 scale (the mesh drawn at the moby's matrix times it),
+           u32 first skin (0xFFFFFFFF: not skinned; else the skin of the mesh's first vertex,
+           the rest following in its vertices' order)
+  skin     u8 joints[4], u8 weights[4]
 """
 
 import argparse
@@ -52,7 +59,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-VERSION = 2
+VERSION = 3
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
 MAX_TEXTURE = 512
@@ -102,7 +109,11 @@ class Writer:
         self.colours = []
         self.colour_count = 0
         self.mesh_files = {}  # path -> (mesh index, slots per submesh vertex)
-        self.moby_classes = []  # (class, mesh, scale)
+        self.moby_classes = []  # (class, mesh, scale, first skin)
+        self.mesh_skins = {}  # mesh index -> (n, 8) uint8 array over the mesh's vertices
+        self.skins = []  # arrays of (n, 8) uint8
+        self.skin_count = 0
+        self.skin_first = {}  # mesh index -> first skin
 
     def texture(self, glb, material):
         """The texture index a glTF material samples, -1 for none."""
@@ -127,6 +138,16 @@ class Writer:
         first_sub = len(self.submeshes)
         slots = []
         points = []
+        skin_parts = []
+        any_skin = False
+        # The skin's joints by the game's numbers (joint_NNN), for JOINTS_0's indices.
+        joint_numbers = None
+        if glb.json.get("skins"):
+            names = [glb.json["nodes"][i].get("name", "") for i in glb.json["skins"][0]["joints"]]
+            joint_numbers = np.array(
+                [int(nm[6:9]) if nm.startswith("joint_") and nm[6:9].isdigit() else k for k, nm in enumerate(names)],
+                np.int32,
+            )
         for prim in mesh["primitives"]:
             if prim.get("mode", 4) != 4:
                 continue
@@ -148,6 +169,21 @@ class Writer:
             argb = (rgba[:, 3] << 24) | (rgba[:, 0] << 16) | (rgba[:, 1] << 8) | rgba[:, 2]
             slot = glb.accessor(attrs["_LIGHT_SLOT"]).reshape(-1).astype(np.int32) if "_LIGHT_SLOT" in attrs else None
             idx = glb.accessor(prim["indices"]).reshape(-1).astype(np.uint32) if "indices" in prim else np.arange(n, dtype=np.uint32)
+            skin = np.zeros((n, 8), np.uint8)
+            if joint_numbers is not None and "JOINTS_0" in attrs and "WEIGHTS_0" in attrs:
+                joints = glb.accessor(attrs["JOINTS_0"]).astype(np.int64)
+                weights = glb.accessor(attrs["WEIGHTS_0"]).astype(np.float32)
+                game = joint_numbers[np.clip(joints, 0, len(joint_numbers) - 1)]
+                total = weights.sum(1, keepdims=True)
+                w8 = np.where(total > 0, np.rint(weights / np.maximum(total, 1e-9) * 255.0), 0).astype(np.int32)
+                # The largest weight takes what rounding left over, so a skinned vertex sums to 255.
+                if len(w8):
+                    biggest = w8.argmax(1)
+                    fix = np.where(total[:, 0] > 0, 255 - w8.sum(1), 0)
+                    w8[np.arange(len(w8)), biggest] += fix
+                skin[:, :4] = np.clip(game, 0, 255).astype(np.uint8)
+                skin[:, 4:] = np.clip(w8, 0, 255).astype(np.uint8)
+                any_skin = True
             material = glb.json["materials"][prim["material"]] if "material" in prim else {}
             tex = self.texture(glb, material)
             mode = material.get("alphaMode", "OPAQUE")
@@ -170,12 +206,25 @@ class Writer:
                 self.index_count += len(local)
                 slots.append(slot[used] if slot is not None else None)
                 points.append(pos[used])
+                skin_parts.append(skin[used])
         allp = np.concatenate(points) if points else np.zeros((1, 3), np.float32)
         lo, hi = allp.min(0), allp.max(0)
         centre = (lo + hi) / 2
         radius = float(np.sqrt(((allp - centre) ** 2).sum(1).max())) if len(allp) else 0.0
         self.meshes.append((first_sub, len(self.submeshes) - first_sub, *centre.tolist(), radius))
+        if any_skin and skin_parts:
+            self.mesh_skins[len(self.meshes) - 1] = np.concatenate(skin_parts)
         return len(self.meshes) - 1, slots
+
+    def skin_of(self, mesh):
+        """The first skin of a skinned mesh's vertices (written once), else 0xFFFFFFFF."""
+        if mesh not in self.mesh_skins:
+            return 0xFFFFFFFF
+        if mesh not in self.skin_first:
+            self.skin_first[mesh] = self.skin_count
+            self.skins.append(self.mesh_skins[mesh])
+            self.skin_count += len(self.mesh_skins[mesh])
+        return self.skin_first[mesh]
 
     def class_mesh(self, rel):
         """A class's mesh file (all its meshes merged as one), once."""
@@ -227,7 +276,7 @@ class Writer:
             indices += b"\0\0"
         colours = np.concatenate(self.colours).astype("<u4").tobytes() if self.colours else b""
 
-        header_size = 16 + 8 * 8
+        header_size = 16 + 8 * 9
         tex_table = header_size
         tex_size = 16 * len(textures)
         offset = tex_table + tex_size
@@ -245,14 +294,16 @@ class Writer:
         n_off = align(s_off + 20 * len(self.submeshes))
         c_off = align(n_off + 96 * len(self.instances))
         k_off = align(c_off + len(colours))
-        end = k_off + 12 * len(self.moby_classes)
+        j_off = align(k_off + 16 * len(self.moby_classes))
+        skins = np.concatenate(self.skins).tobytes() if self.skins else b""
+        end = j_off + len(skins)
 
         buf = bytearray(end)
         struct.pack_into("<4sIII", buf, 0, b"OXLV", VERSION, level, background)
         for k, (count, off) in enumerate([
             (len(textures), tex_table), (self.vertex_count, v_off), (self.index_count, i_off),
             (len(self.meshes), m_off), (len(self.submeshes), s_off), (len(self.instances), n_off),
-            (self.colour_count, c_off), (len(self.moby_classes), k_off),
+            (self.colour_count, c_off), (len(self.moby_classes), k_off), (self.skin_count, j_off),
         ]):
             struct.pack_into("<II", buf, 16 + 8 * k, count, off)
         for k, ((w, h, fmt, flags), blob, off) in enumerate(zip(textures, blobs, tex_data_offsets)):
@@ -268,8 +319,9 @@ class Writer:
             mesh, kind, matrix, cx, cy, cz, r, dd, first = n
             struct.pack_into("<IB3x16f4ffI", buf, n_off + 96 * k, mesh, kind, *matrix, cx, cy, cz, r, dd, first)
         buf[c_off : c_off + len(colours)] = colours
-        for k, (cls, mesh, scale) in enumerate(self.moby_classes):
-            struct.pack_into("<IIf", buf, k_off + 12 * k, cls, mesh, scale)
+        for k, (cls, mesh, scale, first_skin) in enumerate(self.moby_classes):
+            struct.pack_into("<IIfI", buf, k_off + 16 * k, cls, mesh, scale, first_skin)
+        buf[j_off : j_off + len(skins)] = skins
         out.write_bytes(bytes(buf))
         return end
 
@@ -318,7 +370,7 @@ def convert(level_dir, out_dir):
         if not info.get("mesh") or not (level_dir / info["mesh"]).exists():
             continue
         mesh, _ = w.class_mesh(info["mesh"])
-        w.moby_classes.append((int(cls), mesh, float(info.get("scale", 1.0))))
+        w.moby_classes.append((int(cls), mesh, float(info.get("scale", 1.0)), w.skin_of(mesh)))
 
     # The sky's shells, in drawing order.
     sky = manifest.get("sky") or {}
