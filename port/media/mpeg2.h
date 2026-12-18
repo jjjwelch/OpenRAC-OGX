@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -135,7 +136,20 @@ public:
     // What has been counted so far.
     [[nodiscard]] const VideoStats& stats() const { return m_stats; }
 
+    // Streams the rest of the video: `feed` appends the stream's next piece to the vector it is
+    // given and returns false once there is no more. The decoder keeps about kAhead bytes ahead
+    // of where it reads and lets go of what it has read (a movie bigger than the memory there
+    // is: the original Xbox). Without a feed the stream given at construction is all there is.
+    void set_feed(std::function<bool(std::vector<std::uint8_t>&)> feed) { m_feed = std::move(feed); }
+
 private:
+    // With a feed: keeps at least kAhead bytes past m_pos, dropping what is behind it.
+    void top_up();
+    static constexpr std::size_t kAhead = 1u << 20;
+
+    std::function<bool(std::vector<std::uint8_t>&)> m_feed;
+    bool m_fed_all = false;
+
     // Reads the next start code and what it introduces. False when the stream has run out.
     bool step();
     // Reads the sequence header whose start code is at `sc`.

@@ -337,30 +337,47 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
         return 0;
     }
 
-    // The video's stream, from 512 KB pieces (whole 2048-byte packs) of the file.
-    std::vector<std::uint8_t> video;
-    try {
-        video.reserve(bytes);
-        std::vector<std::uint8_t> piece(512u * 1024u);
-        for (std::uint32_t at = 0; at < bytes; at += static_cast<std::uint32_t>(piece.size())) {
-            const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(piece.size()), bytes - at);
-            if (!openrac_disc_read(static_cast<std::uint64_t>(lsn) * 2048 + at, piece.data(), n)) {
-                log::warn("movie at sector {}: the disc's files end before it does", lsn);
-                return 0;
-            }
-            assets::PssStreams streams = assets::demux_pss(assets::ByteView(std::span<const std::uint8_t>(piece.data(), n)));
-            video.insert(video.end(), streams.video.begin(), streams.video.end());
+    // The video's stream, read and split from the file a 512 KB piece (whole 2048-byte packs) at
+    // a time as the decoder needs it: only about a megabyte of it is held at once.
+    struct Reader {
+        std::uint32_t lsn, bytes, at = 0;
+        std::vector<std::uint8_t> piece = std::vector<std::uint8_t>(512u * 1024u);
+        bool failed = false;
+    };
+    auto reader = std::make_shared<Reader>();
+    reader->lsn = lsn;
+    reader->bytes = bytes;
+    auto feed = [reader](std::vector<std::uint8_t>& out) -> bool {
+        Reader& r = *reader;
+        if (r.failed || r.at >= r.bytes) {
+            return false;
         }
-        video.shrink_to_fit();
-    } catch (const std::exception& e) {
-        log::warn("movie at sector {}: {}", lsn, e.what());
-        return 0;
-    }
+        const std::uint32_t n = std::min<std::uint32_t>(static_cast<std::uint32_t>(r.piece.size()), r.bytes - r.at);
+        if (!openrac_disc_read(static_cast<std::uint64_t>(r.lsn) * 2048 + r.at, r.piece.data(), n)) {
+            log::warn("movie at sector {}: the disc's files end before it does", r.lsn);
+            r.failed = true;
+            return false;
+        }
+        r.at += n;
+        try {
+            assets::PssStreams streams =
+                assets::demux_pss(assets::ByteView(std::span<const std::uint8_t>(r.piece.data(), n)));
+            out.insert(out.end(), streams.video.begin(), streams.video.end());
+        } catch (const std::exception& e) {
+            log::warn("movie at sector {}: {}", r.lsn, e.what());
+            r.failed = true;
+            return false;
+        }
+        return r.at < r.bytes;
+    };
 
     std::optional<media::Mpeg2Decoder> decoder;
     std::optional<media::VideoSequence> sequence;
     try {
-        decoder.emplace(std::move(video));
+        std::vector<std::uint8_t> first;
+        feed(first);
+        decoder.emplace(std::move(first));
+        decoder->set_feed(feed);
         sequence = decoder->sequence();
     } catch (const std::exception& e) {
         log::warn("movie at sector {}: {}", lsn, e.what());
@@ -375,7 +392,7 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
     while (tw < w) tw *= 2;
     while (th < h) th *= 2;
     const double fps = sequence->fps() > 1.0 ? sequence->fps() : 25.0;
-    log::info("movie at sector {}: {}x{}, {:.2f} fps, {} KB of video (no sound on the Xbox yet)", lsn, w, h, fps, bytes / 1024);
+    log::info("movie at sector {}: {}x{}, {:.2f} fps, a {} KB file (no sound on the Xbox yet)", lsn, w, h, fps, bytes / 1024);
 
     // The frame's one draw: the texture over the whole frame, as it is (DECAL), no blending.
     openrac_gs_draw draw{};

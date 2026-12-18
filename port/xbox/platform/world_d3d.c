@@ -324,7 +324,12 @@ static int load(int number) {
         return 0;
     }
     if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version != 2 && g_w.h.version != 3)) {
-        log_line("world: level_%02d.xlv is not a level of this version", number, 0, 0);
+        char why[160];
+        _snprintf(why, sizeof why, "world: level_%02d.xlv is not a level this build reads (starts %02x %02x %02x %02x, version %lu; 2 and 3 are read)",
+                  number, (unsigned char)g_w.h.magic[0], (unsigned char)g_w.h.magic[1], (unsigned char)g_w.h.magic[2],
+                  (unsigned char)g_w.h.magic[3], (unsigned long)g_w.h.version);
+        why[sizeof why - 1] = 0;
+        openrac_xbox_log_info(why);
         CloseHandle(f);
         return 0;
     }

@@ -1426,6 +1426,20 @@ Mpeg2Decoder::Mpeg2Decoder(std::vector<std::uint8_t> elementary_stream)
     m_non_intra_matrix.fill(16);
 }
 
+void Mpeg2Decoder::top_up() {
+    if (!m_feed || m_fed_all || m_data.size() - std::min(m_pos, m_data.size()) >= kAhead) {
+        return;
+    }
+    // What has been read goes first, once it is more than the look-ahead.
+    if (m_pos > kAhead) {
+        m_data.erase(m_data.begin(), m_data.begin() + static_cast<std::ptrdiff_t>(m_pos));
+        m_pos = 0;
+    }
+    while (!m_fed_all && m_data.size() - m_pos < kAhead) {
+        m_fed_all = !m_feed(m_data);
+    }
+}
+
 int Mpeg2Decoder::code_at(std::size_t sc) const {
     return start_code_at(m_data, sc);
 }
@@ -1441,6 +1455,7 @@ std::optional<VideoSequence> Mpeg2Decoder::sequence() {
 
     // The sequence extension and user data that follow the header.
     while (m_sequence) {
+        top_up();
         const auto sc = next_start_code(m_data, m_pos);
 
         // No more start codes.
@@ -1483,6 +1498,7 @@ std::shared_ptr<const VideoFrame> Mpeg2Decoder::next_frame() {
 }
 
 bool Mpeg2Decoder::step() {
+    top_up();
     const auto sc = next_start_code(m_data, m_pos);
 
     // No more start codes: the stream is over, and the held reference frame is shown last.
