@@ -96,7 +96,7 @@ static void audio_reclaim(XmvMovie *m) {
     uint32_t i;
     for (i = 0; i < AUDIO_SLOTS; ++i) {
         if (m->slot_data[i] && m->slot_status[i] != XMEDIAPACKET_STATUS_PENDING) {
-            free(m->slot_data[i]);
+            XPhysicalFree(m->slot_data[i]);
             m->slot_data[i] = NULL;
         }
     }
@@ -118,7 +118,9 @@ static void audio_submit(XmvMovie *m, const uint8_t *data, uint32_t bytes) {
     }
     if (slot == AUDIO_SLOTS)
         return;
-    copy = malloc(bytes);
+    /* ADPCM packets must be physically contiguous: the MCPX reads them itself (RXDK libdsound
+     * mcpstrm.cpp: "must be allocated using XPhysicalAlloc"); malloc's played as noise or not at all. */
+    copy = XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
     if (!copy)
         return;
     memcpy(copy, data, bytes);
@@ -129,7 +131,7 @@ static void audio_submit(XmvMovie *m, const uint8_t *data, uint32_t bytes) {
     m->slot_status[slot] = XMEDIAPACKET_STATUS_PENDING;
     m->slot_data[slot] = copy;
     if (FAILED(IDirectSoundStream_Process(m->stream, &xmp, NULL))) {
-        free(copy);
+        XPhysicalFree(copy);
         m->slot_data[slot] = NULL;
         m->slot_status[slot] = 0;
         return;
@@ -403,7 +405,8 @@ void openrac_xmv_close(XmvMovie *m) {
         m->stream = NULL;
     }
     for (i = 0; i < AUDIO_SLOTS; ++i)
-        free(m->slot_data[i]);
+        if (m->slot_data[i])
+            XPhysicalFree(m->slot_data[i]);
     if (m->x8_ok)
         Wmv2X8Free(&m->x8);
     if (m->wmv2_ok)

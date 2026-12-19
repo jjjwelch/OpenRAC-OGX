@@ -70,7 +70,8 @@ static void voice_stop(Voice *v) {
     if (v->file && v->file != INVALID_HANDLE_VALUE)
         CloseHandle(v->file);
     for (i = 0; i < SLOTS; ++i)
-        free(v->slot_data[i]);
+        if (v->slot_data[i])
+            XPhysicalFree(v->slot_data[i]);
     memset(v, 0, sizeof *v);
 }
 
@@ -91,7 +92,8 @@ static void voice_pump(Voice *v) {
             }
             v->next_block = 0;
         }
-        if (!v->slot_data[i] && !(v->slot_data[i] = (uint8_t *)malloc(SLOT_BYTES)))
+        /* Physically contiguous, as ADPCM packets must be (xmv_movie.c). */
+        if (!v->slot_data[i] && !(v->slot_data[i] = (uint8_t *)XPhysicalAlloc(SLOT_BYTES, MAXULONG_PTR, 0, PAGE_READWRITE)))
             return;
         want = (v->data_blocks - v->next_block) * 36;
         if (want > SLOT_BYTES)
