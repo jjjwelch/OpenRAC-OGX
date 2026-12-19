@@ -69,7 +69,7 @@ typedef struct openrac_gs_world {
 void openrac_xbox_world_render(const openrac_gs_world *world);
 /* The game thread: whether the loaded level's file has a skin for moby class `class_id` (worth
  * working its joint palette out for; the render thread poses only those). */
-int openrac_xbox_world_skinned(int32_t class_id);
+int openrac_xbox_world_skinned(int level, int32_t class_id);
 /* Render thread: lets the loaded level go (frames have stopped drawing a world for a while). */
 void openrac_xbox_world_idle(void);
 /* Switches the world between its recorded cells and drawing each instance directly. */

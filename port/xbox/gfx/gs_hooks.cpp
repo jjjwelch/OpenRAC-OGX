@@ -94,7 +94,7 @@ void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector
         const float ahead = d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2];
         const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
         // Only classes the level's file can pose (no use working a palette out for the rest).
-        if (!openrac_xbox_world_skinned(m.class_id)) {
+        if (!openrac_xbox_world_skinned(g_world.level, m.class_id)) {
             continue;
         }
         if (m.class_id == 0) {
@@ -278,8 +278,14 @@ extern "C" void openrac_gsview_frame(
     // The title screen draws a world with no level program loaded: its own scene, which the
     // level export numbers 99 (D:\data\xbox\level_99.xlv). Its mobys and camera are the boot
     // program's (rac1_addresses: a number outside the levels' table).
+    // Only before the first level: between a level and the next (the intro movies, a load) the
+    // boot program's addresses no longer describe the mobys, and level 99 would be loaded and
+    // dropped again for nothing.
+    static bool played;
     g_world.level = openrac_game_loaded_overlay();
-    if (g_world.level < 0 && s.frame.world_at >= 0) {
+    if (g_world.level >= 0) {
+        played = true;
+    } else if (!played && s.frame.world_at >= 0) {
         g_world.level = 99;
     }
     g_world.world_at = s.frame.world_at;

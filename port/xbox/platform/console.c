@@ -50,6 +50,11 @@ static DWORD g_stall_since, g_stall_reported;
  * screen and in data\logs\stall.txt. */
 int openrac_xbox_copy_report(char *out, size_t size, unsigned frames); /* fastmem.c */
 
+/* What the picture's thread is doing (set at each step), and how many times round its loop it has
+ * been: the watchdog (its own thread) names the step when the loop stops coming round. */
+volatile const char *openrac_xbox_render_phase = "starting";
+static volatile LONG g_render_beat;
+
 static void check_stall(void) {
     DWORD now = GetTickCount();
     unsigned long f = g_frame;
@@ -161,6 +166,32 @@ static void to_wide(WCHAR *out, const char *in, size_t cap) {
     out[i] = 0;
 }
 
+static DWORD WINAPI watchdog_thread(LPVOID unused) {
+    LONG seen = -1;
+    DWORD since = GetTickCount(), told = 0;
+    (void)unused;
+    for (;;) {
+        DWORD now;
+        Sleep(250);
+        check_stall();
+        now = GetTickCount();
+        if (g_render_beat != seen) {
+            seen = g_render_beat;
+            since = now;
+            continue;
+        }
+        if (now - since >= 5000 && (!told || now - told >= 10000)) {
+            char line[160];
+            const char *phase = (const char *)openrac_xbox_render_phase;
+            told = now;
+            _snprintf(line, sizeof line, "[watchdog] the picture's thread has not come round for %lus, in: %s",
+                      (unsigned long)((now - since) / 1000), phase ? phase : "?");
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+    }
+}
+
 static DWORD WINAPI render_thread(LPVOID unused) {
     D3DPRESENT_PARAMETERS pp;
     D3DDevice *dev = NULL;
@@ -193,9 +224,11 @@ static DWORD WINAPI render_thread(LPVOID unused) {
 
         int picture, text_on;
 
-        check_stall();
+        InterlockedIncrement(&g_render_beat);
+        openrac_xbox_render_phase = "the picture";
         /* The game's picture while frames come; the log alone before them and after a stop. */
         picture = !g_finished && openrac_xbox_gs_render(dev);
+        openrac_xbox_render_phase = "the text and the swap";
         text_on = !picture || g_overlay_on || (LONG)(g_overlay_until - GetTickCount()) > 0;
         if (!picture)
             D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET,
@@ -275,6 +308,15 @@ void openrac_xbox_console_start(void) {
     InitializeCriticalSection(&g_lock);
     XInitDevices(0, NULL);
     thread = CreateThread(NULL, 64 * 1024, render_thread, NULL, 0, NULL);
+    /* The watchdog: the stall and profile reports (which ran on the picture's thread, and so went
+     * quiet when it stuck), and a line naming the picture's step when its loop stops. */
+    {
+        HANDLE dog = CreateThread(NULL, 16 * 1024, watchdog_thread, NULL, 0, NULL);
+        if (dog) {
+            SetThreadPriority(dog, THREAD_PRIORITY_ABOVE_NORMAL);
+            CloseHandle(dog);
+        }
+    }
     /* Below the game: the game keeps its own pace (and the pad its feel) on the one CPU; the
      * picture takes what time the game leaves, between its frames. */
     if (thread)

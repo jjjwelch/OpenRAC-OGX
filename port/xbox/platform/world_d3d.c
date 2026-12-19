@@ -62,11 +62,14 @@ typedef struct {
 #pragma pack(pop)
 
 void openrac_xbox_log_info(const char *text); /* xbox/platform/xbox_main.cpp */
+extern volatile const char *openrac_xbox_render_phase; /* console.c: the step, for the watchdog */
+#define PHASE(text) (openrac_xbox_render_phase = (text))
 
 /* The skinned classes of the loaded level, for the game thread (openrac_xbox_world_skinned): the
  * count is cleared before the level goes and set once the list is filled. */
 static int32_t g_skinned_ids[512];
 static volatile LONG g_skinned_count;
+static volatile LONG g_skinned_level = -1; /* whose list it is: asked for another level, none */
 
 static struct {
     int number;            /* the level loaded, -1 none */
@@ -158,9 +161,12 @@ static void log_line(const char *fmt, int a, int b, int c) {
 static void unload(void) {
     uint32_t i;
     InterlockedExchange(&g_skinned_count, 0);
+    InterlockedExchange(&g_skinned_level, -1);
     if (g_w.number < 0 && !g_w.textures)
         return;
+    PHASE("world: letting a level go, waiting for the chip");
     D3DDevice_BlockUntilIdle();
+    PHASE("world: letting a level go, freeing");
     if (g_w.textures) {
         for (i = 0; i < g_w.h.textures.count; ++i)
             if (g_w.textures[i])
@@ -203,6 +209,7 @@ static void unload(void) {
     }
     memset(&g_w, 0, sizeof g_w);
     g_w.number = -1;
+    PHASE("world: level let go");
 }
 
 /* Lets the loaded level go once frames have stopped drawing a world for a while (the title's
@@ -334,6 +341,7 @@ static int load(int number) {
     DWORD start = GetTickCount();
 
     unload();
+    PHASE("world: loading a level");
     _snprintf(path, sizeof path, "D:\\data\\xbox\\level_%02d.xlv", number);
     f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE) {
@@ -496,9 +504,12 @@ static int load(int number) {
         for (i = 0; g_w.class_vertices && i < g_w.h.moby_classes.count && k < 512; ++i)
             if (g_w.class_vertices[i])
                 g_skinned_ids[k++] = (int32_t)g_w.moby_classes[i].class_id;
+        InterlockedExchange(&g_skinned_level, number);
         InterlockedExchange(&g_skinned_count, k);
     }
+    PHASE("world: recording the level's command buffers");
     build_cells();
+    PHASE("world: level ready");
     return 1;
 }
 
@@ -638,8 +649,10 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
  * (blended by its weights), on the processor; then drawn through the shader at the moby's matrix
  * like any other. A class or a moby without a palette is drawn in its bind pose. */
 
-int openrac_xbox_world_skinned(int32_t class_id) {
+int openrac_xbox_world_skinned(int level, int32_t class_id) {
     LONG n = g_skinned_count, i;
+    if (g_skinned_level != level)
+        return 0;
     for (i = 0; i < n; ++i)
         if (g_skinned_ids[i] == class_id)
             return 1;
@@ -846,16 +859,20 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
     }
     size = (size + 4095) & ~4095u;
     for (attempt = 0; attempt < 3; ++attempt, size *= 2) {
-        D3DPushBuffer *pb = D3DDevice_CreatePushBuffer2(size, FALSE);
+        D3DPushBuffer *pb;
         int shader = 1;
+        PHASE("world: recording, making a buffer");
+        pb = D3DDevice_CreatePushBuffer2(size, FALSE);
         if (!pb)
             return NULL;
+        PHASE("world: recording a cell");
         D3DDevice_BeginPushBuffer(pb);
         record_start();
         for (i = 0; i < n; ++i)
             record_instance(list[i], 0, &shader);
         for (i = 0; i < n; ++i)
             record_instance(list[i], 1, &shader);
+        PHASE("world: recording, ending a cell");
         if (SUCCEEDED(D3DDevice_EndPushBuffer())) {
             g_w.cell_bytes += pb->Size;
             return pb;
@@ -1282,6 +1299,7 @@ static void shader_matrix(const float *m, const float *offset) {
 }
 
 void openrac_xbox_world_render(const openrac_gs_world *c) {
+    PHASE("world: drawing");
     static const DWORD decl[] = {
         D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
         D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
@@ -1467,6 +1485,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             if (!sphere_in_view(c, cell->centre, cell->radius))
                 continue;
             if (cell->far_pb) {
+                PHASE("world: running a cell's buffer");
                 D3DDevice_RunPushBuffer(cell->far_pb, NULL);
                 ++cells_run;
             }
