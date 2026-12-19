@@ -166,6 +166,18 @@ static void unload(void) {
         return;
     PHASE("world: letting a level go, waiting for the chip");
     D3DDevice_BlockUntilIdle();
+    /* Let go of everything the device still holds of the level before it is freed: the device
+     * releases what was bound when the next thing is bound, and a freed vertex buffer header or
+     * the index header (inside g_w, wiped below) released then wrote over freed memory and froze
+     * the Xbox (boot58-64: a level loaded after another had been drawing). */
+    {
+        UINT k;
+        for (k = 0; k < 4; ++k) {
+            D3DDevice_SetStreamSource(k, NULL, 0);
+            D3DDevice_SetTexture(k, NULL);
+        }
+        D3DDevice_SetIndices(NULL, 0);
+    }
     PHASE("world: letting a level go, freeing");
     if (g_w.textures) {
         for (i = 0; i < g_w.h.textures.count; ++i)
@@ -1614,7 +1626,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
 
     /* What the 2D path expects: its own vertex format, no texture, its reversed depth. */
+    D3DDevice_SetStreamSource(0, NULL, 0);
     D3DDevice_SetStreamSource(1, NULL, 0);
+    D3DDevice_SetIndices(NULL, 0);
     D3DDevice_SetTexture(0, NULL);
     D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
