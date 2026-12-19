@@ -1140,6 +1140,80 @@ int openrac_xbox_world_skinned(int level, int32_t class_id) {
 static uint8_t *g_posed;
 static uint32_t g_posed_cap, g_posed_vertices;
 
+/* Posed vertices go straight into a ring of write-combined memory the chip reads, three frames'
+ * slots, each slot reused once the chip is past the frame that filled it (its fence). Drawn from
+ * there, a draw puts only its indices in the command stream; drawn from the processor's memory
+ * (DrawIndexedVerticesUP), every vertex of every triangle went into it. */
+#define RING_SLOTS 3
+#define RING_SLOT_BYTES (512u * 1024u)
+#define RING_HEADERS 256
+static uint8_t *g_ring;
+static int g_ring_tried, g_ring_slot;
+static uint32_t g_ring_at, g_ring_headers_used;
+static DWORD g_ring_fence[RING_SLOTS];
+static D3DVertexBuffer g_ring_vb[RING_SLOTS][RING_HEADERS];
+static uint64_t g_pose_cycles, g_posedraw_cycles;
+static uint64_t cycles_now(void);
+
+static void ring_begin_frame(void) {
+    if (!g_ring && !g_ring_tried) {
+        g_ring_tried = 1;
+        g_ring = (uint8_t *)XPhysicalAlloc(RING_SLOTS * RING_SLOT_BYTES, MAXULONG_PTR, 0,
+                                           PAGE_READWRITE | PAGE_WRITECOMBINE);
+        if (!g_ring)
+            log_line("world: no memory for the posed vertices' ring; drawn from the processor's", 0, 0, 0);
+    }
+    g_ring_slot = (g_ring_slot + 1) % RING_SLOTS;
+    g_ring_at = 0;
+    g_ring_headers_used = 0;
+    if (g_ring && g_ring_fence[g_ring_slot]) {
+        D3DDevice_BlockOnFence(g_ring_fence[g_ring_slot]);
+        g_ring_fence[g_ring_slot] = 0;
+    }
+}
+
+static void ring_end_frame(DWORD fence) {
+    g_ring_fence[g_ring_slot] = fence;
+}
+
+/* `count` vertices from `src` posed by the palette into `out` (24 bytes each). */
+static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin, uint32_t count,
+                          const float (*joints)[12], uint32_t nj) {
+    uint32_t i;
+    for (i = 0; i < count; ++i) {
+        const float *p = (const float *)(src + (size_t)i * 24);
+        const uint8_t *sk = skin + (size_t)i * 8;
+        float o[6];
+        memcpy(o, p, 24);
+        if (sk[4] == 255 && sk[0] < nj) {
+            /* One joint, the most usual: its matrix as it is. */
+            const float *m = joints[sk[0]];
+            o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
+            o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
+            o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
+        } else {
+            float m[12] = {0};
+            int j, e, any = 0;
+            for (j = 0; j < 4; ++j) {
+                const float w = sk[4 + j] * (1.0f / 255.0f);
+                const float *jm;
+                if (sk[4 + j] == 0 || sk[j] >= nj)
+                    continue;
+                jm = joints[sk[j]];
+                for (e = 0; e < 12; ++e)
+                    m[e] += w * jm[e];
+                any = 1;
+            }
+            if (any) {
+                o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
+                o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
+                o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
+            }
+        }
+        memcpy(out + (size_t)i * 24, o, 24);
+    }
+}
+
 static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
@@ -1147,9 +1221,33 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     const uint32_t nj = c->palette_joints[v];
     const uint8_t *src = g_w.class_vertices[k], *skin = g_w.skins + (size_t)cls->first_skin * 8;
     const uint32_t first = g_w.submeshes[mesh->first_submesh].first_vertex;
-    uint32_t count = 0, s, i;
+    uint32_t count = 0, s, bytes;
+    uint64_t t0 = cycles_now(), t1;
     for (s = 0; s < mesh->submeshes; ++s)
         count += g_w.submeshes[mesh->first_submesh + s].vertices;
+    bytes = (count * 24 + 15) & ~15u;
+    g_posed_vertices += count;
+    if (g_ring && g_ring_at + bytes <= RING_SLOT_BYTES && g_ring_headers_used + mesh->submeshes <= RING_HEADERS) {
+        const uint32_t base = (uint32_t)g_ring_slot * RING_SLOT_BYTES + g_ring_at;
+        pose_vertices(g_ring + base, src, skin, count, joints, nj);
+        g_ring_at += bytes;
+        t1 = cycles_now();
+        g_pose_cycles += t1 - t0;
+        for (s = 0; s < mesh->submeshes; ++s) {
+            const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+            D3DVertexBuffer *vb = &g_ring_vb[g_ring_slot][g_ring_headers_used++];
+            XGSetVertexBufferHeader(sub->vertices * 24, 0, 0, 0, vb, base + (sub->first_vertex - first) * 24);
+            D3DResource_Register((D3DResource *)vb, g_ring);
+            D3DDevice_SetStreamSource(0, vb, 24);
+            submesh_state(sub, 0);
+            D3DDevice_FlushVertexCache(); /* the chip keeps transformed vertices by index */
+            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+            ++g_draws;
+        }
+        g_posedraw_cycles += cycles_now() - t1;
+        return 1;
+    }
+    /* No room in the ring: from the processor's memory, as before. */
     if (count * 24 > g_posed_cap) {
         uint8_t *grown = (uint8_t *)realloc(g_posed, count * 24);
         if (!grown)
@@ -1157,30 +1255,9 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
         g_posed = grown;
         g_posed_cap = count * 24;
     }
-    for (i = 0; i < count; ++i) {
-        const float *p = (const float *)(src + (size_t)i * 24);
-        float *o = (float *)(g_posed + (size_t)i * 24);
-        const uint8_t *sk = skin + (size_t)i * 8;
-        float m[12] = {0};
-        int j, e, any = 0;
-        for (j = 0; j < 4; ++j) {
-            const float w = sk[4 + j] * (1.0f / 255.0f);
-            const float *jm;
-            if (sk[4 + j] == 0 || sk[j] >= nj)
-                continue;
-            jm = joints[sk[j]];
-            for (e = 0; e < 12; ++e)
-                m[e] += w * jm[e];
-            any = 1;
-        }
-        memcpy(o, p, 24);
-        if (any) {
-            o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
-            o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
-            o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
-        }
-    }
-    g_posed_vertices += count;
+    pose_vertices(g_posed, src, skin, count, joints, nj);
+    t1 = cycles_now();
+    g_pose_cycles += t1 - t0;
     for (s = 0; s < mesh->submeshes; ++s) {
         const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
         submesh_state(sub, 0);
@@ -1189,6 +1266,7 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
                                         g_posed + (size_t)(sub->first_vertex - first) * 24, 24);
         ++g_draws;
     }
+    g_posedraw_cycles += cycles_now() - t1;
     return 1;
 }
 
@@ -1514,6 +1592,7 @@ typedef struct {
 
 static ClipVertex g_clip[3 * 1024];
 static uint32_t g_clip_count, g_clip_tris;
+static uint32_t g_clip_rough, g_clip_exact; /* triangles looked at roughly and exactly, since the last report */
 
 /* This frame's camera for the clipping: right, up, forward rows and the eye. */
 static struct {
@@ -1672,39 +1751,56 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                     continue;
                 }
             }
-            /* Roughly, from the copy: is any corner within reach of the guard frustum's walls? */
-            for (k = 0; k < 3 && !near_any; ++k) {
-                const int16_t *p = q + (size_t)idx[t + k] * 3;
-                float w[3];
-                int i;
-                for (r = 0; r < 3; ++r)
-                    w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
-                for (i = 0; i < 5; ++i)
-                    if (dot3(g_cc.plane[i], w) + g_cc.plane[i][3] < slack) {
-                        near_any = 1;
-                        break;
+            /* Roughly, from the copy: wholly inside every wall (the shader keeps it), or wholly
+             * outside one (nothing of it to show: the clipping planes are inside the walls), it is
+             * done with; only one within reach of a wall is looked at exactly. Looking exactly
+             * reads the GPU's write-combined memory, uncached and slow: boot75 read it for every
+             * triangle behind the camera. */
+            {
+                int outside = 0x1F;
+                ++g_clip_rough;
+                for (k = 0; k < 3; ++k) {
+                    const int16_t *p = q + (size_t)idx[t + k] * 3;
+                    float w[3];
+                    int i, out = 0;
+                    for (r = 0; r < 3; ++r)
+                        w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
+                    for (i = 0; i < 5; ++i) {
+                        const float dd = dot3(g_cc.plane[i], w) + g_cc.plane[i][3];
+                        if (dd < slack)
+                            near_any = 1;
+                        if (dd < -slack)
+                            out |= 1 << i;
                     }
+                    outside &= out;
+                }
+                if (!near_any || outside)
+                    continue;
             }
-            if (!near_any)
-                continue;
-            /* Exactly, from the GPU's vertices, as the shader tests them. */
+            /* Exactly, from the GPU's vertices, as the shader tests them: the positions first, the
+             * colours and coordinates only for a triangle the shader drops. */
+            ++g_clip_exact;
             for (k = 0; k < 3; ++k) {
-                const uint32_t i = idx[t + k];
-                float p[6];
-                memcpy(p, gpu + (size_t)i * 24, 24);
+                float p[3];
+                memcpy(p, gpu + (size_t)idx[t + k] * 24, 12);
                 c3[k].v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
                 c3[k].v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
                 c3[k].v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
-                memcpy(&c3[k].v.colour, p + 3, 4);
-                if (colours)
-                    c3[k].v.colour = colours[at + i];
-                c3[k].v.u = p[4];
-                c3[k].v.v = p[5];
                 to_view(&c3[k]);
                 drop |= dropped(c3[k].view);
             }
             if (!drop)
                 continue;
+            for (k = 0; k < 3; ++k) {
+                const uint32_t i = idx[t + k];
+                float p[3];
+                memcpy(p, gpu + (size_t)i * 24 + 12, 12);
+                memcpy(&c3[k].v.colour, p, 4);
+                if (colours)
+                    c3[k].v.colour = colours[at + i];
+                c3[k].v.u = p[1];
+                c3[k].v.v = p[2];
+            }
             /* Clipped to the five planes in turn. */
             memcpy(poly[0], c3, sizeof c3);
             n = 3;
@@ -2014,6 +2110,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
     PART(2);
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
+    ring_begin_frame();
     mobys_drawn = 0;
     mobys_posed = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -2077,6 +2174,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
     PART(4);
     g_fence = D3DDevice_InsertFence();
+    ring_end_frame(g_fence);
     ++frames;
     spent += GetTickCount() - t0;
     if (report_at == 0)
@@ -2101,6 +2199,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)(g_part[4] / 73300 / frames));
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        _snprintf(line, sizeof line,
+                  "world: posing %lu, posed draws %lu (0.1 ms a frame); clipping looked at %lu triangles roughly and %lu exactly a frame",
+                  (unsigned long)(g_pose_cycles / 73300 / frames), (unsigned long)(g_posedraw_cycles / 73300 / frames),
+                  (unsigned long)(g_clip_rough / frames), (unsigned long)(g_clip_exact / frames));
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        g_pose_cycles = g_posedraw_cycles = 0;
+        g_clip_rough = g_clip_exact = 0;
         memset(g_part, 0, sizeof g_part);
         g_busy = 0;
         g_posed_vertices = 0;
