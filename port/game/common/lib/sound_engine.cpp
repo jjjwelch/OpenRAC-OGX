@@ -597,6 +597,7 @@ struct MixStats {
     std::size_t streams = 0;    // The most streams at once.
     std::uint64_t limited = 0;  // Frames the limiter turned down.
     float lowest = 1.0f;        // The limiter's lowest gain.
+    std::uint64_t not_finite = 0;  // Samples that were not a number (NaN or infinite).
 };
 
 // The length of a stretch, in seconds of output.
@@ -612,7 +613,12 @@ float decibels(double level) {
 
 // One render's frames counted, under g_lock; a stretch's report when it is over.
 void note_mix(std::span<const float> out) {
+#if defined(OPENRAC_XBOX)
+    // Always on the Xbox for now: its level's sound effects came out silent (boot69).
+    static const bool on = true;
+#else
     static const bool on = openrac::env::flag(openrac::env::Var::AudioStats);
+#endif
 
     // Off: nothing counted.
     if (!on) {
@@ -623,6 +629,11 @@ void note_mix(std::span<const float> out) {
 
     // Each sample's level.
     for (const float v : out) {
+        // A sample that is not a number would leave the peak and the output silent: counted apart.
+        if (!std::isfinite(v)) {
+            ++m.not_finite;
+            continue;
+        }
         m.peak = std::max(m.peak, std::abs(v));
         m.square_sum += static_cast<double>(v) * v;
     }
@@ -638,14 +649,15 @@ void note_mix(std::span<const float> out) {
         log::info(
             "sound mix: {} s, peak {:.1f} dBFS, RMS {:.1f} dBFS, limited {:.2f}% of frames (lowest "
             "gain "
-            "{:.2f}), up to {} voices and {} streams",
+            "{:.2f}), up to {} voices and {} streams, {} samples not a number",
             m.frames / audio::kOutputRate,
             decibels(m.peak),
             decibels(rms),
             100.0 * static_cast<double>(m.limited) / static_cast<double>(m.frames),
             m.lowest,
             m.voices,
-            m.streams
+            m.streams,
+            m.not_finite
         );
         m = {};
     }

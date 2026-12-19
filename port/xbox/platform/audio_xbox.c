@@ -37,6 +37,15 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     unsigned long refused = 0; /* packets the stream would not take */
     int i;
     (void)unused;
+    /* Flush to zero on this thread: the Pentium III takes hundreds of cycles over each denormal (a
+     * reverb tail or a voice faded to nothing), and the mix was 3-8 ms for five voices in Veldin.
+     * Only FTZ (bit 15): DAZ (bit 6) faults on the Xbox's Pentium III. */
+    {
+        unsigned int csr;
+        __asm__ __volatile__("stmxcsr %0" : "=m"(csr));
+        csr |= 0x8000u;
+        __asm__ __volatile__("ldmxcsr %0" : : "m"(csr));
+    }
     memset(&wfx, 0, sizeof wfx);
     wfx.wFormatTag = WAVE_FORMAT_PCM;
     wfx.nChannels = 2;
