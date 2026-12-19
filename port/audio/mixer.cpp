@@ -259,6 +259,7 @@ void Voice::sync_hardware(int slot) {
             openrac_xbox_sfx_stop(slot);
             m_hw_on = false;
         }
+        m_hw_sample.reset();  // the chip has let go of it
         return;
     }
     // Not-a-number from upstream (boot70's level mix was all NaN) is silence, not a fault.
@@ -269,6 +270,7 @@ void Voice::sync_hardware(int slot) {
     if (!m_hw_on || m_hw_generation != m_generation) {
         openrac_xbox_sfx_play(slot, m_sample->xbox, m_sample->xbox_bytes, m_sample->xbox_loop_start,
                               m_sample->xbox_loop_bytes, m_sample->looped ? 1 : 0, speed, left, right);
+        m_hw_sample = m_sample;  // the old one goes now the chip plays this one
         m_hw_on = true;
         m_hw_generation = m_generation;
     } else {

@@ -35,6 +35,77 @@ static const int steps[89] = {
     10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767};
 static const int index_step[16] = {-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8};
 
+/* The encoded samples are packed into shared physical chunks: XPhysicalAlloc rounds each allocation
+ * up to a 4 KB page, and a few hundred small sounds a level, each on pages of its own, wasted a
+ * megabyte or more and broke up the contiguous memory the level's command buffers need (boot71:
+ * "recording the level stopped ... out of memory"). A chunk is freed when its last sample is. */
+#define CHUNK_BYTES (256 * 1024)
+#define CHUNKS 96
+typedef struct {
+    uint8_t *base;
+    uint32_t size, used, live;
+} Chunk;
+static Chunk g_chunks[CHUNKS];
+static CRITICAL_SECTION g_chunk_lock;
+static volatile LONG g_chunk_lock_ready;
+
+static void chunk_lock(void) {
+    if (InterlockedCompareExchange(&g_chunk_lock_ready, 2, 0) == 0) {
+        InitializeCriticalSection(&g_chunk_lock);
+        InterlockedExchange(&g_chunk_lock_ready, 1);
+    }
+    while (g_chunk_lock_ready != 1)
+        Sleep(1);
+    EnterCriticalSection(&g_chunk_lock);
+}
+
+static void *chunk_alloc(uint32_t bytes) {
+    int i, empty = -1;
+    void *at = NULL;
+    bytes = (bytes + 63) & ~63u;
+    chunk_lock();
+    for (i = 0; i < CHUNKS; ++i) {
+        Chunk *c = &g_chunks[i];
+        if (c->base && c->size - c->used >= bytes) {
+            at = c->base + c->used;
+            c->used += bytes;
+            ++c->live;
+            break;
+        }
+        if (!c->base && empty < 0)
+            empty = i;
+    }
+    if (!at && empty >= 0) {
+        Chunk *c = &g_chunks[empty];
+        uint32_t size = bytes > CHUNK_BYTES ? bytes : CHUNK_BYTES;
+        c->base = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE);
+        if (c->base) {
+            c->size = size;
+            c->used = bytes;
+            c->live = 1;
+            at = c->base;
+        }
+    }
+    LeaveCriticalSection(&g_chunk_lock);
+    return at;
+}
+
+static void chunk_free(void *p) {
+    int i;
+    chunk_lock();
+    for (i = 0; i < CHUNKS; ++i) {
+        Chunk *c = &g_chunks[i];
+        if (c->base && (uint8_t *)p >= c->base && (uint8_t *)p < c->base + c->size) {
+            if (--c->live == 0) {
+                XPhysicalFree(c->base);
+                memset(c, 0, sizeof *c);
+            }
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_chunk_lock);
+}
+
 static int encode_one(int *pred, int *index, int sample) {
     int step = steps[*index], diff = sample - *pred, nib = 0, delta = step >> 3;
     if (diff < 0) {
@@ -106,7 +177,7 @@ int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_s
         memcpy(flat + pad, pcm, (size_t)frames * 2);
     }
     blocks = total / 64;
-    out = (uint8_t *)XPhysicalAlloc(blocks * 36, MAXULONG_PTR, 0, PAGE_READWRITE);
+    out = (uint8_t *)chunk_alloc(blocks * 36);
     if (!out) {
         free(flat);
         return 0;
@@ -123,7 +194,7 @@ int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_s
 
 void openrac_xbox_sfx_free(void *data) {
     if (data)
-        XPhysicalFree(data);
+        chunk_free(data);
 }
 
 typedef struct {

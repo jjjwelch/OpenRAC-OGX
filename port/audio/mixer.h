@@ -188,6 +188,7 @@ private:
     std::uint32_t m_generation = 0;  // The count of key ons.
 #if defined(OPENRAC_XBOX)
     std::uint32_t m_hw_generation = 0;  // The key on the hardware voice plays.
+    PcmData m_hw_sample;                // The sample it plays: kept until the chip lets it go.
     bool m_hw_on = false;               // True while the hardware voice plays.
 #endif
 };
