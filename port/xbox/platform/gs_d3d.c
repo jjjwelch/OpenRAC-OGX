@@ -132,7 +132,17 @@ void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *a
 }
 
 int openrac_xbox_gs_waiting(void) {
-    return *(volatile int *)&g_next_fresh;
+    int waiting;
+    box_init();
+    EnterCriticalSection(&g_box);
+    waiting = g_next_fresh;
+    /* A producer that skips its frame is still alive: the picture takes no news for 2 s as the
+     * game having stopped and leaves the waiting frame untaken, and each then waited on the other
+     * (boot62: the log screen instead of Veldin). */
+    if (waiting)
+        g_last_submit = GetTickCount();
+    LeaveCriticalSection(&g_box);
+    return waiting;
 }
 
 uint32_t openrac_xbox_gs_drawn(void) {
