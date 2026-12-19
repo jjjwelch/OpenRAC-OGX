@@ -383,15 +383,27 @@ static int load(int number) {
             const XlvTexture *t = &table[i];
             D3DTexture *tex = NULL;
             D3DLOCKED_RECT lr;
-            if (t->width > 512 || t->height > 512 || t->bytes != (uint32_t)t->width * t->height * 2)
+            /* DXT1 (3) and DXT5 (4) as the chip reads them, compressed and not swizzled: copied
+             * in; the 16-bit formats (1, 2) swizzled. */
+            const int dxt = t->format == 3 || t->format == 4;
+            const uint32_t want = dxt ? (uint32_t)t->width * t->height / (t->format == 3 ? 2 : 1)
+                                      : (uint32_t)t->width * t->height * 2;
+            if (t->width > 512 || t->height > 512 || t->bytes != want)
                 continue;
             if (!read_at(f, t->offset, texels, t->bytes))
                 continue;
             if (FAILED(D3DDevice_CreateTexture(t->width, t->height, 1, 0,
-                                               t->format == 1 ? D3DFMT_R5G6B5 : D3DFMT_A4R4G4B4, 0, &tex)))
+                                               t->format == 3   ? D3DFMT_DXT1
+                                               : t->format == 4 ? D3DFMT_DXT5
+                                               : t->format == 1 ? D3DFMT_R5G6B5
+                                                                : D3DFMT_A4R4G4B4,
+                                               0, &tex)))
                 continue;
             D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
-            XGSwizzleRect(texels, 0, NULL, lr.pBits, t->width, t->height, NULL, 2);
+            if (dxt)
+                memcpy(lr.pBits, texels, t->bytes);
+            else
+                XGSwizzleRect(texels, 0, NULL, lr.pBits, t->width, t->height, NULL, 2);
             D3DTexture_UnlockRect(tex, 0);
             g_w.textures[i] = tex;
             g_w.tex_flags[i] = t->flags;

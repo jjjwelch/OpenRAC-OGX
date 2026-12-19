@@ -33,7 +33,7 @@ The file, little-endian (version 3):
   header   "OXLV", u32 version, u32 level, u32 background (0xAARRGGBB),
            then for textures, vertices, indices, meshes, submeshes, instances, colours, moby
            classes, skins: u32 count, u32 offset (from the start of the file)
-  texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4), u8 flags (1 clamp u,
+  texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4, 3 DXT1, 4 DXT5), u8 flags (1 clamp u,
            2 clamp v), u16 pad, u32 offset, u32 bytes
   vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
   index    u16
@@ -50,6 +50,7 @@ The file, little-endian (version 3):
   skin     u8 joints[4], u8 weights[4]
 """
 
+import io
 import argparse
 import json
 import struct
@@ -62,6 +63,7 @@ from PIL import Image
 VERSION = 3
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
+DXT = "--no-dxt" not in __import__("sys").argv  # textures as DXT (xbox: formats 3 and 4)
 MAX_TEXTURE = 512
 
 
@@ -261,7 +263,22 @@ class Writer:
                 img = img.resize((min(w, MAX_TEXTURE), min(h, MAX_TEXTURE)), Image.BILINEAR)
                 w, h = img.size
             a = np.asarray(img).astype(np.uint32)
-            if (a[:, :, 3] < 255).any():
+            alpha = (a[:, :, 3] < 255).any()
+            if DXT and w >= 4 and h >= 4 and w & (w - 1) == 0 and h & (h - 1) == 0:
+                # DXT, which the chip reads compressed (not swizzled): DXT1 (4 bits a texel) when
+                # opaque, DXT5 (8, with an 8-bit alpha) when not - a quarter and a half of the
+                # 16-bit formats, and the alpha finer than A4R4G4B4's.
+                fmt = 4 if alpha else 3
+                dds = io.BytesIO()
+                img.save(dds, format="DDS", pixel_format="DXT5" if alpha else "DXT1")
+                data = dds.getvalue()
+                if data[84:88] == b"DX10":
+                    raise SystemExit(f"{path}: Pillow wrote a DX10 DDS header")
+                blob = data[128:128 + (w * h if alpha else w * h // 2)]
+                textures.append((w, h, fmt, flags))
+                blobs.append(blob)
+                continue
+            if alpha:
                 texel = ((a[:, :, 3] >> 4) << 12) | ((a[:, :, 0] >> 4) << 8) | ((a[:, :, 1] >> 4) << 4) | (a[:, :, 2] >> 4)
                 fmt = 2
             else:
@@ -397,6 +414,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("export", type=Path)
     parser.add_argument("out", type=Path)
+    parser.add_argument("--no-dxt", action="store_true", help="16-bit textures, not DXT")
     parser.add_argument("--level", type=int, action="append", help="a level to convert (repeatable; default: all)")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
