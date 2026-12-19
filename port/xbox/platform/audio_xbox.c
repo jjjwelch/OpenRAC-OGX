@@ -32,6 +32,9 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     LARGE_INTEGER freq, a, b;
     double spent = 0.0;
     DWORD report_at = GetTickCount(), mixes = 0;
+    int peak = 0;              /* the loudest sample since the last report */
+    unsigned long loud = 0;    /* mixes with anything above a whisper in them */
+    unsigned long refused = 0; /* packets the stream would not take */
     int i;
     (void)unused;
     memset(&wfx, 0, sizeof wfx);
@@ -59,6 +62,18 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             QueryPerformanceCounter(&a);
             openrac_sound_render(g_buffers[i], FRAMES);
             QueryPerformanceCounter(&b);
+            {
+                int k, p = 0;
+                for (k = 0; k < FRAMES * 2; ++k) {
+                    int v = g_buffers[i][k] < 0 ? -g_buffers[i][k] : g_buffers[i][k];
+                    if (v > p)
+                        p = v;
+                }
+                if (p > peak)
+                    peak = p;
+                if (p > 64)
+                    ++loud;
+            }
             spent += (double)(b.QuadPart - a.QuadPart) / (double)freq.QuadPart;
             ++mixes;
             memset(&xmp, 0, sizeof xmp);
@@ -66,19 +81,25 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             xmp.dwMaxSize = FRAMES * 4;
             xmp.pdwStatus = &g_status[i];
             g_status[i] = XMEDIAPACKET_STATUS_PENDING;
-            if (FAILED(IDirectSoundStream_Process(stream, &xmp, NULL)))
+            if (FAILED(IDirectSoundStream_Process(stream, &xmp, NULL))) {
                 g_status[i] = 0;
+                ++refused;
+            }
             fed = 1;
         }
         if (GetTickCount() - report_at >= 10000 && mixes) {
-            char line[128];
-            _snprintf(line, sizeof line, "audio: %.2f ms a 20 ms mix on average (%lu mixes)", spent * 1000.0 / mixes,
-                      (unsigned long)mixes);
+            char line[200];
+            _snprintf(line, sizeof line,
+                      "audio: %.2f ms a 20 ms mix on average (%lu mixes, %lu with sound in them, loudest %d of 32767, %lu refused)",
+                      spent * 1000.0 / mixes, (unsigned long)mixes, loud, peak, refused);
             line[sizeof line - 1] = 0;
             openrac_xbox_log_info(line);
             report_at = GetTickCount();
             spent = 0.0;
             mixes = 0;
+            peak = 0;
+            loud = 0;
+            refused = 0;
         }
         Sleep(fed ? 2 : 5);
     }
