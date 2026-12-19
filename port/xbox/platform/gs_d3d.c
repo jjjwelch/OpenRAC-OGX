@@ -545,8 +545,10 @@ int openrac_xbox_gs_render(void *device) {
         static uint32_t without_world;
         if (g_now.world.world_at >= 0)
             without_world = 0;
-        else if (++without_world == 90)
-            openrac_xbox_world_idle();
+        else if (++without_world == 90 && 0)
+            openrac_xbox_world_idle(); /* off: loading the title's scene a second time (back from
+                                        * the demo movie) froze the Xbox (boot60, boot63); the
+                                        * scene stays until a level replaces it */
     }
     for (i = 0; i <= g_now.nd; ++i) {
         const openrac_gs_draw *d;
