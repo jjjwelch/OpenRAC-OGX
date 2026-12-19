@@ -346,6 +346,50 @@ static void quantise(const uint8_t *vertices) {
     }
 }
 
+/* A DXT1 (8-byte blocks) or DXT5 (16: alpha, then the colour block) texture decoded to 16 bits a
+ * texel, row by row: R5G6B5 for DXT1, A4R4G4B4 for DXT5. */
+static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out) {
+    int bx, by, x, y;
+    for (by = 0; by < h; by += 4)
+        for (bx = 0; bx < w; bx += 4, src += dxt5 ? 16 : 8) {
+            const uint8_t *c = dxt5 ? src + 8 : src;
+            const unsigned c0 = c[0] | c[1] << 8, c1 = c[2] | c[3] << 8;
+            const uint32_t bits = c[4] | c[5] << 8 | c[6] << 16 | (uint32_t)c[7] << 24;
+            int r[4], g[4], b[4], a[8];
+            r[0] = (c0 >> 11) * 255 / 31; g[0] = ((c0 >> 5) & 63) * 255 / 63; b[0] = (c0 & 31) * 255 / 31;
+            r[1] = (c1 >> 11) * 255 / 31; g[1] = ((c1 >> 5) & 63) * 255 / 63; b[1] = (c1 & 31) * 255 / 31;
+            if (c0 > c1 || dxt5) {
+                r[2] = (2 * r[0] + r[1]) / 3; g[2] = (2 * g[0] + g[1]) / 3; b[2] = (2 * b[0] + b[1]) / 3;
+                r[3] = (r[0] + 2 * r[1]) / 3; g[3] = (g[0] + 2 * g[1]) / 3; b[3] = (b[0] + 2 * b[1]) / 3;
+            } else {
+                r[2] = (r[0] + r[1]) / 2; g[2] = (g[0] + g[1]) / 2; b[2] = (b[0] + b[1]) / 2;
+                r[3] = g[3] = b[3] = 0;
+            }
+            if (dxt5) {
+                int k;
+                a[0] = src[0];
+                a[1] = src[1];
+                for (k = 2; k < 8; ++k)
+                    a[k] = a[0] > a[1] ? ((8 - k) * a[0] + (k - 1) * a[1]) / 7
+                         : k < 6      ? ((6 - k) * a[0] + (k - 1) * a[1]) / 5
+                         : k == 6     ? 0 : 255;
+            }
+            for (y = 0; y < 4 && by + y < h; ++y)
+                for (x = 0; x < 4 && bx + x < w; ++x) {
+                    const int n = y * 4 + x, k = (bits >> (2 * n)) & 3;
+                    uint16_t *o = &out[(by + y) * w + bx + x];
+                    if (dxt5) {
+                        const int bit = 3 * n;
+                        const uint64_t ab = (uint64_t)src[2] | (uint64_t)src[3] << 8 | (uint64_t)src[4] << 16 |
+                                            (uint64_t)src[5] << 24 | (uint64_t)src[6] << 32 | (uint64_t)src[7] << 40;
+                        const int ai = (int)((ab >> bit) & 7);
+                        *o = (uint16_t)((a[ai] >> 4) << 12 | (r[k] >> 4) << 8 | (g[k] >> 4) << 4 | (b[k] >> 4));
+                    } else
+                        *o = (uint16_t)((r[k] >> 3) << 11 | (g[k] >> 2) << 5 | (b[k] >> 3));
+                }
+        }
+}
+
 static int load(int number) {
     char path[64];
     HANDLE f;
@@ -373,9 +417,19 @@ static int load(int number) {
         return 0;
     }
 
-    /* Textures: each read and swizzled into a 16-bit texture of its own. */
+    /* Textures: each read into a texture of its own - the 16-bit formats swizzled, DXT copied in
+     * as the chip reads it (compressed, not swizzled), or decoded to 16 bits when the chip's DXT
+     * can't be had or D:\data\xbox\no_dxt is there. */
     {
         XlvTexture *table = (XlvTexture *)alloc_read(f, g_w.h.textures.offset, g_w.h.textures.count * sizeof(XlvTexture));
+        HANDLE marker = CreateFileA("D:\\data\\xbox\\no_dxt", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+                                    FILE_ATTRIBUTE_NORMAL, NULL);
+        const int no_dxt = marker != INVALID_HANDLE_VALUE;
+        uint16_t *decoded = NULL;
+        int made_dxt = 0, made_16 = 0, decoded_n = 0, bad_size = 0, bad_read = 0, failed = 0, mismatched = 0;
+        HRESULT last_hr = 0;
+        if (no_dxt)
+            CloseHandle(marker);
         g_w.textures = (D3DTexture **)calloc(g_w.h.textures.count + 1, sizeof(D3DTexture *));
         g_w.tex_flags = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
         texels = (uint16_t *)malloc(512 * 512 * 2);
@@ -383,31 +437,82 @@ static int load(int number) {
             const XlvTexture *t = &table[i];
             D3DTexture *tex = NULL;
             D3DLOCKED_RECT lr;
-            /* DXT1 (3) and DXT5 (4) as the chip reads them, compressed and not swizzled: copied
-             * in; the 16-bit formats (1, 2) swizzled. */
-            const int dxt = t->format == 3 || t->format == 4;
+            HRESULT hr;
+            int dxt = t->format == 3 || t->format == 4;
             const uint32_t want = dxt ? (uint32_t)t->width * t->height / (t->format == 3 ? 2 : 1)
                                       : (uint32_t)t->width * t->height * 2;
-            if (t->width > 512 || t->height > 512 || t->bytes != want)
+            const uint16_t *source = texels;
+            D3DFORMAT format = t->format == 1 ? D3DFMT_R5G6B5 : D3DFMT_A4R4G4B4;
+            if (t->width > 512 || t->height > 512 || t->bytes != want) {
+                ++bad_size;
                 continue;
-            if (!read_at(f, t->offset, texels, t->bytes))
+            }
+            if (!read_at(f, t->offset, texels, t->bytes)) {
+                ++bad_read;
                 continue;
-            if (FAILED(D3DDevice_CreateTexture(t->width, t->height, 1, 0,
-                                               t->format == 3   ? D3DFMT_DXT1
-                                               : t->format == 4 ? D3DFMT_DXT5
-                                               : t->format == 1 ? D3DFMT_R5G6B5
-                                                                : D3DFMT_A4R4G4B4,
-                                               0, &tex)))
-                continue;
-            D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
-            if (dxt)
+            }
+            if (dxt && !no_dxt) {
+                hr = D3DDevice_CreateTexture(t->width, t->height, 1, 0, t->format == 3 ? D3DFMT_DXT1 : D3DFMT_DXT5, 0, &tex);
+                if (FAILED(hr)) {
+                    last_hr = hr;
+                    ++failed;
+                    tex = NULL;
+                }
+            }
+            if (tex) {
+                D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
                 memcpy(lr.pBits, texels, t->bytes);
-            else
-                XGSwizzleRect(texels, 0, NULL, lr.pBits, t->width, t->height, NULL, 2);
-            D3DTexture_UnlockRect(tex, 0);
+                if (memcmp(lr.pBits, texels, t->bytes < 64 ? t->bytes : 64) != 0)
+                    ++mismatched;
+                if (made_dxt == 0) {
+                    char line[200];
+                    _snprintf(line, sizeof line,
+                              "world: first DXT texture %ux%u format %u: header format %08lx size %08lx data %08lx, pitch %d",
+                              t->width, t->height, t->format, (unsigned long)tex->Format, (unsigned long)tex->Size,
+                              (unsigned long)tex->Data, lr.Pitch);
+                    line[sizeof line - 1] = 0;
+                    openrac_xbox_log_info(line);
+                }
+                D3DTexture_UnlockRect(tex, 0);
+                ++made_dxt;
+            } else {
+                if (dxt) {
+                    /* Decoded to 16 bits: R5G6B5 for DXT1 (opaque), A4R4G4B4 for DXT5. */
+                    if (!decoded)
+                        decoded = (uint16_t *)malloc(512 * 512 * 2);
+                    if (!decoded) {
+                        ++failed;
+                        continue;
+                    }
+                    dxt_decode((const uint8_t *)texels, t->width, t->height, t->format == 4, decoded);
+                    source = decoded;
+                    format = t->format == 3 ? D3DFMT_R5G6B5 : D3DFMT_A4R4G4B4;
+                    ++decoded_n;
+                }
+                hr = D3DDevice_CreateTexture(t->width, t->height, 1, 0, format, 0, &tex);
+                if (FAILED(hr)) {
+                    last_hr = hr;
+                    ++failed;
+                    continue;
+                }
+                D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
+                XGSwizzleRect(source, 0, NULL, lr.pBits, t->width, t->height, NULL, 2);
+                D3DTexture_UnlockRect(tex, 0);
+                ++made_16;
+            }
             g_w.textures[i] = tex;
             g_w.tex_flags[i] = t->flags;
         }
+        {
+            char line[200];
+            _snprintf(line, sizeof line,
+                      "world: %lu textures: %d DXT, %d 16-bit (%d decoded from DXT%s); %d wrong size, %d unread, %d not made (last %08lx), %d copied wrong",
+                      (unsigned long)g_w.h.textures.count, made_dxt, made_16, decoded_n, no_dxt ? ", no_dxt there" : "",
+                      bad_size, bad_read, failed, (unsigned long)last_hr, mismatched);
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+        free(decoded);
         free(table);
         free(texels);
     }
