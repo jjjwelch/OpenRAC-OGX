@@ -26,6 +26,9 @@ void openrac_xbox_sampler_start(void);
 int openrac_xbox_sampler_report(char* out, size_t size);
 /* Appends the samples since the last call to a file (the profile, for the PC to symbolise). */
 void openrac_xbox_sampler_dump(const char* path, unsigned long frame);
+/* The render thread sampled too (called on it), and its samples appended to their own file. */
+void openrac_xbox_sampler_watch_render(void);
+void openrac_xbox_sampler_dump_render(const char* path, unsigned long frame);
 
 /* Runs body(argc, argv) under the hard-fault handler: a fault shows its code, address, registers
  * and callers on the screen and waits there, instead of stopping the console silently. */

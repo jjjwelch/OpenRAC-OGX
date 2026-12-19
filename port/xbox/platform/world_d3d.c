@@ -1751,32 +1751,24 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                     continue;
                 }
             }
-            /* Roughly, from the copy: wholly inside every wall (the shader keeps it), or wholly
-             * outside one (nothing of it to show: the clipping planes are inside the walls), it is
-             * done with; only one within reach of a wall is looked at exactly. Looking exactly
-             * reads the GPU's write-combined memory, uncached and slow: boot75 read it for every
-             * triangle behind the camera. */
-            {
-                int outside = 0x1F;
-                ++g_clip_rough;
-                for (k = 0; k < 3; ++k) {
-                    const int16_t *p = q + (size_t)idx[t + k] * 3;
-                    float w[3];
-                    int i, out = 0;
-                    for (r = 0; r < 3; ++r)
-                        w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
-                    for (i = 0; i < 5; ++i) {
-                        const float dd = dot3(g_cc.plane[i], w) + g_cc.plane[i][3];
-                        if (dd < slack)
-                            near_any = 1;
-                        if (dd < -slack)
-                            out |= 1 << i;
+            /* Roughly, from the copy: is any corner within reach of the guard frustum's walls?
+             * (boot76 also skipped a triangle wholly outside one wall here: holes appeared, and
+             * it saved little, so it went.) */
+            ++g_clip_rough;
+            for (k = 0; k < 3 && !near_any; ++k) {
+                const int16_t *p = q + (size_t)idx[t + k] * 3;
+                float w[3];
+                int i;
+                for (r = 0; r < 3; ++r)
+                    w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
+                for (i = 0; i < 5; ++i)
+                    if (dot3(g_cc.plane[i], w) + g_cc.plane[i][3] < slack) {
+                        near_any = 1;
+                        break;
                     }
-                    outside &= out;
-                }
-                if (!near_any || outside)
-                    continue;
             }
+            if (!near_any)
+                continue;
             /* Exactly, from the GPU's vertices, as the shader tests them: the positions first, the
              * colours and coordinates only for a triangle the shader drops. */
             ++g_clip_exact;

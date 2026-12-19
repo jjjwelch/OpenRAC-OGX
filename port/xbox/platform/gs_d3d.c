@@ -484,9 +484,16 @@ int openrac_xbox_gs_render(void *device) {
 
     box_init();
     EnterCriticalSection(&g_box);
-    if (g_last_submit == 0 || GetTickCount() - g_last_submit > 2000) {
+    if (g_last_submit == 0 || GetTickCount() - g_last_submit > 30000) {
         LeaveCriticalSection(&g_box);
         return 0;
+    }
+    /* Frames have come and stopped for a while (the game loading between the intro and the
+     * title): black, not the log, which comes back once they have stopped for 30 s. */
+    if (GetTickCount() - g_last_submit > 2000) {
+        LeaveCriticalSection(&g_box);
+        D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET, D3DCOLOR_XRGB(0, 0, 0), 1.0f, 0);
+        return 1;
     }
     if (g_next_fresh) {
         Frame *t = g_now_p;

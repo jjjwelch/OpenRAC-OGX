@@ -30,6 +30,10 @@ volatile DWORD openrac_xbox_hook_thread;
 volatile DWORD openrac_xbox_hook_original;
 volatile DWORD openrac_xbox_hook_next;
 volatile DWORD openrac_xbox_hook_samples[SAMPLES];
+/* The same for the render thread (openrac_xbox_sampler_watch_render): its own ring. */
+volatile DWORD openrac_xbox_hook_thread2;
+volatile DWORD openrac_xbox_hook_next2;
+volatile DWORD openrac_xbox_hook_samples2[SAMPLES];
 
 void openrac_xbox_clock_hook(void);
 __asm__(
@@ -40,12 +44,21 @@ __asm__(
     "    pushl %ecx\n"
     "    movl %fs:0x28, %eax\n"
     "    cmpl _openrac_xbox_hook_thread, %eax\n"
-    "    jne 1f\n"
+    "    jne 2f\n"
     "    movl 8(%esp), %eax\n"
     "    movl _openrac_xbox_hook_next, %ecx\n"
     "    andl $16383, %ecx\n"
     "    movl %eax, _openrac_xbox_hook_samples(,%ecx,4)\n"
     "    incl _openrac_xbox_hook_next\n"
+    "    jmp 1f\n"
+    "2:\n"
+    "    cmpl _openrac_xbox_hook_thread2, %eax\n"
+    "    jne 1f\n"
+    "    movl 8(%esp), %eax\n"
+    "    movl _openrac_xbox_hook_next2, %ecx\n"
+    "    andl $16383, %ecx\n"
+    "    movl %eax, _openrac_xbox_hook_samples2(,%ecx,4)\n"
+    "    incl _openrac_xbox_hook_next2\n"
     "1:\n"
     "    popl %ecx\n"
     "    popl %eax\n"
@@ -144,36 +157,54 @@ int openrac_xbox_sampler_report(char *out, size_t size) {
     return (int)at;
 }
 
-/* Appends the samples taken since the last call to `path` (a new file at the session's first
- * call), as a chunk: "PRF1", the frame, the count, then the addresses (little-endian words). The
- * file stops growing at 8 MB. Symbolised on the PC against the build's symbols. */
-void openrac_xbox_sampler_dump(const char *path, unsigned long frame) {
-    static DWORD dumped;
-    static int started;
-    static DWORD written;
+/* The render thread is sampled too, from the call on: it has its own file. */
+void openrac_xbox_sampler_watch_render(void) {
+    DWORD thread;
+    __asm__ __volatile__("movl %%fs:0x28, %0" : "=r"(thread));
+    openrac_xbox_hook_thread2 = thread;
+}
+
+typedef struct {
+    DWORD dumped, written;
+    int started;
+} DumpState;
+
+/* Appends the ring's samples taken since the last call to `path` (a new file at the session's
+ * first call), as a chunk: "PRF1", the frame, the count, then the addresses (little-endian words).
+ * The file stops growing at 8 MB. Symbolised on the PC against the build's symbols. */
+static void dump_ring(const char *path, unsigned long frame, volatile DWORD *samples, DWORD now, DumpState *st) {
     static DWORD chunk[SAMPLES];
-    const DWORD now = openrac_xbox_hook_next;
-    DWORD count = now - dumped, i, put = 0;
+    DWORD count = now - st->dumped, i, put = 0;
     DWORD head[3];
     HANDLE f;
 
     if (count > SAMPLES)
         count = SAMPLES;
-    dumped = now;
-    if (count == 0 || written > (8u << 20))
+    st->dumped = now;
+    if (count == 0 || st->written > (8u << 20))
         return;
     for (i = 0; i < count; ++i)
-        chunk[i] = openrac_xbox_hook_samples[(now - count + i) & (SAMPLES - 1)];
-    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, started ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        chunk[i] = samples[(now - count + i) & (SAMPLES - 1)];
+    f = CreateFileA(path, GENERIC_WRITE, 0, NULL, st->started ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return;
-    started = 1;
+    st->started = 1;
     SetFilePointer(f, 0, NULL, FILE_END);
     memcpy(&head[0], "PRF1", 4);
     head[1] = (DWORD)frame;
     head[2] = count;
     WriteFile(f, head, sizeof head, &put, NULL);
     WriteFile(f, chunk, count * 4, &put, NULL);
-    written += sizeof head + count * 4;
+    st->written += sizeof head + count * 4;
     CloseHandle(f);
+}
+
+void openrac_xbox_sampler_dump(const char *path, unsigned long frame) {
+    static DumpState st;
+    dump_ring(path, frame, openrac_xbox_hook_samples, openrac_xbox_hook_next, &st);
+}
+
+void openrac_xbox_sampler_dump_render(const char *path, unsigned long frame) {
+    static DumpState st;
+    dump_ring(path, frame, openrac_xbox_hook_samples2, openrac_xbox_hook_next2, &st);
 }

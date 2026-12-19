@@ -85,6 +85,7 @@ static void check_stall(void) {
                 openrac_xbox_log_info(prof);
             }
             openrac_xbox_sampler_dump("T:\\openrac-profile.bin", f);
+            openrac_xbox_sampler_dump_render("T:\\openrac-profile-render.bin", f);
         }
         return;
     }
@@ -217,6 +218,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     if (FAILED(XFONT_OpenDefaultFont(&font)))
         font = NULL;
 
+    openrac_xbox_sampler_watch_render();
     for (;;) {
         D3DSurface *bb = NULL;
         MEMORYSTATUS ms;
