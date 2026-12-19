@@ -92,6 +92,15 @@ static struct {
     D3DVertexBuffer *colour_streams; /* per instance's submeshes, for instances with colours */
     uint32_t *colour_stream_first;   /* per instance: its first in colour_streams, or ~0 */
     D3DIndexBuffer index_header;
+    /* The sky cut finer (sky_tessellate): per sky instance's submesh a piece, its vertices (the
+     * instance's colours in them) in sky_mem; sky_first per instance, ~0 for none. */
+    struct SkyPiece {
+        D3DVertexBuffer stream;
+        uint16_t *indices;
+        uint32_t count, sub;
+    } *sky;
+    uint32_t *sky_first, sky_count;
+    void *sky_mem;
     uint32_t *visible;
     XlvMobyClass *moby_classes;
     /* The static level (terrain, ties, shrubs) recorded at load into command buffers by area:
@@ -208,6 +217,14 @@ static void unload(void) {
     free(g_w.sub_groups);
     free(g_w.colour_streams);
     free(g_w.colour_stream_first);
+    if (g_w.sky) {
+        for (i = 0; i < g_w.sky_count; ++i)
+            free(g_w.sky[i].indices);
+        free(g_w.sky);
+    }
+    free(g_w.sky_first);
+    if (g_w.sky_mem)
+        XPhysicalFree(g_w.sky_mem);
     free(g_w.visible);
     free(g_w.moby_classes);
     if (g_w.cells) {
@@ -346,6 +363,238 @@ static void quantise(const uint8_t *vertices) {
     }
 }
 
+/* ---- The sky, cut finer at load ----
+ *
+ * The sky's shells are big triangles round the eye, and the shader drops any with a corner behind
+ * the camera or beyond the guard band - most of them in any view - so all of them went through the
+ * CPU's clipping each frame (boot74: a third of a frame). Cut until no edge spans more than
+ * SKY_MAX_DEGREES as seen from the eye, every triangle with any part on screen has all its corners
+ * inside the guard band and in front of the near plane, so the shader drops only triangles that
+ * show nothing and the sky needs no clipping. An edge is cut by its own two corners alone, so the
+ * triangles either side of it agree (no cracks). */
+
+#define SKY_MAX_DEGREES 10.0f
+#define SKY_MAX_VERTICES 65000u
+
+typedef struct {
+    uint8_t *v;     /* 24-byte vertices */
+    float *dir;     /* per vertex: its direction from the eye (0, 0, 0: too near to have one) */
+    uint32_t n, cap, dcap;
+    uint16_t *idx;
+    uint32_t ni, icap;
+    uint32_t *keys, *vals, hcap, hn; /* edge (low << 16 | high) -> its middle */
+} SkyBuild;
+
+static int sky_grow(void **p, uint32_t *cap, uint32_t need, uint32_t size) {
+    uint32_t c = *cap ? *cap : 256;
+    void *q;
+    if (need <= *cap)
+        return 1;
+    while (c < need)
+        c *= 2;
+    q = realloc(*p, (size_t)c * size);
+    if (!q)
+        return 0;
+    *p = q;
+    *cap = c;
+    return 1;
+}
+
+static void sky_direction(SkyBuild *b, uint32_t i, const float *rows) {
+    float p[3], w[3], len;
+    int r;
+    memcpy(p, b->v + (size_t)i * 24, 12);
+    for (r = 0; r < 3; ++r)
+        w[r] = rows[r * 4] * p[0] + rows[r * 4 + 1] * p[1] + rows[r * 4 + 2] * p[2] + rows[r * 4 + 3];
+    len = sqrtf(w[0] * w[0] + w[1] * w[1] + w[2] * w[2]);
+    for (r = 0; r < 3; ++r)
+        b->dir[i * 3 + r] = len > 1e-3f ? w[r] / len : 0.0f;
+}
+
+static int sky_add(SkyBuild *b, const uint8_t *vertex, const float *rows) {
+    if (b->n >= SKY_MAX_VERTICES || !sky_grow((void **)&b->v, &b->cap, b->n + 1, 24))
+        return -1;
+    if (b->dcap < b->cap) {
+        float *d = (float *)realloc(b->dir, (size_t)b->cap * 12);
+        if (!d)
+            return -1;
+        b->dir = d;
+        b->dcap = b->cap;
+    }
+    memcpy(b->v + (size_t)b->n * 24, vertex, 24);
+    sky_direction(b, b->n, rows);
+    return (int)b->n++;
+}
+
+static int sky_long(const SkyBuild *b, uint32_t a, uint32_t c, float cos_max) {
+    const float *da = b->dir + a * 3, *dc = b->dir + c * 3;
+    const float d = da[0] * dc[0] + da[1] * dc[1] + da[2] * dc[2];
+    if ((da[0] == 0.0f && da[1] == 0.0f && da[2] == 0.0f) || (dc[0] == 0.0f && dc[1] == 0.0f && dc[2] == 0.0f))
+        return 0;
+    return d < cos_max;
+}
+
+static int sky_middle(SkyBuild *b, uint32_t a, uint32_t c, const float *rows) {
+    const uint32_t key = (a < c ? a : c) << 16 | (a < c ? c : a);
+    uint32_t h, k;
+    uint8_t m[24];
+    float pa[6], pc[6], pm[6];
+    int idx, s;
+    if (b->hn * 2 >= b->hcap) {
+        /* Grown and rehashed. */
+        const uint32_t cap = b->hcap ? b->hcap * 2 : 1024;
+        uint32_t *keys = (uint32_t *)malloc((size_t)cap * 4), *vals = (uint32_t *)malloc((size_t)cap * 4);
+        if (!keys || !vals) {
+            free(keys);
+            free(vals);
+            return -1;
+        }
+        memset(keys, 0xFF, (size_t)cap * 4);
+        for (k = 0; k < b->hcap; ++k)
+            if (b->keys[k] != 0xFFFFFFFFu) {
+                h = (b->keys[k] * 2654435761u) & (cap - 1);
+                while (keys[h] != 0xFFFFFFFFu)
+                    h = (h + 1) & (cap - 1);
+                keys[h] = b->keys[k];
+                vals[h] = b->vals[k];
+            }
+        free(b->keys);
+        free(b->vals);
+        b->keys = keys;
+        b->vals = vals;
+        b->hcap = cap;
+    }
+    h = (key * 2654435761u) & (b->hcap - 1);
+    while (b->keys[h] != 0xFFFFFFFFu) {
+        if (b->keys[h] == key)
+            return (int)b->vals[h];
+        h = (h + 1) & (b->hcap - 1);
+    }
+    memcpy(pa, b->v + (size_t)a * 24, 24);
+    memcpy(pc, b->v + (size_t)c * 24, 24);
+    for (s = 0; s < 6; ++s)
+        pm[s] = (pa[s] + pc[s]) * 0.5f;
+    {
+        /* The colour's bytes halfway. */
+        const uint8_t *ca = (const uint8_t *)&pa[3], *cc = (const uint8_t *)&pc[3];
+        uint8_t *cm = (uint8_t *)&pm[3];
+        for (s = 0; s < 4; ++s)
+            cm[s] = (uint8_t)((ca[s] + cc[s] + 1) / 2);
+    }
+    memcpy(m, pm, 24);
+    idx = sky_add(b, m, rows);
+    if (idx < 0)
+        return -1;
+    b->keys[h] = key;
+    b->vals[h] = (uint32_t)idx;
+    ++b->hn;
+    return idx;
+}
+
+static int sky_emit(SkyBuild *b, uint32_t a, uint32_t c, uint32_t d) {
+    if (!sky_grow((void **)&b->idx, &b->icap, b->ni + 3, 2))
+        return 0;
+    b->idx[b->ni++] = (uint16_t)a;
+    b->idx[b->ni++] = (uint16_t)c;
+    b->idx[b->ni++] = (uint16_t)d;
+    return 1;
+}
+
+/* A submesh's triangles (`verts`, 24 bytes each, colours from `colours` when not NULL; `idx`) cut
+ * as above, seen from the eye through the instance's rows (3 by 4, the eye at 0). Returns 0 when
+ * it would not fit (more than SKY_MAX_VERTICES, or memory). */
+static int sky_tessellate(const uint8_t *verts, uint32_t nverts, const uint16_t *idx, uint32_t nidx,
+                          const uint32_t *colours, const float *rows, SkyBuild *b) {
+    const float cos_max = cosf(SKY_MAX_DEGREES * 3.14159265f / 180.0f);
+    uint32_t *stack = NULL, sn = 0, scap = 0, i;
+    int ok = 1;
+    memset(b, 0, sizeof *b);
+    for (i = 0; i < nverts && ok; ++i) {
+        uint8_t v[24];
+        memcpy(v, verts + (size_t)i * 24, 24);
+        if (colours)
+            memcpy(v + 12, &colours[i], 4);
+        ok = sky_add(b, v, rows) >= 0;
+    }
+    for (i = 0; ok && i + 2 < nidx; i += 3) {
+        if (idx[i] >= nverts || idx[i + 1] >= nverts || idx[i + 2] >= nverts)
+            continue;
+        if (!sky_grow((void **)&stack, &scap, sn + 3, 4)) {
+            ok = 0;
+            break;
+        }
+        stack[sn++] = idx[i];
+        stack[sn++] = idx[i + 1];
+        stack[sn++] = idx[i + 2];
+        while (ok && sn) {
+            uint32_t t[3], m[3];
+            int cut[3], ncut = 0, r, k;
+            sn -= 3;
+            t[0] = stack[sn];
+            t[1] = stack[sn + 1];
+            t[2] = stack[sn + 2];
+            for (k = 0; k < 3; ++k)
+                ncut += cut[k] = sky_long(b, t[k], t[(k + 1) % 3], cos_max);
+            if (ncut == 0) {
+                ok = sky_emit(b, t[0], t[1], t[2]);
+                continue;
+            }
+            /* Turned so the cut edges come first: edge k runs from corner k to k + 1. */
+            for (r = 0; r < 3; ++r) {
+                const int first = ncut == 3 || (ncut == 1 ? cut[0] : cut[0] && cut[1]);
+                uint32_t tt;
+                int tc;
+                if (first)
+                    break;
+                tt = t[0]; t[0] = t[1]; t[1] = t[2]; t[2] = tt;
+                tc = cut[0]; cut[0] = cut[1]; cut[1] = cut[2]; cut[2] = tc;
+            }
+            for (k = 0; k < 3; ++k) {
+                int mi = 0;
+                if (cut[k]) {
+                    mi = sky_middle(b, t[k], t[(k + 1) % 3], rows);
+                    if (mi < 0) {
+                        ok = 0;
+                        break;
+                    }
+                }
+                m[k] = (uint32_t)mi;
+            }
+            if (!ok || !sky_grow((void **)&stack, &scap, sn + 12, 4)) {
+                ok = 0;
+                break;
+            }
+#define PUSH(a, c, d) (stack[sn++] = (a), stack[sn++] = (c), stack[sn++] = (d))
+            if (ncut == 3) {
+                PUSH(t[0], m[0], m[2]);
+                PUSH(m[0], t[1], m[1]);
+                PUSH(m[2], m[1], t[2]);
+                PUSH(m[0], m[1], m[2]);
+            } else if (ncut == 2) {
+                PUSH(m[0], t[1], m[1]);
+                PUSH(t[0], m[0], m[1]);
+                PUSH(t[0], m[1], t[2]);
+            } else {
+                PUSH(t[0], m[0], t[2]);
+                PUSH(m[0], t[1], t[2]);
+            }
+#undef PUSH
+        }
+    }
+    free(stack);
+    free(b->keys);
+    free(b->vals);
+    b->keys = b->vals = NULL;
+    free(b->dir);
+    b->dir = NULL;
+    if (!ok) {
+        free(b->v);
+        free(b->idx);
+        memset(b, 0, sizeof *b);
+    }
+    return ok;
+}
+
 /* A DXT1 (8-byte blocks) or DXT5 (16: alpha, then the colour block) texture decoded to 16 bits a
  * texel, row by row: R5G6B5 for DXT1, A4R4G4B4 for DXT5. */
 static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out) {
@@ -388,6 +637,103 @@ static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out
                         *o = (uint16_t)((r[k] >> 3) << 11 | (g[k] >> 2) << 5 | (b[k] >> 3));
                 }
         }
+}
+
+/* The sky's instances cut finer (sky_tessellate), from the vertices in cached memory. An instance
+ * that does not fit keeps the old way (drawn whole, its dropped triangles clipped). */
+static void sky_build(const uint8_t *staged) {
+    uint32_t i, s, pieces = 0, bytes = 0, at, tris_in = 0, tris_out = 0;
+    SkyBuild *built;
+    g_w.sky_first = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
+    if (!g_w.sky_first)
+        return;
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        g_w.sky_first[i] = ~0u;
+        if (g_w.instances[i].kind == 3 && g_w.instances[i].mesh < g_w.h.meshes.count)
+            pieces += g_w.meshes[g_w.instances[i].mesh].submeshes;
+    }
+    if (!pieces)
+        return;
+    built = (SkyBuild *)calloc(pieces, sizeof(SkyBuild));
+    g_w.sky = (struct SkyPiece *)calloc(pieces, sizeof(struct SkyPiece));
+    if (!built || !g_w.sky) {
+        free(built);
+        free(g_w.sky);
+        g_w.sky = NULL;
+        return;
+    }
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        const XlvMesh *mesh;
+        float rows[12];
+        uint32_t first = g_w.sky_count, colour_at = in->first_colour;
+        int r, k, ok = 1;
+        if (in->kind != 3 || in->mesh >= g_w.h.meshes.count)
+            continue;
+        mesh = &g_w.meshes[in->mesh];
+        for (r = 0; r < 3; ++r)
+            for (k = 0; k < 4; ++k)
+                rows[r * 4 + k] = in->matrix[k * 4 + r];
+        for (s = 0; s < mesh->submeshes && ok; ++s) {
+            const uint32_t si = mesh->first_submesh + s;
+            const XlvSubmesh *sub = &g_w.submeshes[si];
+            const uint32_t *colours = NULL;
+            if (in->first_colour != 0xFFFFFFFFu) {
+                if (colour_at + sub->vertices <= g_w.h.colours.count)
+                    colours = (const uint32_t *)g_w.colour_mem + colour_at;
+                colour_at += sub->vertices;
+            }
+            ok = sub->first_vertex + sub->vertices <= g_w.h.vertices.count
+                 && sub->first_index + sub->indices <= g_w.h.indices.count
+                 && sky_tessellate(staged + (size_t)sub->first_vertex * 24, sub->vertices,
+                                   g_w.indices + sub->first_index, sub->indices, colours, rows,
+                                   &built[g_w.sky_count]);
+            if (ok) {
+                g_w.sky[g_w.sky_count].sub = si;
+                ++g_w.sky_count;
+            }
+        }
+        if (!ok) {
+            /* Not this one: what was cut of it let go. */
+            while (g_w.sky_count > first) {
+                --g_w.sky_count;
+                free(built[g_w.sky_count].v);
+                free(built[g_w.sky_count].idx);
+                memset(&built[g_w.sky_count], 0, sizeof(SkyBuild));
+            }
+            continue;
+        }
+        g_w.sky_first[i] = first;
+        for (s = 0; s < mesh->submeshes; ++s)
+            tris_in += g_w.submeshes[mesh->first_submesh + s].indices / 3;
+    }
+    for (i = 0; i < g_w.sky_count; ++i)
+        bytes += (built[i].n * 24 + 15) & ~15u;
+    g_w.sky_mem = bytes ? XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE) : NULL;
+    if (!g_w.sky_mem) {
+        for (i = 0; i < g_w.h.instances.count; ++i)
+            g_w.sky_first[i] = ~0u;
+        for (i = 0; i < g_w.sky_count; ++i) {
+            free(built[i].v);
+            free(built[i].idx);
+        }
+        g_w.sky_count = 0;
+        free(built);
+        return;
+    }
+    for (i = 0, at = 0; i < g_w.sky_count; ++i) {
+        struct SkyPiece *p = &g_w.sky[i];
+        memcpy((uint8_t *)g_w.sky_mem + at, built[i].v, (size_t)built[i].n * 24);
+        XGSetVertexBufferHeader(built[i].n * 24, 0, 0, 0, &p->stream, at);
+        D3DResource_Register((D3DResource *)&p->stream, g_w.sky_mem);
+        p->indices = built[i].idx;
+        p->count = built[i].ni;
+        tris_out += built[i].ni / 3;
+        free(built[i].v);
+        at += (built[i].n * 24 + 15) & ~15u;
+    }
+    free(built);
+    log_line("world: the sky's %d triangles cut into %d (%d KB)", (int)tris_in, (int)tris_out, (int)(bytes / 1024));
 }
 
 static int load(int number) {
@@ -590,6 +936,7 @@ static int load(int number) {
         if (g_w.class_vertices[i])
             memcpy(g_w.class_vertices[i], staged + (size_t)first * 24, (size_t)count * 24);
     }
+    sky_build(staged);
     free(staged);
 
     /* A stream per submesh: its vertices. */
@@ -1566,6 +1913,25 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             if (own_colours != current_decl) {
                 D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
                 current_decl = own_colours;
+            }
+            if (sky && g_w.sky_first && g_w.sky_first[ii] != ~0u) {
+                /* Cut finer at load: nothing on screen is dropped, so nothing to clip. */
+                uint32_t p;
+                if (current_decl != 0) {
+                    D3DDevice_SetVertexShader(g_shader_own);
+                    current_decl = 0;
+                }
+                shader_matrix(in->matrix, c->eye);
+                for (p = 0; p < mesh->submeshes; ++p) {
+                    const struct SkyPiece *piece = &g_w.sky[g_w.sky_first[ii] + p];
+                    D3DDevice_SetStreamSource(0, (D3DVertexBuffer *)&piece->stream, 24);
+                    if (p)
+                        D3DDevice_FlushVertexCache(); /* the last piece's vertices, by index */
+                    submesh_state(&g_w.submeshes[piece->sub], 1);
+                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, piece->count, piece->indices);
+                    ++g_draws;
+                }
+                continue;
             }
             shader_matrix(in->matrix, sky ? c->eye : NULL);
             draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
