@@ -33,9 +33,14 @@ Free* g_lists[kLast + 1];
 int g_counts[kLast + 1];
 volatile long g_lock;
 
+// Sleep(1), not Sleep(0): Sleep(0) gives way only to threads of the same priority or higher, so a
+// game thread waiting on a lock the picture's thread (below normal) held spun for ever, the
+// picture's thread never ran again to let it go, and the whole Xbox froze (boot58-60: a level
+// loading while the game allocated, the picture's thread writing a log line).
 void lock() {
+    int spins = 0;
     while (__sync_lock_test_and_set(&g_lock, 1) != 0) {
-        Sleep(0);
+        Sleep(++spins < 4 ? 0 : 1);
     }
 }
 

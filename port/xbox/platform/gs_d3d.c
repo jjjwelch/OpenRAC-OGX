@@ -66,7 +66,7 @@ static void box_init(void) {
         InterlockedExchange((LONG *)&g_box_ready, 1);
     }
     while (g_box_ready != 1)
-        Sleep(0);
+        Sleep(1); /* not 0: that gives way only to equal or higher priority (new_cache.cpp) */
 }
 
 static int grow(void **p, uint32_t *cap, uint32_t need, size_t item) {
