@@ -174,8 +174,26 @@ static int next_packet(XmvMovie *m) {
     }
     p += 4 * m->tracks;
     if (extra && video_size >= 4) {
-        if (m->first)
-            memcpy(m->extradata, m->packet + p, 4);
+        if (m->first) {
+            uint32_t ext = rl32(m->packet + p);
+            /* XMV keeps the WMV8 settings as a little-endian dword, flags in bits 0-8. The first
+             * batch of converted movies (pss_to_xmv.py before the fix) kept ffmpeg's standard
+             * layout instead (5 bits frame rate, 11 bits bit rate, the flags, read from the top),
+             * which always sets bits above 8: those are converted here. */
+            if (ext & ~0x1FFu) {
+                uint32_t be = ((uint32_t)m->packet[p] << 24) | ((uint32_t)m->packet[p + 1] << 16)
+                              | ((uint32_t)m->packet[p + 2] << 8) | m->packet[p + 3];
+                uint32_t k, out = 0;
+                for (k = 0; k < 6; ++k)
+                    out |= ((be >> (31 - 16 - k)) & 1u) << k;
+                out |= ((be >> (31 - 24)) & 7u) << 6;
+                ext = out;
+            }
+            m->extradata[0] = (uint8_t)ext;
+            m->extradata[1] = (uint8_t)(ext >> 8);
+            m->extradata[2] = (uint8_t)(ext >> 16);
+            m->extradata[3] = (uint8_t)(ext >> 24);
+        }
         p += 4;
         video_size -= 4;
     }
