@@ -205,6 +205,17 @@ static void unload(void) {
     g_w.number = -1;
 }
 
+/* Lets the loaded level go once frames have stopped drawing a world for a while (the title's
+ * scene through the intro movies): its memory is back before the next level asks for it. Render
+ * thread only. */
+void openrac_xbox_world_idle(void) {
+    if (g_w.number < 0 && !g_w.textures)
+        return;
+    log_line("world: level %d let go (no world drawn for a while)", g_w.number, 0, 0);
+    unload();
+    g_w.failed = 0;
+}
+
 static int read_at(HANDLE f, uint32_t offset, void *to, uint32_t bytes) {
     DWORD got = 0;
     if (SetFilePointer(f, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
@@ -1303,10 +1314,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (!c || !c->valid || c->level < 0)
         return;
     if (g_w.number != c->level) {
-        if (g_w.failed == c->level + 1)
+        /* A level that would not load is tried again every 3 s (memory may have come back),
+         * not given up on: that left the screen black for good. */
+        static DWORD failed_at;
+        if (g_w.failed == c->level + 1 && GetTickCount() - failed_at < 3000)
             return;
         if (!load(c->level)) {
             g_w.failed = c->level + 1;
+            failed_at = GetTickCount();
             return;
         }
         g_w.failed = 0;

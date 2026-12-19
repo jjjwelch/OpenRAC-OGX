@@ -526,6 +526,14 @@ int openrac_xbox_gs_render(void *device) {
     D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
     D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
 
+    {
+        /* About 1.5 s of frames with no world (the intro movies): the level's memory goes back. */
+        static uint32_t without_world;
+        if (g_now.world.world_at >= 0)
+            without_world = 0;
+        else if (++without_world == 90)
+            openrac_xbox_world_idle();
+    }
     for (i = 0; i <= g_now.nd; ++i) {
         const openrac_gs_draw *d;
         /* The world, where the frame's draws put it (after its clear). */
