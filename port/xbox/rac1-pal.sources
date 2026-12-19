@@ -247,3 +247,5 @@ xbox/third_party/libxmv/decoder/backend.c
 xbox/third_party/libxmv/decoder/bits.c
 xbox/third_party/libxmv/decoder/huffman.c
 xbox/third_party/libxmv/decoder/tables.c
+xbox/platform/audio_xbox.c
+xbox/platform/music_xbox.c

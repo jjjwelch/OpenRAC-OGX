@@ -11,3 +11,15 @@ decoder warns about), Xbox ADPCM sound at 48 kHz stereo, fixed 128 KB packets li
 
 Files are named by the movie lump (lumps/global/mpeg/NNN.bin; sectors.tsv maps a disc sector to it)
 and go in D:\data\xbox\movies\. They are the game's data: never commit them.
+
+## Music
+
+    g++ -m32 ... vag_pcm.cpp (port/assets/sound and its libraries)
+    python3 music_to_xbox.py <iso_data/rac1> music/
+
+Each VAG stream the sector map names (lumps/**/music/NNN.bin) becomes music/<first sector>.xad:
+'XADP', rate, channels, frames (u32 LE), then Xbox ADPCM blocks. They go in D:\data\xbox\music\.
+
+Xbox ADPCM is 64 samples a 36-byte block (the header sample and 63 nibbles; the last nibble is not
+played: RXDK libdsound imaadpcm.cpp). xbox_adpcm.c wrote 65 before the fix, which ran the sound
+1.5% fast against the picture.

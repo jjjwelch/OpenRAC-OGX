@@ -1,6 +1,9 @@
-/* Raw 16-bit interleaved PCM to Xbox ADPCM (IMA ADPCM, 65 samples a channel a block: a 4-byte
+/* Raw 16-bit interleaved PCM to Xbox ADPCM (IMA ADPCM, 64 samples a channel a block: a 4-byte
  * header a channel - the first sample, the step index, a zero - then 32 bytes a channel, in 4-byte
- * runs of 8 samples a channel, low nibble first). The block is 36 bytes a channel.
+ * runs of 8 nibbles a channel, low nibble first, of which the first 63 are the block's other samples:
+ * the Xbox decodes 64 samples a block, header sample included, and skips the last nibble (RXDK
+ * libdsound imaadpcm.cpp DecodeM16, format.h XBOX_ADPCM_SAMPLES_PER_BLOCK). The block is 36 bytes a
+ * channel.
  *
  *     xbox_adpcm channels in.raw out.adpcm
  */
@@ -52,10 +55,10 @@ int main(int argc, char **argv) {
     fseek(in, 0, SEEK_END);
     n = ftell(in) / 2 / ch;
     fseek(in, 0, SEEK_SET);
-    pcm = calloc((size_t)(n + 65) * ch, 2);
+    pcm = calloc((size_t)(n + 128) * ch, 2);
     if (fread(pcm, 2, (size_t)n * ch, in) != (size_t)n * ch) return 1;
     memset(st, 0, sizeof st);
-    for (long at = 0; at < n; at += 65) {
+    for (long at = 0; at < n; at += 64) {
         uint8_t block[36 * 8];
         for (c = 0; c < ch; ++c) {
             int16_t first = pcm[at * ch + c];
@@ -73,7 +76,8 @@ int main(int argc, char **argv) {
                 for (j = 0; j < 8; j += 2) {
                     long s0 = at + 1 + k * 8 + j;
                     int lo = encode(&st[c], pcm[s0 * ch + c]);
-                    int hi = encode(&st[c], pcm[(s0 + 1) * ch + c]);
+                    /* The 64th nibble is not played: left 0, the state not moved by it. */
+                    int hi = (k == 7 && j == 6) ? 0 : encode(&st[c], pcm[(s0 + 1) * ch + c]);
                     o[j / 2] = (uint8_t)(lo | (hi << 4));
                 }
             }

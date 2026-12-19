@@ -19,6 +19,7 @@
 #include <new>
 
 #include "common/log.h"
+#include "openrac/xbox_audio.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_storage.h"
 #include "openrac/xbox_sys.h"
@@ -65,6 +66,7 @@ int main() {
                   save_game ? "" : " (no save game could be made)");
     openrac_xbox_console_line(where, std::strlen(where));
     openrac_xbox_sampler_start();
+    openrac_xbox_audio_start();  // the sound: the engine's mix and the music voices (audio_xbox.c)
     const int status = openrac_xbox_guarded_main(openrac_main, argc, argv);
 
     char line[64];

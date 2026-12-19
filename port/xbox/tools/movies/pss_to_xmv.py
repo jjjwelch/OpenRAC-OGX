@@ -22,8 +22,8 @@ HEADER = 36 + 12              # the file header with one audio track
 WAVE_FORMAT_XBOX_ADPCM = 0x0069
 RATE = 48000                  # pss_audio's output
 CHANNELS = 2
-BLOCK = 36 * CHANNELS         # bytes of an ADPCM block (65 samples a channel)
-SAMPLES_PER_BLOCK = 65
+BLOCK = 36 * CHANNELS         # bytes of an ADPCM block (64 samples a channel)
+SAMPLES_PER_BLOCK = 64
 
 
 def run(cmd):

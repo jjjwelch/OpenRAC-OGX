@@ -1,0 +1,220 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 the OpenRAC contributors
+ *
+ * The Xbox's music: the game's VAG streams converted to Xbox ADPCM (xbox/tools/movies/
+ * music_to_xbox.py, D:\data\xbox\music\<sector>.xad), each played on a hardware voice of its own
+ * (a DirectSound stream the MCPX decodes) and read from its file a packet at a time. The sound
+ * engine keeps the streams' books as before (queue, loops, position, volume, pause:
+ * game/common/lib/sound_engine.cpp) and says each mix which tracks should be heard and how; the
+ * voices follow (openrac_xbox_music_want between _begin and _end, on the sound engine's thread).
+ */
+#include <xtl.h>
+#include <dsound.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "openrac/xbox_audio.h"
+
+#ifndef WAVE_FORMAT_XBOX_ADPCM
+#define WAVE_FORMAT_XBOX_ADPCM 0x0069
+#endif
+
+#define VOICES 4
+#define SLOTS 4
+#define SLOT_BYTES (36 * 512) /* 512 blocks: 32768 samples, about 0.75 s at 44.1 kHz */
+
+typedef struct {
+    const void *stream, *track; /* whose: the engine's stream and part */
+    uint32_t sector;
+    HANDLE file;
+    uint32_t data_blocks, next_block;
+    int loop, paused, seen, ended;
+    LONG volume;
+    LPDIRECTSOUNDSTREAM ds;
+    XBOXADPCMWAVEFORMAT wfx;
+    uint8_t *slot_data[SLOTS];
+    DWORD slot_status[SLOTS];
+} Voice;
+
+static Voice g_voices[VOICES];
+
+int openrac_xbox_music_file(uint32_t sector, uint32_t *rate, uint32_t *frames) {
+    char path[64];
+    uint8_t head[16];
+    DWORD got = 0;
+    HANDLE f;
+    _snprintf(path, sizeof path, "D:\\data\\xbox\\music\\%lu.xad", (unsigned long)sector);
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!ReadFile(f, head, 16, &got, NULL) || got != 16 || memcmp(head, "XADP", 4) != 0) {
+        CloseHandle(f);
+        return 0;
+    }
+    CloseHandle(f);
+    *rate = (uint32_t)head[4] | ((uint32_t)head[5] << 8) | ((uint32_t)head[6] << 16) | ((uint32_t)head[7] << 24);
+    *frames = (uint32_t)head[12] | ((uint32_t)head[13] << 8) | ((uint32_t)head[14] << 16) | ((uint32_t)head[15] << 24);
+    return *rate != 0;
+}
+
+static void voice_stop(Voice *v) {
+    int i;
+    if (v->ds) {
+        IDirectSoundStream_Flush(v->ds);
+        DirectSoundDoWork();
+        IDirectSoundStream_Release(v->ds);
+    }
+    if (v->file && v->file != INVALID_HANDLE_VALUE)
+        CloseHandle(v->file);
+    for (i = 0; i < SLOTS; ++i)
+        free(v->slot_data[i]);
+    memset(v, 0, sizeof *v);
+}
+
+/* Keeps the voice's packets full from its file (from the start again when it loops). */
+static void voice_pump(Voice *v) {
+    int i;
+    if (!v->ds || v->ended)
+        return;
+    for (i = 0; i < SLOTS; ++i) {
+        XMEDIAPACKET xmp;
+        DWORD want, got = 0;
+        if (v->slot_data[i] && v->slot_status[i] == XMEDIAPACKET_STATUS_PENDING)
+            continue;
+        if (v->next_block >= v->data_blocks) {
+            if (!v->loop) {
+                v->ended = 1;
+                return;
+            }
+            v->next_block = 0;
+        }
+        if (!v->slot_data[i] && !(v->slot_data[i] = (uint8_t *)malloc(SLOT_BYTES)))
+            return;
+        want = (v->data_blocks - v->next_block) * 36;
+        if (want > SLOT_BYTES)
+            want = SLOT_BYTES;
+        if (SetFilePointer(v->file, (LONG)(16 + v->next_block * 36), NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER
+            || !ReadFile(v->file, v->slot_data[i], want, &got, NULL) || got < 36) {
+            v->ended = 1;
+            return;
+        }
+        got -= got % 36;
+        v->next_block += got / 36;
+        memset(&xmp, 0, sizeof xmp);
+        xmp.pvBuffer = v->slot_data[i];
+        xmp.dwMaxSize = got;
+        xmp.pdwStatus = &v->slot_status[i];
+        v->slot_status[i] = XMEDIAPACKET_STATUS_PENDING;
+        if (FAILED(IDirectSoundStream_Process(v->ds, &xmp, NULL))) {
+            v->slot_status[i] = 0;
+            return;
+        }
+    }
+}
+
+static int voice_start(Voice *v, const void *stream, const void *track, uint32_t sector, double position, int loop) {
+    char path[64];
+    uint8_t head[16];
+    DWORD got = 0;
+    DSSTREAMDESC desc;
+    uint32_t rate, frames;
+    memset(v, 0, sizeof *v);
+    _snprintf(path, sizeof path, "D:\\data\\xbox\\music\\%lu.xad", (unsigned long)sector);
+    v->file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (v->file == INVALID_HANDLE_VALUE)
+        return 0;
+    if (!ReadFile(v->file, head, 16, &got, NULL) || got != 16 || memcmp(head, "XADP", 4) != 0) {
+        CloseHandle(v->file);
+        v->file = NULL;
+        return 0;
+    }
+    rate = (uint32_t)head[4] | ((uint32_t)head[5] << 8) | ((uint32_t)head[6] << 16) | ((uint32_t)head[7] << 24);
+    frames = (uint32_t)head[12] | ((uint32_t)head[13] << 8) | ((uint32_t)head[14] << 16) | ((uint32_t)head[15] << 24);
+    v->data_blocks = (GetFileSize(v->file, NULL) - 16) / 36;
+    v->next_block = position > 0 ? (uint32_t)(position / 64.0) : 0;
+    if (v->next_block >= v->data_blocks)
+        v->next_block = 0;
+    (void)frames;
+    memset(&v->wfx, 0, sizeof v->wfx);
+    v->wfx.wfx.wFormatTag = WAVE_FORMAT_XBOX_ADPCM;
+    v->wfx.wfx.nChannels = 1;
+    v->wfx.wfx.nSamplesPerSec = rate;
+    v->wfx.wfx.wBitsPerSample = 4;
+    v->wfx.wfx.nBlockAlign = 36;
+    v->wfx.wfx.nAvgBytesPerSec = rate / 64 * 36;
+    v->wfx.wfx.cbSize = sizeof v->wfx - sizeof v->wfx.wfx;
+    v->wfx.wSamplesPerBlock = 64;
+    memset(&desc, 0, sizeof desc);
+    desc.dwMaxAttachedPackets = SLOTS;
+    desc.lpwfxFormat = (LPWAVEFORMATEX)&v->wfx;
+    if (FAILED(DirectSoundCreateStream(&desc, &v->ds))) {
+        v->ds = NULL;
+        voice_stop(v);
+        return 0;
+    }
+    v->stream = stream;
+    v->track = track;
+    v->sector = sector;
+    v->loop = loop;
+    v->volume = 1; /* not yet set */
+    voice_pump(v);
+    return 1;
+}
+
+void openrac_xbox_music_begin(void) {
+    int i;
+    for (i = 0; i < VOICES; ++i)
+        g_voices[i].seen = 0;
+}
+
+void openrac_xbox_music_want(const void *stream, const void *track, uint32_t sector, double position, int loop,
+                             double gain, int paused) {
+    int i, free_at = -1;
+    Voice *v = NULL;
+    LONG volume;
+    for (i = 0; i < VOICES; ++i) {
+        if (g_voices[i].ds && g_voices[i].stream == stream && g_voices[i].track == track) {
+            v = &g_voices[i];
+            break;
+        }
+        if (!g_voices[i].ds && free_at < 0)
+            free_at = i;
+    }
+    if (!v) {
+        if (free_at < 0 || !voice_start(&g_voices[free_at], stream, track, sector, position, loop))
+            return;
+        v = &g_voices[free_at];
+    }
+    v->seen = 1;
+    v->loop = loop;
+    /* The engine's linear gain (1 full) in hundredths of a decibel. */
+    volume = gain <= 0.00001 ? DSBVOLUME_MIN : (LONG)(2000.0 * log10(gain));
+    if (volume < DSBVOLUME_MIN)
+        volume = DSBVOLUME_MIN;
+    if (volume > 0)
+        volume = 0;
+    if (volume != v->volume) {
+        IDirectSoundStream_SetVolume(v->ds, volume);
+        v->volume = volume;
+    }
+    if (paused != v->paused) {
+        IDirectSoundStream_Pause(v->ds, paused ? DSSTREAMPAUSE_PAUSE : DSSTREAMPAUSE_RESUME);
+        v->paused = paused;
+    }
+}
+
+void openrac_xbox_music_end(void) {
+    int i;
+    for (i = 0; i < VOICES; ++i) {
+        if (!g_voices[i].ds)
+            continue;
+        if (!g_voices[i].seen)
+            voice_stop(&g_voices[i]);
+        else
+            voice_pump(&g_voices[i]);
+    }
+    DirectSoundDoWork();
+}

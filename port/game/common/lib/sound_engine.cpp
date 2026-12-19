@@ -5,6 +5,9 @@
 // behind a lock, since the audio output renders on its own thread.
 
 #include "openrac/sound_engine.h"
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_audio.h"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -239,9 +242,14 @@ struct Track {
     std::filesystem::path replacement;  // a pack's WAV file to play instead; empty for its own
     bool ready = false;                 // True once the samples are all decoded.
     bool failed = false;                // True when the track could not be read.
+    // The Xbox: played on a hardware voice from D:\data\xbox\music\<sector>.xad (music_xbox.c),
+    // nothing decoded here; the books (position, queue, loops) are kept as for any track.
+    std::uint32_t hardware_sector = 0;
 
     // Returns the track's length in frames of `channels` samples.
-    std::size_t frames() const { return samples.size() / static_cast<std::size_t>(channels); }
+    std::size_t frames() const {
+        return hardware_sector != 0 ? length : samples.size() / static_cast<std::size_t>(channels);
+    }
 };
 
 // One track in a stream's queue: the track, its left channel when apart, and whether it loops.
@@ -484,6 +492,19 @@ void mix_streams(std::span<float> out) {
             const auto channels = static_cast<std::size_t>(t.channels);
             const double step = static_cast<double>(t.rate) / audio::kOutputRate;
 
+#if defined(OPENRAC_XBOX)
+            // A hardware track (the Xbox's music): its voice makes the sound; only the books move.
+            if (t.hardware_sector != 0) {
+                const double left_frames = (static_cast<double>(n) - s.position) / step;
+                const std::size_t want = frames - f;
+                const std::size_t take = left_frames >= static_cast<double>(want)
+                                             ? want
+                                             : static_cast<std::size_t>(std::ceil(std::max(0.0, left_frames)));
+                s.position += step * static_cast<double>(take);
+                s.mixed += take;
+                f += take;
+            } else
+#endif
             // Ends at the buffer's end or the part's.
             for (; f < frames; ++f) {
                 auto i = static_cast<std::size_t>(s.position);
@@ -542,6 +563,27 @@ void mix_streams(std::span<float> out) {
         // An ended stream is erased; the rest stay for the next buffer.
         it = s.parts.empty() ? g_streams.erase(it) : it + 1;
     }
+#if defined(OPENRAC_XBOX)
+    // The hardware voices follow the books: each stream's front track if it is one of the Xbox's
+    // music files, at its gain as mixed above (the group's eased gain at the buffer's end), paused
+    // while the stream is or while the music is held.
+    openrac_xbox_music_begin();
+    for (const auto& sp : g_streams) {
+        const Stream& st = *sp;
+        if (st.parts.empty() || st.parts.front().track->hardware_sector == 0) {
+            continue;
+        }
+        const Track& t = *st.parts.front().track;
+        const double master =
+            static_cast<double>(g_master[static_cast<std::size_t>(st.group)]) / audio::kFullVolume;
+        const double gain = static_cast<double>(st.volume) / audio::kFullVolume * master * master
+                            * gain_to[static_cast<std::size_t>(st.group)];
+        const bool loops = st.parts.front().loop && st.parts.size() == 1;
+        openrac_xbox_music_want(&st, &t, t.hardware_sector, st.position, loops ? 1 : 0, gain,
+                                (st.paused || (g_music_held && st.group == 1)) ? 1 : 0);
+    }
+    openrac_xbox_music_end();
+#endif
 }
 
 // ---- The mix's levels (OPENRAC_AUDIO_STATS) ----
@@ -1259,6 +1301,22 @@ void start_reading(std::uint32_t sector, const std::shared_ptr<Track>& track) {
 std::shared_ptr<Track> new_track(std::uint32_t sector) {
     auto track = std::make_shared<Track>();
 
+#if defined(OPENRAC_XBOX)
+    // The Xbox plays its music converted (music_to_xbox.py) on a hardware voice: nothing to read
+    // or decode, and none of the 10 MB a song took decoded whole.
+    {
+        std::uint32_t rate = 0, frames = 0;
+        if (openrac_xbox_music_file(sector, &rate, &frames)) {
+            track->hardware_sector = sector;
+            track->rate = rate;
+            track->length = frames;
+            track->channels = 1;
+            track->ready = true;
+            return track;
+        }
+    }
+#endif
+
     // Without the disc's files the track keeps no length, and its read fails later.
     if (openrac_disc_available()) {
         std::uint32_t size = 0;
@@ -1338,7 +1396,9 @@ uint32_t openrac_stream_play_stereo(
         stream->parts.push_back({track, left, (flags & 4) != 0});
         stream->handles.push_back(handle);
     }
-    start_reading(sector, track);
+    if (track->hardware_sector == 0) {
+        start_reading(sector, track);
+    }
 
     // Stereo in two files: the left one is read too.
     if (left != nullptr) {

@@ -73,6 +73,8 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "xbox/platform/gs_d3d.c": ["-D_WIN32=1"],
          "xbox/platform/world_d3d.c": ["-D_WIN32=1"],
          "xbox/platform/xmv_movie.c": ["-D_WIN32=1"],
+         "xbox/platform/audio_xbox.c": ["-D_WIN32=1"],
+         "xbox/platform/music_xbox.c": ["-D_WIN32=1"],
          # The library's memory functions, replaced: their loops must stay loops.
          "xbox/platform/fastmem.c": ["-fno-builtin"]}
 
