@@ -2,6 +2,9 @@
 // Copyright (c) 2026 the OpenRAC contributors
 
 #include "audio/mixer.h"
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_audio.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -56,6 +59,16 @@ PcmData decode_sample(std::span<const std::uint8_t> adpcm, std::size_t offset) {
 
         out->looped = extent.looped;
         out->loop_start = extent.loop_start.value_or(0) * assets::kAdpcmFrameSamples;
+#if defined(OPENRAC_XBOX)
+        // Encoded again for the Xbox's sound chip; the decoded frames go (some 6 MB a level).
+        out->length = out->frames.size();
+        if (!out->frames.empty()
+            && openrac_xbox_sfx_encode(out->frames.data(), static_cast<std::uint32_t>(out->frames.size()),
+                                       static_cast<std::uint32_t>(out->loop_start), out->looped ? 1 : 0,
+                                       &out->xbox, &out->xbox_bytes, &out->xbox_loop_start, &out->xbox_loop_bytes)) {
+            std::vector<std::int16_t>().swap(out->frames);
+        }
+#endif
         return out;
     } catch (const assets::AssetError&) {
         return nullptr;
@@ -192,6 +205,12 @@ void Envelope::run() {
 
 // ---- A voice ----
 
+#if defined(OPENRAC_XBOX)
+PcmSample::~PcmSample() {
+    openrac_xbox_sfx_free(xbox);
+}
+#endif
+
 void Voice::key_on(PcmData sample, float speed, const EnvelopeShape& shape) {
     m_sample = std::move(sample);
     m_position = 0.0;
@@ -201,10 +220,75 @@ void Voice::key_on(PcmData sample, float speed, const EnvelopeShape& shape) {
     m_envelope.attack(shape);
 
     // Nothing to play: the voice ends at once.
+#if defined(OPENRAC_XBOX)
+    if (!m_sample || m_sample->length == 0) {
+#else
     if (!m_sample || m_sample->frames.empty()) {
+#endif
         m_envelope.stop();
     }
 }
+
+#if defined(OPENRAC_XBOX)
+void Voice::advance(std::size_t frames) {
+    // Stopped, or paused (speed 0: the envelope held as well), nothing moves.
+    if (m_envelope.phase() == EnvelopePhase::Stopped || m_speed == 0.0f || !m_sample) {
+        return;
+    }
+    for (std::size_t k = 0; k < frames && m_envelope.phase() != EnvelopePhase::Stopped; ++k) {
+        m_envelope.run();
+    }
+    m_position += static_cast<double>(m_speed) * static_cast<double>(frames);
+    const auto n = static_cast<double>(m_sample->length);
+    if (m_position >= n) {
+        // As run(): a loop wraps, a sample that does not loop ends the voice.
+        if (m_sample->looped) {
+            const auto start = static_cast<double>(m_sample->loop_start);
+            const double span = std::max(n - start, 1.0);
+            m_position = start + std::fmod(m_position - n, span);
+        } else {
+            m_envelope.stop();
+        }
+    }
+}
+
+void Voice::sync_hardware(int slot) {
+    const bool want = active() && m_sample && m_sample->xbox != nullptr;
+    if (!want) {
+        if (m_hw_on) {
+            openrac_xbox_sfx_stop(slot);
+            m_hw_on = false;
+        }
+        return;
+    }
+    // Not-a-number from upstream (boot70's level mix was all NaN) is silence, not a fault.
+    auto clean = [](float v) { return std::isfinite(v) && v > 0.0f ? v : 0.0f; };
+    const float level = clean(m_envelope.level());
+    const float left = clean(m_gain[0]) * level, right = clean(m_gain[1]) * level;
+    const float speed = std::isfinite(m_speed) ? m_speed : 0.0f;
+    if (!m_hw_on || m_hw_generation != m_generation) {
+        openrac_xbox_sfx_play(slot, m_sample->xbox, m_sample->xbox_bytes, m_sample->xbox_loop_start,
+                              m_sample->xbox_loop_bytes, m_sample->looped ? 1 : 0, speed, left, right);
+        m_hw_on = true;
+        m_hw_generation = m_generation;
+    } else {
+        openrac_xbox_sfx_set(slot, speed, left, right);
+    }
+}
+
+void Mixer::advance(std::size_t frames) {
+    for (Voice& v : m_voices) {
+        v.advance(frames);
+    }
+}
+
+void Mixer::sync_hardware() {
+    for (std::size_t i = 0; i < m_voices.size(); ++i) {
+        m_voices[i].sync_hardware(static_cast<int>(i));
+    }
+    openrac_xbox_sfx_commit();
+}
+#endif
 
 void Voice::set_speed(float speed) {
     m_speed = std::clamp(speed, 0.0f, kMaxSpeed);

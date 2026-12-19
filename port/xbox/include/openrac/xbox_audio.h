@@ -17,6 +17,19 @@ void openrac_xbox_music_begin(void);
 void openrac_xbox_music_want(const void *stream, const void *track, uint32_t sector, double position, int loop,
                              double gain, int paused);
 void openrac_xbox_music_end(void);
+
+/* Sound effects on hardware voices (sfx_xbox.c). A tone's decoded 16-bit sample as Xbox ADPCM in
+ * physical memory (loops moved onto whole blocks): 1 and the data, or 0. */
+int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_start, int looped, void **data,
+                            uint32_t *bytes, uint32_t *loop_start_bytes, uint32_t *loop_bytes);
+void openrac_xbox_sfx_free(void *data);
+/* Voice `slot` (one per mixer voice): start a sample, change its speed (1 = 48 kHz) and left/right
+ * gain, stop it; _commit once a mix hands the changes to the chip. */
+void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t loop_start_bytes, uint32_t loop_bytes,
+                           int looped, float speed, float left, float right);
+void openrac_xbox_sfx_set(int slot, float speed, float left, float right);
+void openrac_xbox_sfx_stop(int slot);
+void openrac_xbox_sfx_commit(void);
 #ifdef __cplusplus
 }
 #endif

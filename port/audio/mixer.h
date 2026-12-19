@@ -41,6 +41,17 @@ struct PcmSample {
     std::vector<std::int16_t> frames;
     std::size_t loop_start = 0;  // The frame a loop goes back to.
     bool looped = false;         // True when the sample loops.
+#if defined(OPENRAC_XBOX)
+    // The Xbox plays its tones on hardware voices (xbox/platform/sfx_xbox.c): the sample again as
+    // Xbox ADPCM in physical memory, and its length, the decoded frames let go once encoded.
+    std::size_t length = 0;
+    void* xbox = nullptr;
+    std::uint32_t xbox_bytes = 0, xbox_loop_start = 0, xbox_loop_bytes = 0;
+    PcmSample() = default;
+    PcmSample(const PcmSample&) = delete;
+    PcmSample& operator=(const PcmSample&) = delete;
+    ~PcmSample();
+#endif
 };
 
 // A decoded sample, shared by the tones that play it; null for none.
@@ -147,6 +158,12 @@ public:
 
     // Bumped at every key on, so an owner can tell a reused voice from its own.
     std::uint32_t generation() const { return m_generation; }
+#if defined(OPENRAC_XBOX)
+    // The Xbox: `frames` output frames of the books (envelope, position, the end) without a sample
+    // mixed, then the hardware voice `slot` set from them.
+    void advance(std::size_t frames);
+    void sync_hardware(int slot);
+#endif
 
     // Returns the voice's envelope.
     const Envelope& envelope() const { return m_envelope; }
@@ -169,6 +186,10 @@ private:
     std::array<float, 2> m_gain{};   // Left and right gain, 0..1.
     bool m_reverb = false;           // True when the voice feeds the reverb's send.
     std::uint32_t m_generation = 0;  // The count of key ons.
+#if defined(OPENRAC_XBOX)
+    std::uint32_t m_hw_generation = 0;  // The key on the hardware voice plays.
+    bool m_hw_on = false;               // True while the hardware voice plays.
+#endif
 };
 
 // The voices and the reverb their sends go through, summed in float.
@@ -194,6 +215,11 @@ public:
 
     // Returns how many voices are sounding.
     std::size_t active_voices() const;
+#if defined(OPENRAC_XBOX)
+    // The Xbox: every voice's books moved on `frames` frames; then the hardware voices set.
+    void advance(std::size_t frames);
+    void sync_hardware();
+#endif
 
 private:
     std::vector<Voice> m_voices;  // The voices, a fixed count.
