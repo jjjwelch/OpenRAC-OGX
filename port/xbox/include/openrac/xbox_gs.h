@@ -82,6 +82,9 @@ void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *
 void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *argb);
 /* How many frames the picture has drawn: a producer can wait for its frame to be taken. */
 uint32_t openrac_xbox_gs_drawn(void);
+/* Whether the last frame submitted is still waiting for the picture to take it: a new one would
+ * only replace it, so the producer can skip the work of making one. */
+int openrac_xbox_gs_waiting(void);
 /* The game thread: a texture no frame uses any more. */
 void openrac_xbox_gs_evict(uint32_t id);
 /* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */

@@ -131,6 +131,10 @@ void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *a
     queue_upload(id, width, height, argb, 1);
 }
 
+int openrac_xbox_gs_waiting(void) {
+    return *(volatile int *)&g_next_fresh;
+}
+
 uint32_t openrac_xbox_gs_drawn(void) {
     return (uint32_t)g_drawn;
 }

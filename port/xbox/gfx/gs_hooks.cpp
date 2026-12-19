@@ -127,7 +127,7 @@ void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector
     }
 }
 
-void hand_over(State& s) {
+void hand_over(State& s, bool submit) {
     // The textures this frame draws with that the render thread has not got in this version.
     for (std::uint32_t id : s.translator.take_evicted()) {
         s.sent.erase(id);
@@ -184,6 +184,9 @@ void hand_over(State& s) {
     g_targets.resize(s.frame.targets.size());
     for (std::size_t i = 0; i < s.frame.targets.size(); ++i) {
         g_targets[i] = {s.frame.targets[i].fbp, s.frame.targets[i].width, s.frame.targets[i].height};
+    }
+    if (!submit) {
+        return;  // the textures above still go; the frame itself would only replace a waiting one
     }
     openrac_xbox_gs_submit(
         s.frame.width, s.frame.height,
@@ -282,16 +285,21 @@ extern "C" void openrac_gsview_frame(
     // boot program's addresses no longer describe the mobys, and level 99 would be loaded and
     // dropped again for nothing.
     static bool played;
+    // The picture has not taken the last frame yet (it is behind): reading the world, posing and
+    // handing a new frame over would only replace that one. The time goes to the picture instead.
+    const bool behind = openrac_xbox_gs_waiting() != 0;
     g_world.level = openrac_game_loaded_overlay();
     if (g_world.level >= 0) {
         played = true;
     } else if (!played && s.frame.world_at >= 0) {
         g_world.level = 99;
     }
+    if (!behind) {
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
     g_world.moby_count = 0;
-    if (g_world.level >= 0 && s.frame.world_at >= 0) {
+    }
+    if (!behind && g_world.level >= 0 && s.frame.world_at >= 0) {
         static std::vector<MobyDraw> mobys;
         const Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
         g_world.valid = cam.valid ? 1 : 0;
@@ -319,7 +327,7 @@ extern "C" void openrac_gsview_frame(
     }
     const std::uint64_t t2 = cycles();
     g_spent_world += t2 - t1;
-    hand_over(s);
+    hand_over(s, !behind);
     g_spent_hand += cycles() - t2;
 #else
     if (std::getenv("OPENRAC_MOBY_DUMP") != nullptr && openrac_game_loaded_overlay() >= 0 && s.frame.world_at >= 0) {
