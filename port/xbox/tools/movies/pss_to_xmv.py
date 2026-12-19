@@ -69,6 +69,19 @@ def wav_data(path):
     return b''
 
 
+def xmv_extradata(std):
+    """ffmpeg's WMV2 extradata (the standard layout: 5 bits frame rate, 11 bits bit rate, then the
+    mspel, loop filter, abt, j_type, top-left MV and per-MB RL flags and 3 bits of slice code, read
+    from the top) as XMV keeps it: a little-endian dword with mspel in bit 0, then loop filter, abt,
+    j_type, top-left MV, per-MB RL, and the slice code in bits 6-8 (libxmv wmv2dec.c; ffmpeg's XMV
+    demuxer converts back). Copying the bytes as they were made every P frame decode wrong."""
+    v = int.from_bytes(std, 'big')
+    flags = [(v >> (31 - 16 - k)) & 1 for k in range(6)]  # after 5 + 11 bits
+    code = (v >> (31 - 22 - 2)) & 7
+    out = sum(f << k for k, f in enumerate(flags)) | (code << 6)
+    return struct.pack('<I', out)
+
+
 def swap_dwords(b):
     """The frame as XMV keeps it: the bitstream padded to dwords, each dword byte-reversed."""
     b = b + b'\0' * (-len(b) % 4)
@@ -122,7 +135,7 @@ def convert(src, dst, bitrate, pss_audio):
             used += 4 + body
             i += 1
         a0, a1 = blocks_by(start), blocks_by(i)
-        video = bytearray(extradata if first else b'')
+        video = bytearray(xmv_extradata(extradata) if first else b'')
         for k in range(start, i):
             body = swap_dwords(frames[k])
             if len(body) < 4:

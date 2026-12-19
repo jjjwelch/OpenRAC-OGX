@@ -33,6 +33,7 @@
 #include "media/movie.h"
 #include "media/mpeg2.h"
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_xmv.h"
 #endif
 
 #if defined(OPENRAC_FRONTEND) && defined(OPENRAC_MOVIES)
@@ -333,7 +334,150 @@ namespace {
 // video kept (a whole PSS file and its streams at once would not fit beside the game).
 constexpr std::uint32_t kMovieTexture = 0x7FFFFF01u;
 
+// The XMV made from the movie at `lsn` (xbox/tools/movies: D:\data\xbox\movies\NNN.xmv, NNN the
+// movie's file on the disc, lumps/global/mpeg/NNN.bin, which the sector map names): empty if none.
+std::string xmv_path_for(std::uint32_t lsn) {
+    static std::vector<std::pair<std::uint32_t, std::string>> movies;  // first sector, number
+    static bool read = false;
+    if (!read) {
+        read = true;
+        if (std::FILE* f = std::fopen("D:\\data\\iso_data\\rac1\\sectors.tsv", "rb")) {
+            char line[512];
+            while (std::fgets(line, sizeof line, f)) {
+                unsigned long first = 0, count = 0, size = 0;
+                char name[400];
+                if (std::sscanf(line, "%lu\t%lu\t%lu\t%399s", &first, &count, &size, name) != 4) {
+                    continue;
+                }
+                const char* at = std::strstr(name, "global/mpeg/");
+                if (at != nullptr) {
+                    std::string number(at + 12);
+                    if (const auto dot = number.find('.'); dot != std::string::npos) {
+                        number.resize(dot);
+                    }
+                    movies.emplace_back(static_cast<std::uint32_t>(first), number);
+                }
+            }
+            std::fclose(f);
+        }
+    }
+    for (const auto& [first, number] : movies) {
+        if (first == lsn) {
+            std::string path = "D:\\data\\xbox\\movies\\" + number + ".xmv";
+            if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+                std::fclose(f);
+                return path;
+            }
+            return {};
+        }
+    }
+    return {};
+}
+
+// The movie as XMV, streamed (xbox/platform/xmv_movie.c): picture and sound. -1 when there is no
+// XMV for it (the PSS is played instead), else whether it was skipped.
+int play_movie_xmv(std::uint32_t lsn, int start_skips) {
+    const std::string path = xmv_path_for(lsn);
+    if (path.empty()) {
+        return -1;
+    }
+    int w = 0, h = 0;
+    double fps = 30.0;
+    XmvMovie* movie = openrac_xmv_open(path.c_str(), &w, &h, &fps);
+    if (movie == nullptr) {
+        log::warn("movie at sector {}: {} would not open; the PSS instead", lsn, path);
+        return -1;
+    }
+    int tw = 1, th = 1;
+    while (tw < w) tw *= 2;
+    while (th < h) th *= 2;
+    log::info("movie at sector {}: {} ({}x{}, {:.2f} fps, {})", lsn, path, w, h, fps,
+              openrac_xmv_has_sound(movie) ? "with sound" : "no sound");
+
+    openrac_gs_draw draw{};
+    draw.texture = kMovieTexture;
+    draw.tfx = 1;
+    draw.tcc = 0;
+    draw.linear = 1;
+    draw.clamp_u = draw.clamp_v = 1;
+    draw.sx1 = static_cast<std::uint16_t>(w - 1);
+    draw.sy1 = static_cast<std::uint16_t>(h - 1);
+    draw.first = 0;
+    draw.count = 6;
+    const float u1 = static_cast<float>(w) / tw, v1 = static_cast<float>(h) / th;
+    const openrac_gs_vertex corner[4] = {
+        {0, 0, 0, 0, 0, 1, 0x80808080u},
+        {static_cast<float>(w), 0, 0, u1, 0, 1, 0x80808080u},
+        {0, static_cast<float>(h), 0, 0, v1, 1, 0x80808080u},
+        {static_cast<float>(w), static_cast<float>(h), 0, u1, v1, 1, 0x80808080u},
+    };
+    const openrac_gs_vertex quad[6] = {corner[0], corner[1], corner[2], corner[1], corner[3], corner[2]};
+
+    const auto start = std::chrono::steady_clock::now();
+    std::uint16_t previous = 0xFFFF;
+    std::uint64_t decoded = 0, presented = 0;
+    int skipped = 0;
+    for (;;) {
+        const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        const auto due = static_cast<std::uint64_t>(now * fps);
+        // Behind the clock (the sound keeps time on its own): frames decoded without being shown
+        // until caught up, at most two before one is shown.
+        int r = 1;
+        for (int k = 0; k < 2 && decoded + 1 < due && r == 1; ++k) {
+            r = openrac_xmv_skip_frame(movie);
+            decoded += r == 1 ? 1 : 0;
+        }
+        if (r != 1) {
+            break;
+        }
+        auto* argb = static_cast<std::uint32_t*>(std::calloc(static_cast<std::size_t>(tw) * th, 4));
+        if (argb == nullptr) {
+            break;
+        }
+        r = openrac_xmv_next_frame(movie, argb, tw);
+        if (r != 1) {
+            std::free(argb);
+            break;
+        }
+        ++decoded;
+        const std::uint32_t drawn = openrac_xbox_gs_drawn();
+        openrac_xbox_gs_upload_argb(kMovieTexture, tw, th, argb);
+        openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
+        ++presented;
+        const auto asked = std::chrono::steady_clock::now();
+        while (openrac_xbox_gs_drawn() == drawn
+               && std::chrono::steady_clock::now() - asked < std::chrono::milliseconds(50)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        std::uint16_t buttons = 0xFFFF;
+        std::uint8_t analog[4];
+        openrac_game_pad_through_mods(0, &buttons, analog);
+        const bool start_now = (buttons & 0x0008) == 0, start_before = (previous & 0x0008) == 0;
+        previous = buttons;
+        if (start_skips && start_now && !start_before) {
+            skipped = 1;
+            break;
+        }
+        const double next_at = static_cast<double>(decoded) / fps;
+        const double left = next_at - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        if (left > 0.002) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(left - 0.001));
+        }
+    }
+    openrac_xmv_close(movie);
+    const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second decoded, {:.1f} shown)", lsn,
+              skipped ? "skipped" : "played", decoded, took, took > 0 ? decoded / took : 0.0,
+              took > 0 ? presented / took : 0.0);
+    openrac_xbox_gs_evict(kMovieTexture);
+    return skipped;
+}
+
 int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
+    if (const int xmv = play_movie_xmv(lsn, start_skips); xmv >= 0) {
+        return xmv;
+    }
     if (!openrac_disc_available() || bytes == 0) {
         return 0;
     }

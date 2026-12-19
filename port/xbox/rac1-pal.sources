@@ -235,3 +235,15 @@ game/common/draw_distance_list.cpp
 xbox/platform/world_d3d.c
 xbox/platform/fastmem.c
 xbox/platform/new_cache.cpp
+xbox/platform/xmv_movie.c
+xbox/third_party/libxmv/src/xmvcore.c
+xbox/third_party/libxmv/src/wmv2_tables.c
+xbox/third_party/libxmv/src/wmv2_vlc.c
+xbox/third_party/libxmv/src/wmv2dec.c
+xbox/third_party/libxmv/src/wmv2_mb.c
+xbox/third_party/libxmv/src/wmv2_x8.c
+xbox/third_party/libxmv/decoder/frontend.c
+xbox/third_party/libxmv/decoder/backend.c
+xbox/third_party/libxmv/decoder/bits.c
+xbox/third_party/libxmv/decoder/huffman.c
+xbox/third_party/libxmv/decoder/tables.c

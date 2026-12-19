@@ -72,13 +72,23 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "xbox/platform/storage.c": ["-D_WIN32=1"],
          "xbox/platform/gs_d3d.c": ["-D_WIN32=1"],
          "xbox/platform/world_d3d.c": ["-D_WIN32=1"],
+         "xbox/platform/xmv_movie.c": ["-D_WIN32=1"],
          # The library's memory functions, replaced: their loops must stay loops.
          "xbox/platform/fastmem.c": ["-fno-builtin"]}
+
+# RXDK's libxmv decoder (xbox/third_party/libxmv, GPL-3.0; for the XMV movies): its own headers, the SDK's Windows.
+for _f in ["src/xmvcore.c", "src/wmv2_tables.c", "src/wmv2_vlc.c", "src/wmv2dec.c", "src/wmv2_mb.c", "src/wmv2_x8.c",
+           "decoder/frontend.c", "decoder/backend.c", "decoder/bits.c", "decoder/huffman.c", "decoder/tables.c"]:
+    EXTRA["xbox/third_party/libxmv/" + _f] = ["-D_WIN32=1", "-I", str(PORT / "xbox/third_party/libxmv/decoder"),
+                                               "-I", str(PORT / "xbox/third_party/libxmv/src"),
+                                               "-I", str(PORT / "xbox/third_party/libxmv/inc")]
+EXTRA["xbox/platform/xmv_movie.c"] += ["-I", str(PORT / "xbox/third_party/libxmv/decoder"),
+                                       "-I", str(PORT / "xbox/third_party/libxmv/src")]
 
 # RXDK's link (Rxdk.Engine XdkLink): libcompat whole first, the device libraries, xapi, the C and
 # C++ runtimes, the kernel last, then compiler-rt.
 LIBS_WHOLE = ["libcompat.lib"]
-LIBS = ["libd3d8.lib", "libxgraphics.lib", "libxapi.lib", "libc.lib", "libcpp.lib", "libkernel.lib"]
+LIBS = ["libdsound.lib", "libd3d8.lib", "libxgraphics.lib", "libxapi.lib", "libc.lib", "libcpp.lib", "libkernel.lib"]
 
 
 def sources():
