@@ -1,0 +1,33 @@
+[general]
+show_welcome = false
+screenshot_dir = '/tmp/xemu/shots'
+skip_boot_anim = true
+
+[general.updates]
+check = false
+
+[input]
+background_input_capture = true
+
+[input.bindings]
+port1 = 'keyboard'
+
+[display.window]
+startup_size = '640x480'
+vsync = false
+
+[display.ui]
+show_menubar = false
+show_notifications = false
+
+[sys]
+mem_limit = '128'
+avpack = 'composite'
+
+[sys.files]
+bootrom_path = '/tmp/xemu/run/mcpx.bin'
+flashrom_path = '/tmp/xemu/run/cerbios.bin'
+eeprom_path = '/tmp/xemu/run/eeprom.bin'
+hdd_path = '/tmp/xemu/run/xbox_hdd.qcow2'
+dvd_path = '/tmp/xemu/rac1.iso'
+

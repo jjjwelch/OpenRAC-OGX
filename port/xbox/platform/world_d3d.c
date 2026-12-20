@@ -135,7 +135,7 @@ static int g_use_cells = 1;
 /* The debug view (Back and Black together, openrac_xbox_world_debug): 0 normal; 1 each kind
  * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
  * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
-static int g_debug;
+static volatile int g_debug; /* volatile: views 5-7 are set from a debugger */
 static DWORD g_tint; /* 0: none; else the colour the next draws are tinted with */
 
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
@@ -1782,14 +1782,14 @@ void openrac_xbox_world_debug(void) {
     static const char *const names[5] = {
         "world: debug view off", "world: debug view: terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow",
         "world: debug view: no terrain", "world: debug view: no clipped pieces", "world: debug view: no shrubs"};
-    g_debug = (g_debug + 1) % 5;
+    g_debug = (g_debug + 1) % 5; /* 5-7 only from a debugger */
     openrac_xbox_log_info(names[g_debug]);
 }
 
 /* Tints the next draws (debug view 1) with `colour` (0: none); the texture factor is 0x80 grey
  * scaled by two in the combiner, so these are half-bright. */
 static void tint(DWORD colour) {
-    if (g_debug != 1)
+    if (g_debug != 1 && !(g_debug == 5 && colour == 0xFF000080u))
         colour = 0;
     if (colour == g_tint)
         return;
@@ -2243,6 +2243,17 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             continue;
         tint(in->kind == 0 ? 0xFF800000u : in->kind == 1 ? 0xFF008000u : in->kind == 2 ? 0xFF000080u : 0);
         g_shrub_pass = in->kind == 2;
+        /* Debug view 5 (set from a debugger): shrubs only where they are behind what is drawn. */
+        if (g_debug >= 5) {
+            DWORD zf = D3DCMP_LESSEQUAL;
+            if (g_debug == 5 && in->kind == 2)
+                zf = D3DCMP_GREATER;
+            if (g_debug == 6 && in->kind == 2)
+                zf = D3DCMP_NEVER;
+            if (g_debug == 7 && !sky)
+                zf = D3DCMP_NEVER;
+            D3DDevice_SetRenderState(D3DRS_ZFUNC, zf);
+        }
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
         if (shaders) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
