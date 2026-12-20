@@ -83,6 +83,8 @@ static struct {
     XlvSubmesh *submeshes;
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
+    float *bounds;                  /* per instance: its sphere (4 floats), radius -1 for none to clip
+                                     * (the sky, no mesh): the clipping's scan reads 16 bytes, not 96 */
     float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
                                      * GPU's copy is write-combined: uncached, slow to read) */
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
@@ -206,6 +208,7 @@ static void unload(void) {
     free(g_w.instances);
     free(g_w.sub_streams);
     free(g_w.cpos);
+    free(g_w.bounds);
     free(g_w.qbox);
     if (g_w.class_vertices) {
         uint32_t k;
@@ -976,6 +979,15 @@ static int load(int number) {
     XGSetIndexBufferHeader(g_w.h.indices.count * 2, 0, D3DFMT_INDEX16, 0, &g_w.index_header, 0);
     D3DResource_Register((D3DResource *)&g_w.index_header, g_w.indices);
     g_w.visible = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
+    g_w.bounds = (float *)malloc((g_w.h.instances.count + 1) * 16);
+    for (i = 0; g_w.bounds && i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        float *b = g_w.bounds + i * 4;
+        b[0] = in->centre[0];
+        b[1] = in->centre[1];
+        b[2] = in->centre[2];
+        b[3] = (in->kind == 3 || in->mesh >= g_w.h.meshes.count) ? -1.0f : in->radius;
+    }
     g_w.number = number;
     n = g_w.h.instances.count;
     log_line("world: level %d loaded, %d instances, in %d ms", number, (int)n, (int)(GetTickCount() - start));
@@ -1186,6 +1198,9 @@ static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin,
         const uint8_t *sk = skin + (size_t)i * 8;
         float *o = (float *)(out + (size_t)i * 12);
         float x = p[0], y = p[1], z = p[2];
+        /* Ahead into the cache (the game's thread leaves little of the mesh there). */
+        __builtin_prefetch(src + (size_t)(i + 32) * 12, 0, 0);
+        __builtin_prefetch(skin + (size_t)(i + 32) * 8, 0, 0);
         if (sk[4] == 255 && sk[0] < nj) {
             /* One joint, the most usual: its matrix as it is. */
             const float *m = joints[sk[0]];
@@ -1775,6 +1790,14 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
             }
             if (!drop)
                 continue;
+            /* Wholly outside one of the planes it is clipped to: the clipping keeps nothing of it
+             * (the same test it makes), so its colours are not fetched from the GPU's memory. */
+            for (plane = 0; plane < 5; ++plane)
+                if (clip_distance(plane, c3[0].view) < 0.0f && clip_distance(plane, c3[1].view) < 0.0f
+                    && clip_distance(plane, c3[2].view) < 0.0f)
+                    break;
+            if (plane < 5)
+                continue;
             for (k = 0; k < 3; ++k) {
                 const uint32_t i = idx[t + k];
                 float p[3];
@@ -2082,11 +2105,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
         /* The static triangles the shader dropped, clipped. */
         clip_shader();
-        for (v = 0; v < g_w.h.instances.count; ++v) {
-            const XlvInstance *in = &g_w.instances[v];
-            if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !leaves_guard(in->centre, in->radius)
-                || !sphere_in_view(c, in->centre, in->radius))
+        for (v = 0; g_w.bounds && v < g_w.h.instances.count; ++v) {
+            const float *b = g_w.bounds + v * 4;
+            const XlvInstance *in;
+            if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
                 continue;
+            in = &g_w.instances[v];
             clip_mesh(in->matrix, NULL, in->mesh,
                       in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0);
         }
