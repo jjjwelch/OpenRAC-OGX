@@ -475,6 +475,10 @@ struct Translator::Impl {
     // kept of the level back, page by page, each frame): that screen's page, to be drawn as a
     // picture before the next primitive (screen_upload_draw), or ~0u.
     std::uint32_t screen_upload_page = ~0u;
+    // The lines the game draws its picture in: the copy of the draw buffer into the display one
+    // (left out) stretches them to the display's height (Ratchet & Clank: 416 to 448). Taken from
+    // that copy each frame; 0 before it.
+    int drawn_height = 0;
 
     Frame* out = nullptr;
     bool split_next = false;  // the next primitive starts a draw of its own (after a marker)
@@ -1084,13 +1088,14 @@ struct Translator::Impl {
         st.sx0 = 0;
         st.sy0 = 0;
         st.sx1 = static_cast<std::uint16_t>(out->width - 1);
-        st.sy1 = static_cast<std::uint16_t>(out->height - 1);
+        const int hgt = drawn_height >= 200 ? drawn_height : out->height;
+        st.sy1 = static_cast<std::uint16_t>(hgt - 1);
         Vertex a{}, b{};
         a.q = 1.0f;
         a.rgba = 0x80808080u;
         b = a;
         b.x = static_cast<float>(out->width);
-        b.y = static_cast<float>(out->height);
+        b.y = static_cast<float>(hgt);
         b.u = 1.0f;
         b.v = 1.0f;
         const std::uint32_t was = target_now;
@@ -1136,6 +1141,13 @@ struct Translator::Impl {
         }
 #endif
         if (skip) {
+            // A frame copy sprite: how far down the picture it takes.
+            if (type == 6 && prim_attr(8)) {
+                const int v = static_cast<int>(std::max(queue[0].v, queue[1].v) / 16);
+                if (v > drawn_height && v <= out->height) {
+                    drawn_height = v;
+                }
+            }
             return;
         }
         const bool gouraud = prim_attr(3);
@@ -1722,9 +1734,17 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     m->split_next = false;
     m->queued = 0;
     m->screen_upload_page = ~0u;
+    m->drawn_height = 0;
+    out.height = 448;  // the display's; the lines drawn in, when the frame shows them, below
     m->walk_chain(ram, ram_size, tag);
     m->run_vif();
     m->screen_upload_draw();
+    // The picture is drawn in fewer lines than the display shows (stretched by the copy left
+    // out): the frame's height is those lines, so the backend stretches them over the screen as
+    // the copy did (the menus' and the HUD's bottom 32 lines were cut off, the pause shadow short).
+    if (m->drawn_height >= 200 && m->drawn_height < out.height) {
+        out.height = m->drawn_height;
+    }
     m->out = nullptr;
 }
 

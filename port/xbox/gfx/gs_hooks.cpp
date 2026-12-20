@@ -324,7 +324,22 @@ extern "C" void openrac_gsview_frame(
     }
     if (!behind && g_world.level >= 0 && s.frame.world_at >= 0) {
         static std::vector<MobyDraw> mobys;
-        const Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
+        Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
+        // The title's scene: past "press start" (the New/Load menus), the boot program's camera
+        // block is put back to its starting state (the eye at 256, 256, 64, the axes the world's)
+        // while the game still shows the scene as the title left it: that camera, kept.
+        if (g_world.level == 99) {
+            static Camera title;
+            static bool have_title = false;
+            const bool reset = cam.forward[0] == 1.0f && cam.forward[1] == 0.0f && cam.forward[2] == 0.0f
+                               && cam.left[1] == 1.0f && cam.up[2] == 1.0f;
+            if (!reset) {
+                title = cam;
+                have_title = true;
+            } else if (have_title) {
+                cam = title;
+            }
+        }
         g_world.valid = cam.valid ? 1 : 0;
         g_world.moby_count = 0;
         g_world.joint_count = 0;
