@@ -13,9 +13,90 @@
 #include "assets/geometry/moby_animation.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <optional>
+
+// The Xbox build evaluates poses with the processor's own float arithmetic instead of the
+// console's bit-exact model (common/ps2_float.h): the model costs tens of integer steps for each
+// operation, and the game's thread spent about a sixth of its time on poses (boot77-78 profiles).
+// The results differ by rounding in the last bit (round to nearest, not toward zero): the matrices
+// are for drawing and for the game's attachment points, which a last bit does not move. The
+// console's rules that matter are kept: no denormals (flushed to zero), no infinities (clamped
+// to the largest magnitude), exponent 255 read as an ordinary huge number.
+#if defined(OPENRAC_XBOX)
+namespace openrac::ps2n {
+using namespace openrac::ps2;
+
+namespace native {
+inline f32 in(u32 x) {
+    const u32 e = x & 0x7f80'0000u;
+    if (e == 0) {
+        return 0.0f;
+    }
+    if (e == 0x7f80'0000u) {
+        return (x & kSign) != 0 ? -3.4028235e38f : 3.4028235e38f;
+    }
+    return std::bit_cast<f32>(x);
+}
+
+inline u32 out(f32 f) {
+    u32 x = std::bit_cast<u32>(f);
+    const u32 e = x & 0x7f80'0000u;
+    if (e == 0) {
+        return x & kSign;
+    }
+    if (e == 0x7f80'0000u) {
+        return (x & kSign) | kMax;
+    }
+    return x;
+}
+}  // namespace native
+
+inline u32 mul(u32 a, u32 b) {
+    return native::out(native::in(a) * native::in(b));
+}
+
+inline u32 add(u32 a, u32 b) {
+    return native::out(native::in(a) + native::in(b));
+}
+
+inline u32 sub(u32 a, u32 b) {
+    return native::out(native::in(a) - native::in(b));
+}
+
+inline u32 div(u32 a, u32 b) {
+    const f32 d = native::in(b);
+    if (d == 0.0f) {
+        return ((a ^ b) & kSign) | kMax;
+    }
+    return native::out(native::in(a) / d);
+}
+
+inline u32 sqrt(u32 x) {
+    return native::out(std::sqrt(std::fabs(native::in(x))));
+}
+
+inline u32 rsqrt(u32 a, u32 b) {
+    return div(a, sqrt(b));
+}
+
+inline u32 dot3(const V4& a, const V4& b) {
+    return add(add(mul(a[0], b[0]), mul(a[1], b[1])), mul(a[2], b[2]));
+}
+
+inline V4 scale(const V4& a, u32 s) {
+    return {mul(a[0], s), mul(a[1], s), mul(a[2], s), mul(a[3], s)};
+}
+
+inline V4 add(const V4& a, const V4& b) {
+    return {add(a[0], b[0]), add(a[1], b[1]), add(a[2], b[2]), add(a[3], b[3])};
+}
+}  // namespace openrac::ps2n
+#define ps2 ps2n
+#endif
+
 
 namespace openrac::assets::rac1 {
 

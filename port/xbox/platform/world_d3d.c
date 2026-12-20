@@ -2130,13 +2130,23 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const openrac_gs_moby *m = &c->mobys[v];
         const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
         uint32_t k;
-        if (dot3(d, c->forward) < -5.0f)
-            continue;
         for (k = 0; k < g_w.h.moby_classes.count; ++k)
             if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
                 break;
         if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
             continue;
+        /* Out of view only when its whole sphere is: boot78 dropped any moby whose origin was
+         * 5 units behind the camera, and a big one (the hangar's floor) with its origin behind
+         * went missing, the ground under it showing through. */
+        {
+            const XlvMesh *cm = &g_w.meshes[g_w.moby_classes[k].mesh];
+            const float sc = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1]
+                                   + m->matrix[2] * m->matrix[2]);
+            const float reach = sc * (cm->radius + sqrtf(dot3(cm->centre, cm->centre))) * 1.1f + 0.1f;
+            (void)d;
+            if (!sphere_in_view(c, &m->matrix[12], reach))
+                continue;
+        }
         if (shaders && c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
             /* Posed: its triangles at the near plane are dropped, not clipped (the bind pose's
              * clipping would not match). */
