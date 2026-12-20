@@ -5,8 +5,11 @@
  * music_to_xbox.py, D:\data\xbox\music\<sector>.xad), each played on a hardware voice of its own
  * (a DirectSound stream the MCPX decodes) and read from its file a packet at a time. The sound
  * engine keeps the streams' books as before (queue, loops, position, volume, pause:
- * game/common/lib/sound_engine.cpp) and says each mix which tracks should be heard and how; the
- * voices follow (openrac_xbox_music_want between _begin and _end, on the sound engine's thread).
+ * game/common/lib/sound_engine.cpp) and says each mix which tracks should be heard and how
+ * (openrac_xbox_music_want between _begin and _end, on the sound engine's thread); a thread of the
+ * music's own makes the voices follow. The files are read on that thread and never on the mix's:
+ * a read waits for the DVD (a seek can take a tenth of a second or more, longer while another file
+ * is being read), and the mix holds the engine's lock and keeps the software voices fed.
  */
 #include <xtl.h>
 #include <dsound.h>
@@ -166,57 +169,123 @@ static int voice_start(Voice *v, const void *stream, const void *track, uint32_t
     return 1;
 }
 
+/* What the mix last asked for, one entry a voice: the mix's thread fills g_asking, and _end hands it
+ * to the music's thread as g_wanted (under g_want_lock, held only for the copy). */
+typedef struct {
+    const void *stream, *track; /* whose: names only, never read through */
+    uint32_t sector;
+    double position;
+    int loop, paused;
+    LONG volume;
+} Want;
+
+static Want g_asking[VOICES], g_wanted[VOICES];
+static int g_asking_count, g_wanted_count;
+static CRITICAL_SECTION g_want_lock;
+static volatile LONG g_music_started;
+
 void openrac_xbox_music_begin(void) {
-    int i;
-    for (i = 0; i < VOICES; ++i)
-        g_voices[i].seen = 0;
+    g_asking_count = 0;
 }
 
 void openrac_xbox_music_want(const void *stream, const void *track, uint32_t sector, double position, int loop,
                              double gain, int paused) {
-    int i, free_at = -1;
-    Voice *v = NULL;
+    Want *w;
     LONG volume;
-    for (i = 0; i < VOICES; ++i) {
-        if (g_voices[i].ds && g_voices[i].stream == stream && g_voices[i].track == track) {
-            v = &g_voices[i];
-            break;
-        }
-        if (!g_voices[i].ds && free_at < 0)
-            free_at = i;
-    }
-    if (!v) {
-        if (free_at < 0 || !voice_start(&g_voices[free_at], stream, track, sector, position, loop))
-            return;
-        v = &g_voices[free_at];
-    }
-    v->seen = 1;
-    v->loop = loop;
+    if (g_asking_count >= VOICES)
+        return;
     /* The engine's linear gain (1 full) in hundredths of a decibel. */
     volume = gain <= 0.00001 ? DSBVOLUME_MIN : (LONG)(2000.0 * log10(gain));
     if (volume < DSBVOLUME_MIN)
         volume = DSBVOLUME_MIN;
     if (volume > 0)
         volume = 0;
-    if (volume != v->volume) {
-        IDirectSoundStream_SetVolume(v->ds, volume);
-        v->volume = volume;
-    }
-    if (paused != v->paused) {
-        IDirectSoundStream_Pause(v->ds, paused ? DSSTREAMPAUSE_PAUSE : DSSTREAMPAUSE_RESUME);
-        v->paused = paused;
-    }
+    w = &g_asking[g_asking_count++];
+    w->stream = stream;
+    w->track = track;
+    w->sector = sector;
+    w->position = position;
+    w->loop = loop;
+    w->paused = paused;
+    w->volume = volume;
 }
 
 void openrac_xbox_music_end(void) {
-    int i;
-    for (i = 0; i < VOICES; ++i) {
-        if (!g_voices[i].ds)
-            continue;
-        if (!g_voices[i].seen)
-            voice_stop(&g_voices[i]);
-        else
-            voice_pump(&g_voices[i]);
+    if (!g_music_started)
+        return;
+    EnterCriticalSection(&g_want_lock);
+    memcpy(g_wanted, g_asking, sizeof g_wanted);
+    g_wanted_count = g_asking_count;
+    LeaveCriticalSection(&g_want_lock);
+}
+
+/* The music's thread: every 10 ms, the voices made to follow what the mix asked for last (started,
+ * stopped, their volume and pause), and fed from their files. */
+static DWORD WINAPI music_thread(LPVOID unused) {
+    Want wanted[VOICES];
+    int count, i, k;
+    (void)unused;
+    for (;;) {
+        Sleep(10);
+        EnterCriticalSection(&g_want_lock);
+        memcpy(wanted, g_wanted, sizeof wanted);
+        count = g_wanted_count;
+        LeaveCriticalSection(&g_want_lock);
+
+        /* The voices no longer asked for stop. */
+        for (i = 0; i < VOICES; ++i) {
+            int asked = 0;
+            if (!g_voices[i].ds)
+                continue;
+            for (k = 0; k < count && !asked; ++k)
+                asked = wanted[k].stream == g_voices[i].stream && wanted[k].track == g_voices[i].track;
+            if (!asked)
+                voice_stop(&g_voices[i]);
+        }
+        /* Those asked for start if they have no voice yet, and take their volume and pause. */
+        for (k = 0; k < count; ++k) {
+            const Want *w = &wanted[k];
+            Voice *v = NULL;
+            int free_at = -1;
+            for (i = 0; i < VOICES; ++i) {
+                if (g_voices[i].ds && g_voices[i].stream == w->stream && g_voices[i].track == w->track) {
+                    v = &g_voices[i];
+                    break;
+                }
+                if (!g_voices[i].ds && free_at < 0)
+                    free_at = i;
+            }
+            if (!v) {
+                if (free_at < 0 || !voice_start(&g_voices[free_at], w->stream, w->track, w->sector, w->position, w->loop))
+                    continue;
+                v = &g_voices[free_at];
+            }
+            v->loop = w->loop;
+            if (w->volume != v->volume) {
+                IDirectSoundStream_SetVolume(v->ds, w->volume);
+                v->volume = w->volume;
+            }
+            if (w->paused != v->paused) {
+                IDirectSoundStream_Pause(v->ds, w->paused ? DSSTREAMPAUSE_PAUSE : DSSTREAMPAUSE_RESUME);
+                v->paused = w->paused;
+            }
+        }
+        for (i = 0; i < VOICES; ++i)
+            if (g_voices[i].ds)
+                voice_pump(&g_voices[i]);
+        DirectSoundDoWork();
     }
-    DirectSoundDoWork();
+}
+
+void openrac_xbox_music_start(void) {
+    HANDLE t;
+    if (InterlockedExchange(&g_music_started, 1))
+        return;
+    InitializeCriticalSection(&g_want_lock);
+    t = CreateThread(NULL, 32 * 1024, music_thread, NULL, 0, NULL);
+    if (t) {
+        /* Above the game, below the mix: its reads wait for the disc, not for the processor. */
+        SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
+        CloseHandle(t);
+    }
 }

@@ -4,7 +4,12 @@
  * The Xbox's sound output: the sound engine's mix (the game's sounds and the streams it still
  * mixes itself), 48 kHz 16-bit stereo, handed to a DirectSound stream 20 ms at a time from a thread
  * of its own. The music plays on hardware voices beside it (music_xbox.c), kept in step by the
- * same mix calls. Every 10 s the log says what the mixing costs.
+ * same mix calls. Every 10 s the log says what the mixing costs and how late the thread came round.
+ *
+ * The thread does nothing that can wait on a slower thread: no log line (the log takes a lock and
+ * writes the disk, and the picture's thread, below the game, may hold it a long while: boot86's
+ * help desk voice stuttered), no file. Its report is left for the watchdog to write
+ * (openrac_xbox_audio_report).
  */
 #include <xtl.h>
 #include <dsound.h>
@@ -16,10 +21,15 @@
 #include "openrac/xbox_audio.h"
 
 void openrac_sound_render(int16_t *interleaved, size_t frames); /* lib/sound_engine.cpp */
+int openrac_sound_take_report(char *out, size_t size);           /* lib/sound_engine.cpp */
 void openrac_xbox_log_info(const char *text);                     /* xbox_main.cpp */
 
 #define FRAMES 960 /* 20 ms at 48 kHz */
-#define SLOTS 6
+#define SLOTS 8      /* 160 ms queued */
+
+/* The report the thread leaves for the watchdog: written while g_report_ready is 0, read while 1. */
+static char g_report[400];
+static volatile LONG g_report_ready;
 
 static int16_t g_buffers[SLOTS][FRAMES * 2];
 static DWORD g_status[SLOTS];
@@ -29,8 +39,13 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     WAVEFORMATEX wfx;
     DSSTREAMDESC desc;
     LPDIRECTSOUNDSTREAM stream = NULL;
-    LARGE_INTEGER freq, a, b;
+    LARGE_INTEGER freq, a, b, pass_at, last_pass;
     double spent = 0.0;
+    double longest_gap = 0.0;      /* the longest time between two passes of the loop */
+    double longest_mix = 0.0;      /* the longest single mix (the engine's lock taken inside it) */
+    unsigned long dry = 0;         /* passes that found every packet played: a gap heard */
+    unsigned long low = 0;         /* passes with no more than one packet still queued */
+    int primed = 0;                /* the queue has been full once */
     DWORD report_at = GetTickCount(), mixes = 0;
     int peak = 0;              /* the loudest sample since the last report */
     unsigned long loud = 0;    /* mixes with anything above a whisper in them */
@@ -61,9 +76,29 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
         return 0;
     }
     QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&last_pass);
     for (;;) {
-        int fed = 0;
+        int fed = 0, free_slots = 0;
         DirectSoundDoWork();
+        QueryPerformanceCounter(&pass_at);
+        {
+            double gap = (double)(pass_at.QuadPart - last_pass.QuadPart) / (double)freq.QuadPart;
+            if (gap > longest_gap)
+                longest_gap = gap;
+            last_pass = pass_at;
+        }
+        for (i = 0; i < SLOTS; ++i)
+            if (g_status[i] != XMEDIAPACKET_STATUS_PENDING)
+                ++free_slots;
+        /* Once the queue has been full: every packet played means the chip ran dry. */
+        if (primed) {
+            if (free_slots == SLOTS)
+                ++dry;
+            else if (free_slots >= SLOTS - 1)
+                ++low;
+        } else if (free_slots == 0) {
+            primed = 1;
+        }
         for (i = 0; i < SLOTS; ++i) {
             XMEDIAPACKET xmp;
             if (g_status[i] == XMEDIAPACKET_STATUS_PENDING)
@@ -83,7 +118,12 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
                 if (p > 64)
                     ++loud;
             }
-            spent += (double)(b.QuadPart - a.QuadPart) / (double)freq.QuadPart;
+            {
+                double took = (double)(b.QuadPart - a.QuadPart) / (double)freq.QuadPart;
+                spent += took;
+                if (took > longest_mix)
+                    longest_mix = took;
+            }
             ++mixes;
             memset(&xmp, 0, sizeof xmp);
             xmp.pvBuffer = g_buffers[i];
@@ -96,32 +136,50 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             }
             fed = 1;
         }
-        if (GetTickCount() - report_at >= 10000 && mixes) {
-            char line[200];
-            _snprintf(line, sizeof line,
-                      "audio: %.2f ms a 20 ms mix on average (%lu mixes, %lu with sound in them, loudest %d of 32767, %lu refused)",
-                      spent * 1000.0 / mixes, (unsigned long)mixes, loud, peak, refused);
-            line[sizeof line - 1] = 0;
-            openrac_xbox_log_info(line);
+        /* The report waits for the watchdog to take the last one. */
+        if (GetTickCount() - report_at >= 10000 && mixes && !g_report_ready) {
+            _snprintf(g_report, sizeof g_report,
+                      "audio: %.2f ms a 20 ms mix on average, %.1f at most (%lu mixes, %lu with sound in them, loudest %d of 32767, %lu refused); came round %.1f ms apart at most; the queue ran dry %lu times, down to one packet %lu",
+                      spent * 1000.0 / mixes, longest_mix * 1000.0, (unsigned long)mixes, loud, peak, refused,
+                      longest_gap * 1000.0, dry, low);
+            g_report[sizeof g_report - 1] = 0;
+            InterlockedExchange(&g_report_ready, 1);
             report_at = GetTickCount();
             spent = 0.0;
             mixes = 0;
             peak = 0;
             loud = 0;
             refused = 0;
+            longest_gap = longest_mix = 0.0;
+            dry = low = 0;
         }
         Sleep(fed ? 2 : 5);
     }
+}
+
+/* On the watchdog's thread: writes the reports the sound's threads left (the mix's own and the
+ * sound engine's levels), so that no line is written on them. */
+void openrac_xbox_audio_report(void) {
+    char line[400];
+    if (g_report_ready) {
+        memcpy(line, g_report, sizeof line);
+        InterlockedExchange(&g_report_ready, 0);
+        openrac_xbox_log_info(line);
+    }
+    if (openrac_sound_take_report(line, sizeof line))
+        openrac_xbox_log_info(line);
 }
 
 void openrac_xbox_audio_start(void) {
     HANDLE t;
     if (InterlockedExchange(&g_started, 1))
         return;
+    openrac_xbox_music_start();
     t = CreateThread(NULL, 64 * 1024, audio_thread, NULL, 0, NULL);
     if (t) {
-        /* Above the game: a late mix is a gap heard, and the mix is short. */
-        SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
+        /* Above everything else: a late mix is a gap heard, and the mix is short (about 1 ms in
+         * 20). */
+        SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
         CloseHandle(t);
     }
 }

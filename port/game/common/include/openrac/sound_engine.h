@@ -99,6 +99,9 @@ void openrac_sound_hold(int held);
 /* The output's limiter turned `limited` frames down since its last word, to `lowest` at most: for
  * OPENRAC_AUDIO_STATS's report of the mix. */
 void openrac_sound_limited(size_t limited, float lowest);
+/* On the Xbox, the mix's latest level line (OPENRAC_AUDIO_STATS), kept rather than logged on the
+ * mixing thread: copies it to `out` and returns 1 once, or returns 0 (always 0 elsewhere). */
+int openrac_sound_take_report(char* out, size_t size);
 
 /* An output that mixes ahead of its device (platform/audio.h) says how many of the frames rendered
  * the device has not taken yet. The game then reads the sound back as it is heard, as it does from

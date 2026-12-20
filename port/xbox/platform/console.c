@@ -20,6 +20,7 @@
 #include "openrac/xbox_gs.h"
 
 void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
+void openrac_xbox_audio_report(void);         /* audio_xbox.c */
 
 #define LINES 17
 /* XFONT's default font is proportional: about 60 characters fill the 560 pixels a line has. */
@@ -175,6 +176,8 @@ static DWORD WINAPI watchdog_thread(LPVOID unused) {
         DWORD now;
         Sleep(250);
         check_stall();
+        /* The sound's threads leave their reports here rather than wait on the log themselves. */
+        openrac_xbox_audio_report();
         now = GetTickCount();
         if (g_render_beat != seen) {
             seen = g_render_beat;

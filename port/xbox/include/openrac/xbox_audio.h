@@ -11,8 +11,11 @@ extern "C" {
 void openrac_xbox_audio_start(void);
 /* Whether D:\data\xbox\music\<sector>.xad is there, and its rate and length in frames. */
 int openrac_xbox_music_file(uint32_t sector, uint32_t *rate, uint32_t *frames);
-/* Each mix, on the sound engine's thread: the tracks to be heard now, then _end, which stops the
- * voices not asked for and keeps the rest fed. `position` is in the track's frames, `gain` linear. */
+/* Each mix, on the sound engine's thread: the tracks to be heard now, then _end, which hands the
+ * list to the music's thread (openrac_xbox_music_start): it stops the voices not asked for, starts
+ * the new ones and keeps them fed from their files. `position` is in the track's frames, `gain`
+ * linear. */
+void openrac_xbox_music_start(void);
 void openrac_xbox_music_begin(void);
 void openrac_xbox_music_want(const void *stream, const void *track, uint32_t sector, double position, int loop,
                              double gain, int paused);

@@ -1942,6 +1942,38 @@ static int dropped(const float *vv) {
  * Ratchet's legs (boot73-85). `m` is the instance's matrix (column-major), as clip_mesh takes it. */
 static uint16_t *g_safe;
 static uint32_t g_safe_cap;
+/* The triangles draw_mesh_guarded found dropped, for clip_recorded: each its submesh in the mesh
+ * (bits 20 up) and its number in the submesh (the low 20 bits). g_drop_full: one would not fit
+ * (memory), so the instance is clipped the old way, every triangle tested again. */
+static uint32_t *g_drop;
+static uint32_t g_drop_count, g_drop_cap;
+static int g_drop_full;
+/* Each vertex's test, worked out once a submesh however many triangles share it: g_vmark[v] is
+ * g_vstamp * 2 plus whether the shader drops it, for the submesh being tested. */
+static uint32_t *g_vmark;
+static uint32_t g_vmark_cap, g_vstamp;
+/* The instances of a pass whose dropped triangles wait in g_drop for the clipping after it. */
+typedef struct {
+    uint32_t ii, first, count;
+    int again;
+} ClipJob;
+static ClipJob *g_jobs;
+static uint32_t g_jobs_count, g_jobs_cap;
+
+static void drop_add(uint32_t s, uint32_t t) {
+    if (g_drop_count == g_drop_cap) {
+        const uint32_t cap = g_drop_cap ? g_drop_cap * 2 : 8192;
+        uint32_t *grown = (uint32_t *)realloc(g_drop, cap * sizeof *g_drop);
+        if (!grown) {
+            g_drop_full = 1;
+            return;
+        }
+        g_drop = grown;
+        g_drop_cap = cap;
+    }
+    g_drop[g_drop_count++] = (s << 20) | (t / 3);
+}
+
 static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const float *m, int sky) {
     float rows[12], scale;
     uint32_t s;
@@ -1962,16 +1994,38 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
         const uint16_t *idx = g_w.indices + sub->first_index;
         const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
         const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[si] * 4 : NULL;
-        uint32_t t, kept = 0;
+        uint32_t t, kept = 0, stamp;
         if (sub->indices > g_safe_cap) {
             uint16_t *grown = (uint16_t *)realloc(g_safe, sub->indices * sizeof *g_safe);
-            if (!grown)
-                continue; /* nothing safe to draw it with: its clipped pieces still come */
+            if (!grown) {
+                /* Nothing safe to draw it with: all of it clipped instead. */
+                for (t = 0; t + 2 < sub->indices; t += 3)
+                    drop_add(s, t);
+                continue;
+            }
             g_safe = grown;
             g_safe_cap = sub->indices;
         }
+        if (sub->vertices > g_vmark_cap) {
+            uint32_t *grown = (uint32_t *)realloc(g_vmark, sub->vertices * sizeof *g_vmark);
+            if (!grown) {
+                for (t = 0; t + 2 < sub->indices; t += 3)
+                    drop_add(s, t);
+                continue;
+            }
+            memset(grown, 0, sub->vertices * sizeof *grown);
+            g_vmark = grown;
+            g_vmark_cap = sub->vertices;
+            g_vstamp = 0;
+        }
+        /* A new stamp for this submesh (all marks cleared once the count would run out). */
+        if (++g_vstamp >= 0x7FFFFFFFu) {
+            memset(g_vmark, 0, g_vmark_cap * sizeof *g_vmark);
+            g_vstamp = 1;
+        }
+        stamp = g_vstamp << 1;
         for (t = 0; t + 2 < sub->indices; t += 3) {
-            int keep = 1;
+            int drop = 0;
             /* A group wholly inside the guard frustum: all of it kept. */
             if (group && t % (3 * GROUP) == 0) {
                 const float *g = group + (t / (3 * GROUP)) * 4;
@@ -1986,21 +2040,32 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
                     continue;
                 }
             }
-            /* Each corner as the shader tests it, from the cached copy of the positions. */
-            for (k = 0; k < 3 && keep; ++k) {
-                const float *p = q + (size_t)idx[t + k] * 3;
-                Corner c;
-                c.v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
-                c.v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
-                c.v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
-                to_view(&c);
-                if (dropped(c.view))
-                    keep = 0;
+            /* Each corner as the shader tests it, from the cached copy of the positions; a vertex
+             * already tested in this submesh is not worked out again. */
+            for (k = 0; k < 3; ++k) {
+                const uint32_t vi = idx[t + k];
+                const uint32_t mark = g_vmark[vi];
+                if ((mark & ~1u) == stamp) {
+                    drop |= (int)(mark & 1u);
+                } else {
+                    const float *p = q + (size_t)vi * 3;
+                    Corner c;
+                    int d;
+                    c.v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
+                    c.v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
+                    c.v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
+                    to_view(&c);
+                    d = dropped(c.view);
+                    g_vmark[vi] = stamp | (uint32_t)d;
+                    drop |= d;
+                }
             }
-            if (keep) {
+            if (!drop) {
                 g_safe[kept++] = idx[t];
                 g_safe[kept++] = idx[t + 1];
                 g_safe[kept++] = idx[t + 2];
+            } else {
+                drop_add(s, t);
             }
         }
         if (kept == 0)
@@ -2011,6 +2076,72 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
         submesh_state(sub, sky);
         D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, kept, kept == sub->indices ? idx : g_safe);
         ++g_draws;
+    }
+}
+
+/* One triangle the shader drops, its corners in c3 (world and view space): its colours and
+ * coordinates fetched from the GPU's memory (`gpu`, its submesh's vertices; `colours` the
+ * instance's own from `at`, or NULL), clipped to the guard frustum and queued (clip_flush). */
+static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uint8_t *gpu, const DWORD *colours,
+                          uint32_t at, const XlvSubmesh *sub, int sky) {
+    Corner poly[2][9];
+    int n, plane, a, r, k;
+    /* Wholly outside one of the planes it is clipped to: the clipping keeps nothing of it
+     * (the same test it makes), so its colours are not fetched from the GPU's memory. */
+    for (plane = 0; plane < 5; ++plane)
+        if (clip_distance(plane, c3[0].view) < 0.0f && clip_distance(plane, c3[1].view) < 0.0f
+            && clip_distance(plane, c3[2].view) < 0.0f)
+            break;
+    if (plane < 5)
+        return;
+    for (k = 0; k < 3; ++k) {
+        const uint32_t i = idx[t + k];
+        float p[3];
+        memcpy(p, gpu + (size_t)i * 24 + 12, 12);
+        memcpy(&c3[k].v.colour, p, 4);
+        if (colours)
+            c3[k].v.colour = colours[at + i];
+        c3[k].v.u = p[1];
+        c3[k].v.v = p[2];
+    }
+    /* Clipped to the five planes in turn. */
+    memcpy(poly[0], c3, 3 * sizeof *c3);
+    n = 3;
+    for (plane = 0; plane < 5 && n >= 3; ++plane) {
+        const Corner *in = poly[plane & 1];
+        Corner *out = poly[(plane + 1) & 1];
+        int m2 = 0;
+        for (a = 0; a < n; ++a) {
+            const Corner *pa = &in[a], *pb = &in[a + 1 < n ? a + 1 : 0];
+            const float da = clip_distance(plane, pa->view), db = clip_distance(plane, pb->view);
+            if (da >= 0.0f)
+                out[m2++] = *pa;
+            if ((da >= 0.0f) != (db >= 0.0f)) {
+                const float f = da / (da - db);
+                Corner *o = &out[m2++];
+                o->v.x = pa->v.x + (pb->v.x - pa->v.x) * f;
+                o->v.y = pa->v.y + (pb->v.y - pa->v.y) * f;
+                o->v.z = pa->v.z + (pb->v.z - pa->v.z) * f;
+                o->v.u = pa->v.u + (pb->v.u - pa->v.u) * f;
+                o->v.v = pa->v.v + (pb->v.v - pa->v.v) * f;
+                o->v.colour = lerp_colour(pa->v.colour, pb->v.colour, f);
+                for (r = 0; r < 3; ++r)
+                    o->view[r] = pa->view[r] + (pb->view[r] - pa->view[r]) * f;
+            }
+        }
+        n = m2;
+    }
+    if (n < 3)
+        return;
+    {
+        const Corner *done = poly[5 & 1];
+        if (g_clip_count + 3 * (n - 2) > sizeof g_clip / sizeof g_clip[0])
+            clip_flush(sub, sky);
+        for (a = 1; a + 1 < n; ++a) {
+            g_clip[g_clip_count++] = done[0].v;
+            g_clip[g_clip_count++] = done[a].v;
+            g_clip[g_clip_count++] = done[a + 1].v;
+        }
     }
 }
 
@@ -2054,8 +2185,8 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
         const uint8_t *gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
         uint32_t t;
         for (t = 0; t + 2 < sub->indices; t += 3) {
-            Corner c3[3], poly[2][9];
-            int near_any = 0, drop = 0, n, plane, a;
+            Corner c3[3];
+            int near_any = 0, drop = 0;
             /* A group wholly inside the guard frustum: none of its triangles is dropped. */
             if (group && t % (3 * GROUP) == 0) {
                 const float *g = group + (t / (3 * GROUP)) * 4;
@@ -2100,67 +2231,54 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                 continue;
             if (near_cull && (c3[0].view[2] < NEAR_PLANE || c3[1].view[2] < NEAR_PLANE || c3[2].view[2] < NEAR_PLANE))
                 continue;
-            /* Wholly outside one of the planes it is clipped to: the clipping keeps nothing of it
-             * (the same test it makes), so its colours are not fetched from the GPU's memory. */
-            for (plane = 0; plane < 5; ++plane)
-                if (clip_distance(plane, c3[0].view) < 0.0f && clip_distance(plane, c3[1].view) < 0.0f
-                    && clip_distance(plane, c3[2].view) < 0.0f)
-                    break;
-            if (plane < 5)
-                continue;
-            for (k = 0; k < 3; ++k) {
-                const uint32_t i = idx[t + k];
-                float p[3];
-                memcpy(p, gpu + (size_t)i * 24 + 12, 12);
-                memcpy(&c3[k].v.colour, p, 4);
-                if (colours)
-                    c3[k].v.colour = colours[at + i];
-                c3[k].v.u = p[1];
-                c3[k].v.v = p[2];
-            }
-            /* Clipped to the five planes in turn. */
-            memcpy(poly[0], c3, sizeof c3);
-            n = 3;
-            for (plane = 0; plane < 5 && n >= 3; ++plane) {
-                const Corner *in = poly[plane & 1];
-                Corner *out = poly[(plane + 1) & 1];
-                int m2 = 0;
-                for (a = 0; a < n; ++a) {
-                    const Corner *pa = &in[a], *pb = &in[a + 1 < n ? a + 1 : 0];
-                    const float da = clip_distance(plane, pa->view), db = clip_distance(plane, pb->view);
-                    if (da >= 0.0f)
-                        out[m2++] = *pa;
-                    if ((da >= 0.0f) != (db >= 0.0f)) {
-                        const float f = da / (da - db);
-                        Corner *o = &out[m2++];
-                        o->v.x = pa->v.x + (pb->v.x - pa->v.x) * f;
-                        o->v.y = pa->v.y + (pb->v.y - pa->v.y) * f;
-                        o->v.z = pa->v.z + (pb->v.z - pa->v.z) * f;
-                        o->v.u = pa->v.u + (pb->v.u - pa->v.u) * f;
-                        o->v.v = pa->v.v + (pb->v.v - pa->v.v) * f;
-                        o->v.colour = lerp_colour(pa->v.colour, pb->v.colour, f);
-                        for (r = 0; r < 3; ++r)
-                            o->view[r] = pa->view[r] + (pb->view[r] - pa->view[r]) * f;
-                    }
-                }
-                n = m2;
-            }
-            if (n < 3)
-                continue;
-            {
-                const Corner *done = poly[5 & 1];
-                if (g_clip_count + 3 * (n - 2) > sizeof g_clip / sizeof g_clip[0])
-                    clip_flush(sub, sky);
-                for (a = 1; a + 1 < n; ++a) {
-                    g_clip[g_clip_count++] = done[0].v;
-                    g_clip[g_clip_count++] = done[a].v;
-                    g_clip[g_clip_count++] = done[a + 1].v;
-                }
-            }
+            clip_triangle(c3, idx, t, gpu, colours, at, sub, sky);
         }
         clip_flush(sub, sky);
         at += sub->vertices;
     }
+}
+
+/* The triangles draw_mesh_guarded found dropped for one instance (g_drop[first..first+count),
+ * in submesh order), clipped as clip_mesh would, without testing every triangle again. */
+static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colours, uint32_t first, uint32_t count) {
+    const XlvMesh *mesh = &g_w.meshes[mesh_index];
+    float rows[12];
+    uint32_t e, s = ~0u, at = 0, done_s = 0;
+    const XlvSubmesh *sub = NULL;
+    const uint16_t *idx = NULL;
+    const float *q = NULL;
+    const uint8_t *gpu = NULL;
+    int r, k;
+    for (r = 0; r < 3; ++r)
+        for (k = 0; k < 4; ++k)
+            rows[r * 4 + k] = m[k * 4 + r];
+    for (e = first; e < first + count; ++e) {
+        const uint32_t es = g_drop[e] >> 20, t = (g_drop[e] & 0xFFFFFu) * 3;
+        Corner c3[3];
+        if (es != s) {
+            if (sub)
+                clip_flush(sub, 0);
+            /* The colours' offset: the vertices of the submeshes before it. */
+            for (; done_s < es; ++done_s)
+                at += g_w.submeshes[mesh->first_submesh + done_s].vertices;
+            s = es;
+            sub = &g_w.submeshes[mesh->first_submesh + s];
+            idx = g_w.indices + sub->first_index;
+            q = g_w.cpos + (size_t)sub->first_vertex * 3;
+            gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
+        }
+        ++g_clip_exact;
+        for (k = 0; k < 3; ++k) {
+            const float *p = q + (size_t)idx[t + k] * 3;
+            c3[k].v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
+            c3[k].v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
+            c3[k].v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
+            to_view(&c3[k]);
+        }
+        clip_triangle(c3, idx, t, gpu, colours, at, sub, 0);
+    }
+    if (sub)
+        clip_flush(sub, 0);
 }
 
 /* The clipped pieces through the same shader as the rest (world-space corners, identity rows):
@@ -2205,7 +2323,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0;
     int phase;
     static uint32_t mobys_posed;
-    int current_decl = -1, use_cells, shaders;
+    int current_decl = -1, use_cells, shaders, guarded;
+    uint32_t drop_from;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
     uint32_t nclipped = 0;
     static const float guard_normal[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f},
@@ -2368,22 +2487,30 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 continue;
             }
             shader_matrix(in->matrix, sky ? c->eye : NULL);
+            guarded = 0;
+            drop_from = g_drop_count;
+            g_drop_full = 0;
             if (g_debug_shrub_cpu && in->kind == 2)
                 ;
-            else if (!sky && leaves_guard(in->centre, in->radius))
+            else if (!sky && leaves_guard(in->centre, in->radius)) {
                 draw_mesh_guarded(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
-            else
+                guarded = 1;
+            } else
                 draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
-            /* Its dropped triangles, clipped, at once: the sky's must go under the level. */
+            /* Its dropped triangles, clipped, at once: the sky's must go under the level. Those
+             * draw_mesh_guarded found are clipped without being tested again. */
             if ((sky || leaves_guard(in->centre, in->radius) || (g_debug_shrub_cpu && in->kind == 2)) && !(g_debug == 3 && !sky)) {
+                const DWORD *own = in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL;
                 if (!sky)
                     tint(0xFF800080u);
                 clip_shader();
                 current_decl = -1;
-                clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
-                          in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL,
-                          sky, 0);
+                if (guarded && !g_drop_full)
+                    clip_recorded(in->matrix, in->mesh, own, drop_from, g_drop_count - drop_from);
+                else
+                    clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh, own, sky, 0);
             }
+            g_drop_count = drop_from;
             continue;
         }
         /* The instance's matrix: column-major for column vectors, which is D3D's row-vector one. */
@@ -2474,29 +2601,49 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     current_decl = own_colours;
                 }
                 shader_matrix(in->matrix, NULL);
-                if (leaves_guard(in->centre, in->radius))
+                if (leaves_guard(in->centre, in->radius)) {
+                    /* Its dropped triangles are kept for the clipping after the pass. */
+                    const uint32_t from = g_drop_count;
+                    g_drop_full = 0;
                     draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
-                else
+                    if (g_jobs_count == g_jobs_cap) {
+                        const uint32_t cap = g_jobs_cap ? g_jobs_cap * 2 : 512;
+                        ClipJob *grown = (ClipJob *)realloc(g_jobs, cap * sizeof *g_jobs);
+                        if (grown) {
+                            g_jobs = grown;
+                            g_jobs_cap = cap;
+                        }
+                    }
+                    if (g_jobs_count < g_jobs_cap) {
+                        ClipJob *job = &g_jobs[g_jobs_count++];
+                        job->ii = ii;
+                        job->first = from;
+                        job->count = g_drop_count - from;
+                        /* Not all recorded (memory), or the debugger's view that clips all of a
+                         * shrub: tested again, triangle by triangle. */
+                        job->again = g_drop_full || (g_debug_shrub_cpu && phase);
+                    }
+                } else {
                     draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+                }
                 ++words_drawn;
             }
             current_decl = -1;
 
+            /* The triangles the shader dropped, clipped: of the instances drawn above that reach
+             * past the guard frustum, as draw_mesh_guarded found them. */
             clip_shader();
-            for (v = 0; g_w.bounds && v < g_w.h.instances.count; ++v) {
-                const float *b = g_w.bounds + v * 4;
-                const XlvInstance *in = &g_w.instances[v];
-                if ((in->kind == 2) != phase)
-                    continue;
-                if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
-                    continue;
-                if (g_w.occl && g_w.occl[v] != PVS_ALWAYS && !pvs_visible(g_w.occl[v]))
-                    continue;
-                if (shrub_hidden(v))
-                    continue;
-                clip_mesh(in->matrix, NULL, in->mesh,
-                          in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0, 0);
+            for (v = 0; v < g_jobs_count; ++v) {
+                const ClipJob *job = &g_jobs[v];
+                const XlvInstance *in = &g_w.instances[job->ii];
+                const DWORD *own = in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL;
+                if (job->again)
+                    clip_mesh(in->matrix, NULL, in->mesh, own, 0, 0);
+                else if (job->count)
+                    clip_recorded(in->matrix, in->mesh, own, job->first, job->count);
             }
+            g_jobs_count = 0;
+            g_drop_count = 0;
         }
         g_shrub_pass = 0;
     }

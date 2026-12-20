@@ -612,6 +612,12 @@ float decibels(double level) {
 }
 
 // One render's frames counted, under g_lock; a stretch's report when it is over.
+#if defined(OPENRAC_XBOX)
+// note_mix's latest line, not yet written (openrac_sound_take_report); under g_lock.
+std::array<char, 320> g_mix_report{};
+bool g_mix_report_ready = false;
+#endif
+
 void note_mix(std::span<const float> out) {
 #if defined(OPENRAC_XBOX)
     // Always on the Xbox for now: its level's sound effects came out silent (boot69).
@@ -646,6 +652,25 @@ void note_mix(std::span<const float> out) {
     if (m.frames >= kStatsSeconds * audio::kOutputRate) {
         const double rms = std::sqrt(m.square_sum / static_cast<double>(m.frames * 2));
 
+#if defined(OPENRAC_XBOX)
+        // The Xbox mixes on a thread above the game's, which must not wait for the log (its lock
+        // and its disk): the line is kept for openrac_sound_take_report, under g_lock as here.
+        std::snprintf(
+            g_mix_report.data(),
+            g_mix_report.size(),
+            "sound mix: %u s, peak %.1f dBFS, RMS %.1f dBFS, limited %.2f%% of frames (lowest gain "
+            "%.2f), up to %u voices and %u streams, %u samples not a number",
+            static_cast<unsigned>(m.frames / audio::kOutputRate),
+            decibels(m.peak),
+            decibels(rms),
+            100.0 * static_cast<double>(m.limited) / static_cast<double>(m.frames),
+            static_cast<double>(m.lowest),
+            static_cast<unsigned>(m.voices),
+            static_cast<unsigned>(m.streams),
+            static_cast<unsigned>(m.not_finite)
+        );
+        g_mix_report_ready = true;
+#else
         log::info(
             "sound mix: {} s, peak {:.1f} dBFS, RMS {:.1f} dBFS, limited {:.2f}% of frames (lowest "
             "gain "
@@ -659,6 +684,7 @@ void note_mix(std::span<const float> out) {
             m.streams,
             m.not_finite
         );
+#endif
         m = {};
     }
 }
@@ -1586,6 +1612,11 @@ void openrac_sound_render_float(float* interleaved, size_t frames) {
     // While the port's menu holds the game, the device plays silence.
     if (g_sound_held) {
         std::fill(out.begin(), out.end(), 0.0f);
+#if defined(OPENRAC_XBOX)
+        // The music's voices stop too; they start again where the books left them.
+        openrac_xbox_music_begin();
+        openrac_xbox_music_end();
+#endif
         return;
     }
 
@@ -1621,6 +1652,24 @@ void openrac_sound_render(int16_t* interleaved, size_t frames) {
     const audio::Limiter::Taken taken = limiter.take();
 
     openrac_sound_limited(taken.limited, taken.lowest);
+}
+
+int openrac_sound_take_report(char* out, size_t size) {
+#if defined(OPENRAC_XBOX)
+    std::lock_guard lock(g_lock);
+
+    // No line waiting, or nowhere to put it.
+    if (!g_mix_report_ready || out == nullptr || size == 0) {
+        return 0;
+    }
+    std::snprintf(out, size, "%s", g_mix_report.data());
+    g_mix_report_ready = false;
+    return 1;
+#else
+    (void)out;
+    (void)size;
+    return 0;
+#endif
 }
 
 void openrac_sound_limited(size_t limited, float lowest) {
