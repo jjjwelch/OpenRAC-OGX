@@ -11,12 +11,21 @@
 #include <cstring>
 
 #include "common/ps2_float.h"
+#include "common/ps2_native.h"
 #include "openrac/guest.h"
 
 namespace openrac::game::rac1 {
 namespace {
 
 using namespace openrac::ps2;
+#if defined(OPENRAC_XBOX)
+// On the Xbox the game thread replays every shrub each frame (xbox/gfx/gs_hooks.cpp): the host's
+// floats (common/ps2_native.h), which only move a verdict on an exact boundary.
+using openrac::ps2n::add;
+using openrac::ps2n::mul;
+using openrac::ps2n::rsqrt;
+using openrac::ps2n::sub;
+#endif
 
 // Reads a `T` at a guest address; 0 when it lies outside `ram`.
 template <typename T>
@@ -458,6 +467,40 @@ std::vector<host::ShrubDraw> shrub_proc(
     }
 
     return out;
+}
+
+ShrubHiding shrub_hiding(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table
+) {
+    ShrubHiding h;
+    const s32 classes = at<s32>(ram, a.moby_end + kClassCount);
+
+    // No class table, or shrub globals not set up: nothing known.
+    if (class_table == 0 || classes <= 0 || classes > 0x100) {
+        return h;
+    }
+
+    // Each class: left out whole, or each instance by its draw distance.
+    for (s32 c = 0; c < classes; ++c) {
+        const auto cls = at<std::uint32_t>(ram, class_table + 4 * static_cast<std::uint32_t>(c));
+        const std::uint16_t instances = at<std::uint16_t>(ram, cls + 0x16);
+
+        // Mode bit 0 leaves the whole class out.
+        if ((at<std::uint16_t>(ram, cls + 0x14) & 1) != 0) {
+            ++h.classes;
+            h.class_instances += instances;
+            continue;
+        }
+
+        const auto first = at<std::uint32_t>(ram, cls + 0x18);
+
+        // An instance whose draw distance is 0 is skipped.
+        for (std::uint32_t n = 0; n < instances; ++n) {
+            h.no_distance += at<u32>(ram, first + 0x20 * n + 0x10) == 0 ? 1 : 0;
+        }
+    }
+
+    return h;
 }
 
 }  // namespace openrac::game::rac1

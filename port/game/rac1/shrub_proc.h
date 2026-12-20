@@ -29,4 +29,16 @@ std::vector<host::ShrubDraw> shrub_proc(
     std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table
 );
 
+// What the game has hidden of the level's shrubs (for the logs): the classes whose mode bit 0
+// leaves them out and the instances they hold, and the instances of the other classes whose
+// draw distance is 0. All zero when the shrub globals or `class_table` are not usable.
+struct ShrubHiding {
+    int classes = 0;          // classes left out by mode bit 0
+    int class_instances = 0;  // the instances in those classes
+    int no_distance = 0;      // instances of drawn classes with a draw distance of 0
+};
+ShrubHiding shrub_hiding(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table
+);
+
 }  // namespace openrac::game::rac1

@@ -85,7 +85,10 @@ static struct {
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
     uint16_t *occl;                 /* per instance: its visibility word (PVS_ALWAYS when none) */
-    uint32_t *word_list, word_count; /* the static instances with a word: drawn directly when visible */
+    uint32_t *word_list, word_count; /* the static instances drawn directly: those with a word (when
+                                      * visible) and the shrubs (when the game draws them) */
+    uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
+    uint32_t shrub_total;           /* the level's shrubs, in the game's order */
     uint8_t *pvs;                   /* the game's baked camera grid (scene/pvs.h), or NULL */
     uint32_t pvs_bytes;
     uint8_t mask[128];              /* this frame's visibility mask */
@@ -225,6 +228,9 @@ static void unload(void) {
     free(g_w.occl);
     free(g_w.pvs);
     free(g_w.word_list);
+    free(g_w.shrub_of);
+    g_w.shrub_of = NULL;
+    g_w.shrub_total = 0;
     free(g_w.qbox);
     if (g_w.class_vertices) {
         uint32_t k;
@@ -1033,6 +1039,12 @@ static int load(int number) {
         b[2] = in->centre[2];
         b[3] = (in->kind == 3 || in->mesh >= g_w.h.meshes.count) ? -1.0f : in->radius;
     }
+    /* The shrubs' numbers: the level file has them in the game's order (make_levels.py writes
+     * every one of the export's, which keeps the game's), so the nth is the game's nth. */
+    g_w.shrub_of = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
+    g_w.shrub_total = 0;
+    for (i = 0; g_w.shrub_of && i < g_w.h.instances.count; ++i)
+        g_w.shrub_of[i] = g_w.instances[i].kind == 2 ? g_w.shrub_total++ : ~0u;
     g_w.number = number;
     n = g_w.h.instances.count;
     log_line("world: level %d loaded, %d instances, in %d ms", number, (int)n, (int)(GetTickCount() - start));
@@ -1074,6 +1086,16 @@ static int sphere_in_view(const openrac_gs_world *c, const float *centre, float 
 
 /* The instances to draw directly: the sky's shells first, then (`statics`) the static ones in
  * view. */
+/* What the game's shrub renderer drew of each of the level's shrubs this frame (openrac_gs_world's
+ * shrub_alpha), or NULL when not known (every shrub drawn); the shrubs left out for it. */
+static const uint8_t *g_shrub_alpha;
+static uint32_t g_shrubs_hidden;
+
+/* Whether instance `i` is a shrub the game did not draw this frame. */
+static int shrub_hidden(uint32_t i) {
+    return g_shrub_alpha && g_w.shrub_of && g_w.shrub_of[i] != ~0u && g_shrub_alpha[g_w.shrub_of[i]] == 0;
+}
+
 static uint32_t cull(const openrac_gs_world *c, int statics) {
     const float r[3] = {-c->left[0], -c->left[1], -c->left[2]};
     const float hx = sqrtf(1.0f + c->tan_x * c->tan_x), hy = sqrtf(1.0f + c->tan_y * c->tan_y);
@@ -1088,6 +1110,10 @@ static uint32_t cull(const openrac_gs_world *c, int statics) {
             continue;
         if (g_w.occl && g_w.occl[i] != PVS_ALWAYS && !pvs_visible(g_w.occl[i]))
             continue;
+        if (shrub_hidden(i)) {
+            ++g_shrubs_hidden;
+            continue;
+        }
         d[0] = in->centre[0] - c->eye[0];
         d[1] = in->centre[1] - c->eye[1];
         d[2] = in->centre[2] - c->eye[2];
@@ -1121,6 +1147,7 @@ static void forget_state(void) {
 }
 
 static uint32_t g_draws; /* draw calls this frame */
+
 
 /* Sets what `sub` needs and draws it, with its vertices from `stream` and colours from `colours`
  * (NULL: its own). Sets only what changed since the last (g_set). */
@@ -1533,14 +1560,18 @@ static void build_cells(void) {
 
     /* The instances with a visibility word are not recorded: a recorded buffer per word (973 in
      * Veldin) ran out of memory (boot81-82). They are drawn directly, those the camera's cell
-     * can see; the always-visible rest is recorded by area. */
+     * can see; the always-visible rest is recorded by area. The shrubs are drawn directly too,
+     * those the game's shrub renderer draws this frame (it hides some: boot83's dirt patch
+     * across Veldin's hangar doorway). */
     word_group = NULL;
     words = NULL;
     g_w.word_list = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
     g_w.word_count = 0;
     for (i = 0; g_w.word_list && i < g_w.h.instances.count; ++i) {
         const XlvInstance *in = &g_w.instances[i];
-        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !g_w.occl || g_w.occl[i] == PVS_ALWAYS)
+        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
+            continue;
+        if (in->kind != 2 && (!g_w.occl || g_w.occl[i] == PVS_ALWAYS))
             continue;
         g_w.word_list[g_w.word_count++] = i;
     }
@@ -1571,7 +1602,7 @@ static void build_cells(void) {
         y = (uint32_t)((in->centre[1] - lo[1]) / side);
         if (x >= nx) x = nx - 1;
         if (y >= ny) y = ny - 1;
-        if (g_w.word_list && g_w.occl && g_w.occl[i] != PVS_ALWAYS)
+        if (g_w.word_list && (in->kind == 2 || (g_w.occl && g_w.occl[i] != PVS_ALWAYS)))
             continue; /* drawn directly (above) */
         cell_of[i] = (y * nx + x) * 2 + (in->draw_distance > 0.0f ? 1 : 0);
         ++count[cell_of[i]];
@@ -1639,7 +1670,7 @@ static void build_cells(void) {
     }
     log_line("world: %d instances recorded in %d groups' command buffers, %d KB", (int)statics, (int)ngroups,
              (int)(g_w.cell_bytes / 1024));
-    log_line("world: %d instances with the game's visibility words, drawn directly when seen (%d bytes of its camera grid)",
+    log_line("world: %d instances with the game's visibility words or shrubs, drawn directly when seen (%d bytes of its camera grid)",
              (int)g_w.word_count, (int)g_w.pvs_bytes, 0);
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
 }
@@ -2153,6 +2184,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     forget_state();
     g_draws = 0;
     g_clip_tris = 0;
+    g_shrubs_hidden = 0;
+    /* The game's verdict on each shrub, when it is for this level's shrubs. */
+    g_shrub_alpha = (c->shrub_count != 0 && c->shrub_count == g_w.shrub_total) ? c->shrub_alpha : NULL;
     /* The chip does not clip a triangle at the near plane: one with a corner behind the camera
      * is drawn smeared across the screen (long streaks from buildings near the camera). Such
      * triangles are dropped instead (D3DDCC_CULLPRIMITIVE: any corner outside the depth range),
@@ -2301,7 +2335,13 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             const uint32_t ii = g_w.word_list[v];
             const XlvInstance *in = &g_w.instances[ii];
             const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
-            if (!pvs_visible(g_w.occl[ii]) || !sphere_in_view(c, in->centre, in->radius))
+            if (g_w.occl && !pvs_visible(g_w.occl[ii]))
+                continue;
+            if (shrub_hidden(ii)) {
+                ++g_shrubs_hidden;
+                continue;
+            }
+            if (!sphere_in_view(c, in->centre, in->radius))
                 continue;
             if (in->draw_distance > 0.0f) {
                 const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
@@ -2326,6 +2366,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
                 continue;
             if (g_w.occl && g_w.occl[v] != PVS_ALWAYS && !pvs_visible(g_w.occl[v]))
+                continue;
+            if (shrub_hidden(v))
                 continue;
             in = &g_w.instances[v];
             clip_mesh(in->matrix, NULL, in->mesh,
@@ -2419,14 +2461,15 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (report_at == 0)
         report_at = GetTickCount();
     if (GetTickCount() - report_at >= 10000) {
-        char line[260];
+        char line[340];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run, %lu seen by word; %lu triangles clipped",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run, %lu drawn directly, %lu shrubs the game left out; %lu triangles clipped",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
                   (unsigned long)c->moby_count, (unsigned long)mobys_posed, (unsigned long)(g_posed_vertices / frames),
-                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)g_clip_tris);
+                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)g_shrubs_hidden,
+                  (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */

@@ -44,6 +44,7 @@ typedef struct openrac_gs_target {
  * (-1: the frame has none), and the game's camera. */
 #define OPENRAC_GS_MOBYS 384
 #define OPENRAC_GS_JOINTS 1536
+#define OPENRAC_GS_SHRUBS 4096
 typedef struct openrac_gs_moby {
     int32_t class_id;
     float matrix[16]; /* column-major, game units, its scale included */
@@ -62,6 +63,12 @@ typedef struct openrac_gs_world {
     uint16_t palette_joints[OPENRAC_GS_MOBYS];
     uint32_t joint_count;
     float joints[OPENRAC_GS_JOINTS][12];
+    /* What the game's shrub renderer (ShrubProc, game/rac1/shrub_proc.h) draws of each shrub this
+     * frame, in the level's order (the level file's shrubs, in turn): 0 not drawn (culled, hidden
+     * by the game, its class left out), 0x80 drawn whole, between them its fading alpha.
+     * shrub_count 0: not known (every shrub is drawn as the level file has it). */
+    uint32_t shrub_count;
+    uint8_t shrub_alpha[OPENRAC_GS_SHRUBS];
 } openrac_gs_world;
 
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
