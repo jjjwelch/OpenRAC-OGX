@@ -965,11 +965,12 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
             }
         }
         // How often the game asks, and how often a pose is worked out: in the log every 600 ticks.
-        static long calls = 0, worked = 0, report_at = 0;
+        static long calls = 0, worked = 0, report_at = 0, marked = 0, offered = 0;
         ++calls;
         if (g_frame - report_at >= 600) {
-            log::info("joint poses: {} asked for, {} worked out, in {} ticks", calls, worked, g_frame - report_at);
-            calls = worked = 0;
+            log::info("joint poses: {} asked for, {} worked out, in {} ticks; {} of {} joints marked", calls, worked,
+                      g_frame - report_at, marked, offered);
+            calls = worked = marked = offered = 0;
             report_at = g_frame;
         }
         if (found == nullptr) {
@@ -988,6 +989,10 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
         // The marks' byte 0x7F is the joint count (game_host.h); never more than the pose has.
         const std::size_t count = std::min<std::size_t>(mark[0x7F], pose.size());
 
+        offered += static_cast<long>(pose.size());
+        for (std::size_t j = 0; j < count; ++j) {
+            marked += mark[j] != 0 ? 1 : 0;
+        }
         // Each marked joint's matrix goes to the scratchpad at 0x70000000, 0x40 bytes a joint.
         for (std::size_t j = 0; j < count; ++j) {
             // A joint not marked keeps what the game wrote.

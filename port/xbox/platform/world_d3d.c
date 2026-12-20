@@ -83,9 +83,10 @@ static struct {
     XlvSubmesh *submeshes;
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
-    int16_t *qpos;                  /* the vertices' positions, 16 bits a coordinate in their mesh's box */
+    float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
+                                     * GPU's copy is write-combined: uncached, slow to read) */
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
-    uint8_t **class_vertices;       /* per moby class: a skinned mesh's vertices in cached memory */
+    uint8_t **class_vertices;       /* per moby class: a skinned mesh's positions (12 bytes each) in cached memory */
     float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
     float *groups;                  /* per 32 triangles of a submesh: a sphere round them (4 floats) */
     uint32_t *sub_groups;           /* per submesh: its first group */
@@ -127,7 +128,7 @@ static int g_use_cells = 1;
  * negative, so D3DDCC_CULLPRIMITIVE drops its triangle: the chip does not clip at the near plane,
  * and the reciprocal of w that Direct3D's appended viewport code takes is clamped, so such a
  * corner landed near the middle of the screen (the band from a building to Ratchet's feet). */
-static DWORD g_shader_own, g_shader_inst;
+static DWORD g_shader_own, g_shader_inst, g_shader_posed;
 static int g_shader_tried;
 /* The shader for the level's meshes: c0-c2 the instance's rows, c4-c7 the camera's, c8 (1, near,
  * 0, -1), c9 (guard, 1 / guard, z scale, w scale: 1, 0 for depth as is; 0, 0.5 for the sky, at mid depth
@@ -204,7 +205,7 @@ static void unload(void) {
     free(g_w.submeshes);
     free(g_w.instances);
     free(g_w.sub_streams);
-    free(g_w.qpos);
+    free(g_w.cpos);
     free(g_w.qbox);
     if (g_w.class_vertices) {
         uint32_t k;
@@ -353,11 +354,9 @@ static void quantise(const uint8_t *vertices) {
             const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
             for (v = 0; v < sub->vertices; ++v) {
                 const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + v) * 24);
-                int16_t *q = g_w.qpos + (size_t)(sub->first_vertex + v) * 3;
-                for (k = 0; k < 3; ++k) {
-                    const float f = (p[k] - box[k]) / box[3];
-                    q[k] = (int16_t)(f >= 0 ? f + 0.5f : f - 0.5f);
-                }
+                float *q = g_w.cpos + (size_t)(sub->first_vertex + v) * 3;
+                for (k = 0; k < 3; ++k)
+                    q[k] = p[k];
             }
         }
     }
@@ -896,10 +895,10 @@ static int load(int number) {
     /* The vertices are read into cached memory first, to make the small copy of their positions
      * the clipping looks through (write-combined memory is slow to read), then handed over. */
     staged = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
-    g_w.qpos = (int16_t *)malloc((size_t)g_w.h.vertices.count * 6 + 6);
+    g_w.cpos = (float *)malloc((size_t)g_w.h.vertices.count * 12 + 12);
     g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
     if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !staged || !g_w.qpos || !g_w.qbox
+        || !staged || !g_w.cpos || !g_w.qbox
         || !read_at(f, g_w.h.colours.offset, g_w.colour_mem, g_w.h.colours.count * 4)) {
         free(staged);
         CloseHandle(f);
@@ -932,9 +931,12 @@ static int load(int number) {
             count += g_w.submeshes[mesh->first_submesh + s2].vertices;
         if (k->first_skin + count > g_w.h.skins.count)
             continue;
-        g_w.class_vertices[i] = (uint8_t *)malloc((size_t)count * 24);
-        if (g_w.class_vertices[i])
-            memcpy(g_w.class_vertices[i], staged + (size_t)first * 24, (size_t)count * 24);
+        g_w.class_vertices[i] = (uint8_t *)malloc((size_t)count * 12);
+        if (g_w.class_vertices[i]) {
+            uint32_t v2;
+            for (v2 = 0; v2 < count; ++v2)
+                memcpy(g_w.class_vertices[i] + (size_t)v2 * 12, staged + (size_t)(first + v2) * 24, 12);
+        }
     }
     sky_build(staged);
     free(staged);
@@ -1137,8 +1139,7 @@ int openrac_xbox_world_skinned(int level, int32_t class_id) {
     return 0;
 }
 
-static uint8_t *g_posed;
-static uint32_t g_posed_cap, g_posed_vertices;
+static uint32_t g_posed_vertices;
 
 /* Posed vertices go straight into a ring of write-combined memory the chip reads, three frames'
  * slots, each slot reused once the chip is past the frame that filled it (its fence). Drawn from
@@ -1176,22 +1177,24 @@ static void ring_end_frame(DWORD fence) {
     g_ring_fence[g_ring_slot] = fence;
 }
 
-/* `count` vertices from `src` posed by the palette into `out` (24 bytes each). */
+/* `count` positions from `src` posed by the palette into `out` (12 bytes each, both). */
 static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin, uint32_t count,
                           const float (*joints)[12], uint32_t nj) {
     uint32_t i;
     for (i = 0; i < count; ++i) {
-        const float *p = (const float *)(src + (size_t)i * 24);
+        const float *p = (const float *)(src + (size_t)i * 12);
         const uint8_t *sk = skin + (size_t)i * 8;
-        float o[6];
-        memcpy(o, p, 24);
+        float *o = (float *)(out + (size_t)i * 12);
+        float x = p[0], y = p[1], z = p[2];
         if (sk[4] == 255 && sk[0] < nj) {
             /* One joint, the most usual: its matrix as it is. */
             const float *m = joints[sk[0]];
-            o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
-            o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
-            o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
-        } else {
+            o[0] = x * m[0] + y * m[3] + z * m[6] + m[9];
+            o[1] = x * m[1] + y * m[4] + z * m[7] + m[10];
+            o[2] = x * m[2] + y * m[5] + z * m[8] + m[11];
+            continue;
+        }
+        {
             float m[12] = {0};
             int j, e, any = 0;
             for (j = 0; j < 4; ++j) {
@@ -1205,12 +1208,15 @@ static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin,
                 any = 1;
             }
             if (any) {
-                o[0] = p[0] * m[0] + p[1] * m[3] + p[2] * m[6] + m[9];
-                o[1] = p[0] * m[1] + p[1] * m[4] + p[2] * m[7] + m[10];
-                o[2] = p[0] * m[2] + p[1] * m[5] + p[2] * m[8] + m[11];
+                o[0] = x * m[0] + y * m[3] + z * m[6] + m[9];
+                o[1] = x * m[1] + y * m[4] + z * m[7] + m[10];
+                o[2] = x * m[2] + y * m[5] + z * m[8] + m[11];
+            } else {
+                o[0] = x;
+                o[1] = y;
+                o[2] = z;
             }
         }
-        memcpy(out + (size_t)i * 24, o, 24);
     }
 }
 
@@ -1221,51 +1227,36 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     const uint32_t nj = c->palette_joints[v];
     const uint8_t *src = g_w.class_vertices[k], *skin = g_w.skins + (size_t)cls->first_skin * 8;
     const uint32_t first = g_w.submeshes[mesh->first_submesh].first_vertex;
-    uint32_t count = 0, s, bytes;
+    uint32_t count = 0, s, bytes, base;
     uint64_t t0 = cycles_now(), t1;
     for (s = 0; s < mesh->submeshes; ++s)
         count += g_w.submeshes[mesh->first_submesh + s].vertices;
-    bytes = (count * 24 + 15) & ~15u;
+    bytes = (count * 12 + 15) & ~15u;
+    /* No room in the ring (or no posed shader): drawn in its bind pose instead. */
+    if (!g_ring || !g_shader_posed || g_ring_at + bytes > RING_SLOT_BYTES
+        || g_ring_headers_used + mesh->submeshes > RING_HEADERS)
+        return 0;
     g_posed_vertices += count;
-    if (g_ring && g_ring_at + bytes <= RING_SLOT_BYTES && g_ring_headers_used + mesh->submeshes <= RING_HEADERS) {
-        const uint32_t base = (uint32_t)g_ring_slot * RING_SLOT_BYTES + g_ring_at;
-        pose_vertices(g_ring + base, src, skin, count, joints, nj);
-        g_ring_at += bytes;
-        t1 = cycles_now();
-        g_pose_cycles += t1 - t0;
-        for (s = 0; s < mesh->submeshes; ++s) {
-            const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
-            D3DVertexBuffer *vb = &g_ring_vb[g_ring_slot][g_ring_headers_used++];
-            XGSetVertexBufferHeader(sub->vertices * 24, 0, 0, 0, vb, base + (sub->first_vertex - first) * 24);
-            D3DResource_Register((D3DResource *)vb, g_ring);
-            D3DDevice_SetStreamSource(0, vb, 24);
-            submesh_state(sub, 0);
-            D3DDevice_FlushVertexCache(); /* the chip keeps transformed vertices by index */
-            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
-            ++g_draws;
-        }
-        g_posedraw_cycles += cycles_now() - t1;
-        return 1;
-    }
-    /* No room in the ring: from the processor's memory, as before. */
-    if (count * 24 > g_posed_cap) {
-        uint8_t *grown = (uint8_t *)realloc(g_posed, count * 24);
-        if (!grown)
-            return 0;
-        g_posed = grown;
-        g_posed_cap = count * 24;
-    }
-    pose_vertices(g_posed, src, skin, count, joints, nj);
+    base = (uint32_t)g_ring_slot * RING_SLOT_BYTES + g_ring_at;
+    pose_vertices(g_ring + base, src, skin, count, joints, nj);
+    g_ring_at += bytes;
     t1 = cycles_now();
     g_pose_cycles += t1 - t0;
+    D3DDevice_SetVertexShader(g_shader_posed);
     for (s = 0; s < mesh->submeshes; ++s) {
-        const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+        const uint32_t si = mesh->first_submesh + s;
+        const XlvSubmesh *sub = &g_w.submeshes[si];
+        D3DVertexBuffer *vb = &g_ring_vb[g_ring_slot][g_ring_headers_used++];
+        XGSetVertexBufferHeader(sub->vertices * 12, 0, 0, 0, vb, base + (sub->first_vertex - first) * 12);
+        D3DResource_Register((D3DResource *)vb, g_ring);
+        D3DDevice_SetStreamSource(0, vb, 12);
+        D3DDevice_SetStreamSource(1, &g_w.sub_streams[si], 24);
         submesh_state(sub, 0);
         D3DDevice_FlushVertexCache(); /* the chip keeps transformed vertices by index */
-        D3DDevice_DrawIndexedVerticesUP(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index,
-                                        g_posed + (size_t)(sub->first_vertex - first) * 24, 24);
+        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
         ++g_draws;
     }
+    D3DDevice_SetVertexShader(g_shader_own);
     g_posedraw_cycles += cycles_now() - t1;
     return 1;
 }
@@ -1275,6 +1266,13 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
 static const DWORD kDeclOwn[] = {
     D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
     D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR), D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+    D3DVSD_END()};
+/* Posed mobys: the posed positions from the ring (stream 0), colours and coordinates from the
+ * level's own vertices (stream 1). */
+static const DWORD kDeclPosed[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+    D3DVSD_STREAM(1), D3DVSD_SKIP(3), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+    D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
     D3DVSD_END()};
 static const DWORD kDeclInst[] = {
     D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
@@ -1304,6 +1302,9 @@ static int make_shaders(void) {
                                                 &g_shader_own, 0))
          && SUCCEEDED(D3DDevice_CreateVertexShader(kDeclInst, (const DWORD *)XGBuffer_GetBufferPointer(code),
                                                    &g_shader_inst, 0));
+    if (ok && FAILED(D3DDevice_CreateVertexShader(kDeclPosed, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                  &g_shader_posed, 0)))
+        g_shader_posed = 0;
     XGBuffer_Release(code);
     if (errors)
         XGBuffer_Release(errors);
@@ -1700,8 +1701,7 @@ static int dropped(const float *vv) {
  * the instance's own colours in the GPU's memory, or NULL. */
 static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
-    const float *box = g_w.qbox + mesh_index * 4;
-    float rows[12], qrows[12], slack, scale;
+    float rows[12], slack, scale;
     uint32_t s, at = 0;
     int r, k;
     for (r = 0; r < 3; ++r)
@@ -1712,15 +1712,8 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
         rows[7] += offset[1];
         rows[11] += offset[2];
     }
-    /* The same for the small copy: p = box + q * step. */
-    for (r = 0; r < 3; ++r) {
-        for (k = 0; k < 3; ++k)
-            qrows[r * 4 + k] = rows[r * 4 + k] * box[3];
-        qrows[r * 4 + 3] = rows[r * 4 + 3] + rows[r * 4] * box[0] + rows[r * 4 + 1] * box[1] + rows[r * 4 + 2] * box[2];
-    }
-    /* How far off the copy's corners can be: a step's half each way, scaled. */
-    slack = box[3] * 2.0f * (fabsf(rows[0]) + fabsf(rows[1]) + fabsf(rows[2]) + fabsf(rows[4]) + fabsf(rows[5])
-                             + fabsf(rows[6]) + fabsf(rows[8]) + fabsf(rows[9]) + fabsf(rows[10])) + 0.001f;
+    /* The cached copy is the GPU's positions exactly: only rounding to allow for. */
+    slack = 0.001f;
 
     scale = sqrtf(rows[0] * rows[0] + rows[4] * rows[4] + rows[8] * rows[8]);
     {
@@ -1733,7 +1726,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
     for (s = 0; s < mesh->submeshes; ++s) {
         const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
         const uint16_t *idx = g_w.indices + sub->first_index;
-        const int16_t *q = g_w.qpos + (size_t)sub->first_vertex * 3;
+        const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
         const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[mesh->first_submesh + s] * 4 : NULL;
         const uint8_t *gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
         uint32_t t;
@@ -1756,11 +1749,11 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
              * it saved little, so it went.) */
             ++g_clip_rough;
             for (k = 0; k < 3 && !near_any; ++k) {
-                const int16_t *p = q + (size_t)idx[t + k] * 3;
+                const float *p = q + (size_t)idx[t + k] * 3;
                 float w[3];
                 int i;
                 for (r = 0; r < 3; ++r)
-                    w[r] = qrows[r * 4] * p[0] + qrows[r * 4 + 1] * p[1] + qrows[r * 4 + 2] * p[2] + qrows[r * 4 + 3];
+                    w[r] = rows[r * 4] * p[0] + rows[r * 4 + 1] * p[1] + rows[r * 4 + 2] * p[2] + rows[r * 4 + 3];
                 for (i = 0; i < 5; ++i)
                     if (dot3(g_cc.plane[i], w) + g_cc.plane[i][3] < slack) {
                         near_any = 1;
@@ -1769,12 +1762,11 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
             }
             if (!near_any)
                 continue;
-            /* Exactly, from the GPU's vertices, as the shader tests them: the positions first, the
-             * colours and coordinates only for a triangle the shader drops. */
+            /* Exactly, from the cached copy of the GPU's positions, as the shader tests them; the
+             * colours and coordinates (from the GPU's memory) only for a triangle it drops. */
             ++g_clip_exact;
             for (k = 0; k < 3; ++k) {
-                float p[3];
-                memcpy(p, gpu + (size_t)idx[t + k] * 24, 12);
+                const float *p = q + (size_t)idx[t + k] * 3;
                 c3[k].v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
                 c3[k].v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
                 c3[k].v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
@@ -1801,7 +1793,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                 Corner *out = poly[(plane + 1) & 1];
                 int m2 = 0;
                 for (a = 0; a < n; ++a) {
-                    const Corner *pa = &in[a], *pb = &in[(a + 1) % n];
+                    const Corner *pa = &in[a], *pb = &in[a + 1 < n ? a + 1 : 0];
                     const float da = clip_distance(plane, pa->view), db = clip_distance(plane, pb->view);
                     if (da >= 0.0f)
                         out[m2++] = *pa;
