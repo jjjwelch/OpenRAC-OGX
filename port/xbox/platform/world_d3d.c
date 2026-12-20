@@ -128,6 +128,11 @@ static struct {
 /* Off: the direct path (an instance a draw), as before the command buffers; Black and White
  * together switch (openrac_xbox_world_toggle). */
 static int g_use_cells = 1;
+/* The debug view (Back and Black together, openrac_xbox_world_debug): 0 normal; 1 each kind
+ * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
+ * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
+static int g_debug;
+static DWORD g_tint; /* 0: none; else the colour the next draws are tinted with */
 
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
  * view and projection in c4-c7 (rows for column vectors), c8 = (1, the near plane, 0, -1). Two
@@ -1127,12 +1132,12 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
         D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
         g_set.tex = tex;
     }
-    if (textured != g_set.textured) {
-        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
-        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
+    if ((textured | (g_tint ? 2 : 0)) != g_set.textured) {
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, textured ? D3DTA_TEXTURE : (g_tint ? D3DTA_TFACTOR : D3DTA_DIFFUSE));
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, (textured && !g_tint) ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
         D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, textured ? D3DTA_TEXTURE : D3DTA_DIFFUSE);
         D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, textured ? D3DTA_DIFFUSE : D3DTA_TFACTOR);
-        g_set.textured = textured;
+        g_set.textured = textured | (g_tint ? 2 : 0);
     }
     if (textured) {
         const int address = g_w.tex_flags[sub->texture] & 3;
@@ -1461,7 +1466,7 @@ static void record_instance(uint32_t ii, int blended, int *shader) {
 /* One buffer of `n` instances: the opaque and cut-out submeshes, then the blended. NULL when it
  * could not be made (out of memory). */
 static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
-    uint32_t i, size = 8192, attempt;
+    uint32_t i, size = 1536, attempt;
     for (i = 0; i < n; ++i) {
         const XlvMesh *mesh = &g_w.meshes[g_w.instances[list[i]].mesh];
         uint32_t s;
@@ -1728,6 +1733,26 @@ static int pvs_visible(unsigned word) {
 void openrac_xbox_world_toggle(void) {
     g_use_cells = !g_use_cells;
     openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
+}
+
+/* Back and Black together: the next debug view. */
+void openrac_xbox_world_debug(void) {
+    static const char *const names[4] = {
+        "world: debug view off", "world: debug view: terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow",
+        "world: debug view: no terrain", "world: debug view: no clipped pieces"};
+    g_debug = (g_debug + 1) % 4;
+    openrac_xbox_log_info(names[g_debug]);
+}
+
+/* Tints the next draws (debug view 1) with `colour` (0: none); the texture factor is 0x80 grey
+ * scaled by two in the combiner, so these are half-bright. */
+static void tint(DWORD colour) {
+    if (g_debug != 1)
+        colour = 0;
+    if (colour == g_tint)
+        return;
+    g_tint = colour;
+    D3DDevice_SetRenderState(D3DRS_TEXTUREFACTOR, colour ? colour : 0xFFFFFFFFu);
 }
 
 /* The processor's cycle counter, for the time each part of the world takes. */
@@ -2151,7 +2176,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
     clip_camera(c);
     pvs_update(c->eye);
-    use_cells = g_use_cells && g_w.cells != NULL && shaders;
+    use_cells = g_use_cells && !g_debug && g_w.cells != NULL && shaders;
+    tint(0);
     nvis = cull(c, !use_cells);
     for (v = 0; v < nvis; ++v) {
         const uint32_t ii = g_w.visible[v];
@@ -2160,6 +2186,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
 
+        if (g_debug == 2 && in->kind == 0)
+            continue;
+        tint(in->kind == 0 ? 0xFF800000u : in->kind == 1 ? 0xFF008000u : in->kind == 2 ? 0xFF000080u : 0);
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
         if (shaders) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
@@ -2192,7 +2221,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             shader_matrix(in->matrix, sky ? c->eye : NULL);
             draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
             /* Its dropped triangles, clipped, at once: the sky's must go under the level. */
-            if (sky || leaves_guard(in->centre, in->radius)) {
+            if ((sky || leaves_guard(in->centre, in->radius)) && !(g_debug == 3 && !sky)) {
+                if (!sky)
+                    tint(0xFF800080u);
                 clip_shader();
                 current_decl = -1;
                 clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
@@ -2276,6 +2307,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     PART(2);
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     ring_begin_frame();
+    tint(0xFF808000u);
     mobys_drawn = 0;
     mobys_posed = 0;
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -2334,7 +2366,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
     PART(3);
     /* The mobys' triangles the shader dropped, clipped. */
-    if (nclipped) {
+    tint(0xFF800080u);
+    if (nclipped && g_debug != 3) {
         clip_shader();
         for (v = 0; v < nclipped; ++v) {
             const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
@@ -2348,6 +2381,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
     PART(4);
+    tint(0);
     g_fence = D3DDevice_InsertFence();
     ring_end_frame(g_fence);
     ++frames;

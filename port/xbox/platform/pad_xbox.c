@@ -20,6 +20,7 @@
 #include "openrac/xbox_console.h"
 
 void openrac_xbox_world_toggle(void); /* world_d3d.c */
+void openrac_xbox_world_debug(void);  /* world_d3d.c */
 
 #define PORTS 4
 
@@ -84,6 +85,14 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
         if (pair && !pair_before)
             openrac_xbox_world_toggle();
         pair_before = pair;
+    }
+    /* Back and Black together: the world's next debug view (world_d3d.c). */
+    {
+        static int debug_before;
+        const int debug = (g->wButtons & XINPUT_GAMEPAD_BACK) && PRESSED(XINPUT_GAMEPAD_BLACK);
+        if (debug && !debug_before)
+            openrac_xbox_world_debug();
+        debug_before = debug;
     }
     if (g->wButtons & XINPUT_GAMEPAD_BACK) held |= 1u << 0;        /* Select */
     if (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) held |= 1u << 1;  /* L3 */
