@@ -136,6 +136,9 @@ static int g_use_cells = 1;
  * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
  * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
 static volatile int g_debug; /* volatile: views 5-7 are set from a debugger */
+/* Set from a debugger only: an instance not drawn (-1 none), and 1 to draw every shrub triangle
+ * through the CPU clipping (none through the shader). */
+static volatile int g_debug_hide = -1, g_debug_shrub_cpu;
 static DWORD g_tint; /* 0: none; else the colour the next draws are tinted with */
 
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
@@ -1584,8 +1587,8 @@ static void build_cells(void) {
         const XlvInstance *in = &g_w.instances[i];
         if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
             continue;
-        if (in->kind != 2 && (!g_w.occl || g_w.occl[i] == PVS_ALWAYS))
-            continue;
+        /* Every static now (boot86): one drawn from a recorded buffer could not leave out the
+         * triangles the shader drops (draw_mesh_guarded) when it comes near the camera. */
         g_w.word_list[g_w.word_count++] = i;
     }
     if (!g_w.word_list)
@@ -1615,7 +1618,7 @@ static void build_cells(void) {
         y = (uint32_t)((in->centre[1] - lo[1]) / side);
         if (x >= nx) x = nx - 1;
         if (y >= ny) y = ny - 1;
-        if (g_w.word_list && (in->kind == 2 || (g_w.occl && g_w.occl[i] != PVS_ALWAYS)))
+        if (g_w.word_list)
             continue; /* drawn directly (above) */
         cell_of[i] = (y * nx + x) * 2 + (in->draw_distance > 0.0f ? 1 : 0);
         ++count[cell_of[i]];
@@ -1683,7 +1686,7 @@ static void build_cells(void) {
     }
     log_line("world: %d instances recorded in %d groups' command buffers, %d KB", (int)statics, (int)ngroups,
              (int)(g_w.cell_bytes / 1024));
-    log_line("world: %d instances with the game's visibility words or shrubs, drawn directly when seen (%d bytes of its camera grid)",
+    log_line("world: %d instances drawn directly when seen (%d bytes of the game's camera grid)",
              (int)g_w.word_count, (int)g_w.pvs_bytes, 0);
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
 }
@@ -1930,6 +1933,87 @@ static int dropped(const float *vv) {
     return vv[2] < NEAR_PLANE || fabsf(vv[0]) > GUARD * g_cc.tx * vv[2] || fabsf(vv[1]) > GUARD * g_cc.ty * vv[2];
 }
 
+/* An instance that reaches past the guard frustum, through the shader: only the triangles the
+ * shader keeps (no corner nearer than the near plane or past the guard band), from an index list
+ * made here; the rest are clipped on the CPU (clip_mesh). The shader's mark on a dropped corner
+ * (a depth out of range) does not drop its triangle: the chip's depth clipping discards pixels,
+ * not primitives (as xemu models it), so the rest of such a triangle was drawn with its depth
+ * pulled toward the mark, in front of everything: Veldin's dirt patch over the hangar's floor and
+ * Ratchet's legs (boot73-85). `m` is the instance's matrix (column-major), as clip_mesh takes it. */
+static uint16_t *g_safe;
+static uint32_t g_safe_cap;
+static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const float *m, int sky) {
+    float rows[12], scale;
+    uint32_t s;
+    int r, k;
+    for (r = 0; r < 3; ++r)
+        for (k = 0; k < 4; ++k)
+            rows[r * 4 + k] = m[k * 4 + r];
+    scale = sqrtf(rows[0] * rows[0] + rows[4] * rows[4] + rows[8] * rows[8]);
+    {
+        const float s1 = sqrtf(rows[1] * rows[1] + rows[5] * rows[5] + rows[9] * rows[9]),
+                    s2 = sqrtf(rows[2] * rows[2] + rows[6] * rows[6] + rows[10] * rows[10]);
+        if (s1 > scale) scale = s1;
+        if (s2 > scale) scale = s2;
+    }
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const uint32_t si = mesh->first_submesh + s;
+        const XlvSubmesh *sub = &g_w.submeshes[si];
+        const uint16_t *idx = g_w.indices + sub->first_index;
+        const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
+        const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[si] * 4 : NULL;
+        uint32_t t, kept = 0;
+        if (sub->indices > g_safe_cap) {
+            uint16_t *grown = (uint16_t *)realloc(g_safe, sub->indices * sizeof *g_safe);
+            if (!grown)
+                continue; /* nothing safe to draw it with: its clipped pieces still come */
+            g_safe = grown;
+            g_safe_cap = sub->indices;
+        }
+        for (t = 0; t + 2 < sub->indices; t += 3) {
+            int keep = 1;
+            /* A group wholly inside the guard frustum: all of it kept. */
+            if (group && t % (3 * GROUP) == 0) {
+                const float *g = group + (t / (3 * GROUP)) * 4;
+                const float w[3] = {rows[0] * g[0] + rows[1] * g[1] + rows[2] * g[2] + rows[3],
+                                    rows[4] * g[0] + rows[5] * g[1] + rows[6] * g[2] + rows[7],
+                                    rows[8] * g[0] + rows[9] * g[1] + rows[10] * g[2] + rows[11]};
+                if (!leaves_guard(w, g[3] * scale)) {
+                    const uint32_t end = t + 3 * GROUP < sub->indices ? t + 3 * GROUP : sub->indices - sub->indices % 3;
+                    memcpy(g_safe + kept, idx + t, (end - t) * sizeof *idx);
+                    kept += end - t;
+                    t = end - 3;
+                    continue;
+                }
+            }
+            /* Each corner as the shader tests it, from the cached copy of the positions. */
+            for (k = 0; k < 3 && keep; ++k) {
+                const float *p = q + (size_t)idx[t + k] * 3;
+                Corner c;
+                c.v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
+                c.v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
+                c.v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
+                to_view(&c);
+                if (dropped(c.view))
+                    keep = 0;
+            }
+            if (keep) {
+                g_safe[kept++] = idx[t];
+                g_safe[kept++] = idx[t + 1];
+                g_safe[kept++] = idx[t + 2];
+            }
+        }
+        if (kept == 0)
+            continue;
+        D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
+        if (colour_first != ~0u)
+            D3DDevice_SetStreamSource(1, &g_w.colour_streams[colour_first + s], 4);
+        submesh_state(sub, sky);
+        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, kept, kept == sub->indices ? idx : g_safe);
+        ++g_draws;
+    }
+}
+
 /* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles the shader drops,
  * clipped to the guard frustum, in world space (drawn through the shader with identity rows, clip_shader). `colours`:
  * the instance's own colours in the GPU's memory, or NULL. */
@@ -1978,7 +2062,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                 const float w[3] = {rows[0] * g[0] + rows[1] * g[1] + rows[2] * g[2] + rows[3],
                                     rows[4] * g[0] + rows[5] * g[1] + rows[6] * g[2] + rows[7],
                                     rows[8] * g[0] + rows[9] * g[1] + rows[10] * g[2] + rows[11]};
-                if (!leaves_guard(w, g[3] * scale)) {
+                if (!leaves_guard(w, g[3] * scale) && !(g_debug_shrub_cpu && g_shrub_pass)) {
                     t += 3 * GROUP - 3;
                     continue;
                 }
@@ -1999,7 +2083,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                         break;
                     }
             }
-            if (!near_any)
+            if (!near_any && !(g_debug_shrub_cpu && g_shrub_pass))
                 continue;
             /* Exactly, from the cached copy of the GPU's positions, as the shader tests them; the
              * colours and coordinates (from the GPU's memory) only for a triangle it drops. */
@@ -2012,7 +2096,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                 to_view(&c3[k]);
                 drop |= dropped(c3[k].view);
             }
-            if (!drop)
+            if (!drop && !(g_debug_shrub_cpu && g_shrub_pass))
                 continue;
             if (near_cull && (c3[0].view[2] < NEAR_PLANE || c3[1].view[2] < NEAR_PLANE || c3[2].view[2] < NEAR_PLANE))
                 continue;
@@ -2239,7 +2323,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
 
-        if ((g_debug == 2 && in->kind == 0) || (g_debug == 4 && in->kind == 2))
+        if ((g_debug == 2 && in->kind == 0) || (g_debug == 4 && in->kind == 2) || (int)ii == g_debug_hide)
             continue;
         tint(in->kind == 0 ? 0xFF800000u : in->kind == 1 ? 0xFF008000u : in->kind == 2 ? 0xFF000080u : 0);
         g_shrub_pass = in->kind == 2;
@@ -2284,9 +2368,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 continue;
             }
             shader_matrix(in->matrix, sky ? c->eye : NULL);
-            draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
+            if (g_debug_shrub_cpu && in->kind == 2)
+                ;
+            else if (!sky && leaves_guard(in->centre, in->radius))
+                draw_mesh_guarded(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
+            else
+                draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
             /* Its dropped triangles, clipped, at once: the sky's must go under the level. */
-            if ((sky || leaves_guard(in->centre, in->radius)) && !(g_debug == 3 && !sky)) {
+            if ((sky || leaves_guard(in->centre, in->radius) || (g_debug_shrub_cpu && in->kind == 2)) && !(g_debug == 3 && !sky)) {
                 if (!sky)
                     tint(0xFF800080u);
                 clip_shader();
@@ -2367,7 +2456,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
                 if ((in->kind == 2) != phase)
                     continue;
-                if (g_w.occl && !pvs_visible(g_w.occl[ii]))
+                if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii]))
                     continue;
                 if (shrub_hidden(ii)) {
                     ++g_shrubs_hidden;
@@ -2385,7 +2474,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     current_decl = own_colours;
                 }
                 shader_matrix(in->matrix, NULL);
-                draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+                if (leaves_guard(in->centre, in->radius))
+                    draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
+                else
+                    draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
                 ++words_drawn;
             }
             current_decl = -1;
