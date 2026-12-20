@@ -503,4 +503,43 @@ ShrubHiding shrub_hiding(
     return h;
 }
 
+void shrub_hidden_flags(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table,
+    std::vector<std::uint8_t>& out
+) {
+    out.clear();
+    const s32 classes = at<s32>(ram, a.moby_end + kClassCount);
+    const s32 count = at<s32>(ram, a.moby_end + kClassCount + 4);
+
+    // No class table, or shrub globals not set up: nothing known.
+    if (class_table == 0 || classes <= 0 || classes > 0x100 || count <= 0 || count > 0x10000) {
+        return;
+    }
+
+    out.assign(static_cast<std::size_t>(count), 0);
+
+    // Each class's instances, by their indices: all hidden with mode bit 0, else each by its
+    // draw distance (min with the cap, as ShrubProc takes it; 0 skips).
+    const s32 cap = at<s32>(ram, a.moby_end + kDrawCap);
+    for (s32 c = 0; c < classes; ++c) {
+        const auto cls = at<std::uint32_t>(ram, class_table + 4 * static_cast<std::uint32_t>(c));
+        const bool left_out = (at<std::uint16_t>(ram, cls + 0x14) & 1) != 0;
+        const std::uint16_t instances = at<std::uint16_t>(ram, cls + 0x16);
+        const auto first = at<std::uint32_t>(ram, cls + 0x18);
+
+        // One instance record (0x20 bytes) at a time.
+        for (std::uint32_t n = 0; n < instances; ++n) {
+            const std::uint32_t inst = first + 0x20 * n;
+            const auto index = at<std::uint16_t>(ram, inst + 0x18);
+
+            // An index past the instance count has no entry.
+            if (index >= out.size()) {
+                continue;
+            }
+
+            out[index] = left_out || std::min(at<s32>(ram, inst + 0x10), cap) == 0 ? 1 : 0;
+        }
+    }
+}
+
 }  // namespace openrac::game::rac1

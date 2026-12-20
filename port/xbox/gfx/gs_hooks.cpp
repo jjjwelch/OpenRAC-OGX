@@ -288,7 +288,7 @@ extern "C" void openrac_gsview_frame(
                 openrac::game::rac1::shrub_class_table(false, lv)
             );
             openrac::log::info(
-                "shrubs: the game drew {} of {} a frame ({} us working that out); it hides {} classes "
+                "shrubs: the game shows {} of {} a frame ({} us working that out); it hides {} classes "
                 "({} shrubs) and {} more shrubs with no draw distance",
                 g_shrubs_drawn / g_shrub_frames, g_shrubs_held / g_shrub_frames,
                 g_spent_shrubs / 733 / g_shrub_frames, hiding.classes, hiding.class_instances, hiding.no_distance
@@ -339,24 +339,23 @@ extern "C" void openrac_gsview_frame(
             std::memcpy(o.matrix, m.matrix, sizeof o.matrix);
         }
         pose_mobys(ram, ram_size, mobys, cam);
-        // The shrubs the game's own renderer draws this frame: its culls, and the ones it hides
-        // (a class it leaves out, a shrub whose distance it zeroes). The level file draws every
-        // shrub it has otherwise (boot83: Veldin's dirt patch across the hangar's doorway, which
-        // the PS2 never shows). A shrub the game draws as a billboard only is drawn whole: the
-        // level file has no billboards.
+        // The shrubs the game hides: a class it leaves out, a shrub whose draw distance it
+        // zeroes (ShrubProc's two switches). The level file draws every shrub it has otherwise;
+        // the renderer culls by the view itself. boot84 replayed all of ShrubProc here: 3 ms of
+        // this thread a frame in Veldin, for no shrub it hid.
         {
             const std::uint64_t s0 = cycles();
-            const auto draws = openrac::game::rac1::shrub_proc(
+            static std::vector<std::uint8_t> hidden;
+            openrac::game::rac1::shrub_hidden_flags(
                 std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level),
-                openrac::game::rac1::shrub_class_table(false, g_world.level)
+                openrac::game::rac1::shrub_class_table(false, g_world.level), hidden
             );
-            const std::size_t n = std::min<std::size_t>(draws.size(), OPENRAC_GS_SHRUBS);
+            const std::size_t n = hidden.size();
             std::uint32_t drawn = 0;
-            g_world.shrub_count = draws.size() <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;
-            for (std::size_t i = 0; i < n; ++i) {
-                const std::uint8_t a = draws[i].mesh != 0 ? draws[i].mesh : draws[i].billboard != 0 ? 0x80 : 0;
-                g_world.shrub_alpha[i] = a;
-                drawn += a != 0 ? 1 : 0;
+            g_world.shrub_count = n <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;
+            for (std::size_t i = 0; i < n && i < OPENRAC_GS_SHRUBS; ++i) {
+                g_world.shrub_alpha[i] = hidden[i] != 0 ? 0 : 0x80;
+                drawn += hidden[i] != 0 ? 0 : 1;
             }
             if (n != 0) {
                 g_shrubs_drawn += drawn;

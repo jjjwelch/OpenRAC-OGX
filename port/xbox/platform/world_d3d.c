@@ -1138,12 +1138,18 @@ static uint32_t cull(const openrac_gs_world *c, int statics) {
  * game shares). -1: not known. */
 static struct {
     D3DTexture *tex;
-    int textured, address, alpha_test, blend, zwrite;
+    int textured, address, alpha_test, blend, zwrite, aref;
 } g_set;
+
+/* Drawing shrubs: their cut-out textures blended, as the PS2 draws every shrub (PRIM 0x7C, ABE;
+ * ALPHA_1 (Cs - Cd) As + Cd) with the alpha test at 0x20 of 0x80, a quarter (SHRUB_SKY.md 4).
+ * Cut out at a half and unblended, Veldin's soft dirt patches by the hangar were solid olive
+ * slabs cutting through one another and the ground (boot83-84). */
+static int g_shrub_pass;
 
 static void forget_state(void) {
     g_set.tex = (D3DTexture *)1;
-    g_set.textured = g_set.address = g_set.alpha_test = g_set.blend = g_set.zwrite = -1;
+    g_set.textured = g_set.address = g_set.alpha_test = g_set.blend = g_set.zwrite = g_set.aref = -1;
 }
 
 static uint32_t g_draws; /* draw calls this frame */
@@ -1155,7 +1161,9 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
                           ? g_w.textures[sub->texture] : NULL;
     const int textured = tex != NULL;
-    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky, zwrite = !sky && sub->alpha != 2;
+    const int shrub_cut = g_shrub_pass && sub->alpha == 1;
+    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky || shrub_cut,
+              zwrite = !sky && sub->alpha != 2, aref = shrub_cut ? 0x40 : 0x80;
 
     if (tex != g_set.tex) {
         D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
@@ -1183,6 +1191,10 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
     if (blend != g_set.blend) {
         D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, blend);
         g_set.blend = blend;
+    }
+    if (alpha_test && aref != g_set.aref) {
+        D3DDevice_SetRenderState(D3DRS_ALPHAREF, (DWORD)aref);
+        g_set.aref = aref;
     }
     if (zwrite != g_set.zwrite) {
         D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, zwrite);
@@ -1458,6 +1470,7 @@ static void record_start(void) {
     g_set.alpha_test = 0;
     g_set.blend = 0;
     g_set.zwrite = 1;
+    g_set.aref = 0x80;
 }
 
 /* Records instance `ii`'s submeshes of one kind (blended or not) into the open buffer. */
@@ -1920,11 +1933,10 @@ static int dropped(const float *vv) {
 /* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles the shader drops,
  * clipped to the guard frustum, in world space (drawn through the shader with identity rows, clip_shader). `colours`:
  * the instance's own colours in the GPU's memory, or NULL. */
-/* `near_cull`: a triangle with a corner nearer than the near plane is left out, not clipped, as the
- * PS2's shrub renderer leaves it (it does not clip): a shrub the camera is inside or brushing past
- * (Veldin's sand drift at the hangar's door) shows nothing of itself, where clipping it drew its
- * underside across the floor and over Ratchet (boot82's debug views: those brown slabs were a
- * shrub's). Its triangles beyond the guard band's sides are still clipped. */
+/* `near_cull`: a triangle with a corner nearer than the near plane is left out, not clipped. No
+ * caller asks for it now: boot83 left shrubs' out, on the belief that the PS2 does not clip them,
+ * but it does (program 912339, for the shrubs across the guard band), and Veldin's big dirt
+ * patch by the hangar came and went in pieces as the camera moved (boot84). */
 static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky,
                       int near_cull) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
@@ -2107,6 +2119,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0;
+    int phase;
     static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
@@ -2229,6 +2242,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         if ((g_debug == 2 && in->kind == 0) || (g_debug == 4 && in->kind == 2))
             continue;
         tint(in->kind == 0 ? 0xFF800000u : in->kind == 1 ? 0xFF008000u : in->kind == 2 ? 0xFF000080u : 0);
+        g_shrub_pass = in->kind == 2;
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
         if (shaders) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
@@ -2268,7 +2282,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 current_decl = -1;
                 clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
                           in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL,
-                          sky, in->kind == 2);
+                          sky, 0);
             }
             continue;
         }
@@ -2329,54 +2343,63 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         record_start();
         current_decl = -1;
 
-        /* The instances with a visibility word, drawn directly: those the camera's cell sees,
-         * in view and within their draw distances. */
-        for (v = 0; v < g_w.word_count; ++v) {
-            const uint32_t ii = g_w.word_list[v];
-            const XlvInstance *in = &g_w.instances[ii];
-            const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
-            if (g_w.occl && !pvs_visible(g_w.occl[ii]))
-                continue;
-            if (shrub_hidden(ii)) {
-                ++g_shrubs_hidden;
-                continue;
-            }
-            if (!sphere_in_view(c, in->centre, in->radius))
-                continue;
-            if (in->draw_distance > 0.0f) {
-                const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
-                if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius))
+        /* Twice: the terrain and ties, then the shrubs, blended over them as the PS2 draws
+         * them after both (RENDER_PIPELINE.md 2). Each pass: the instances drawn directly (those
+         * with a visibility word the camera's cell sees; the shrubs the game draws), in view and
+         * within their draw distances, then the triangles the shader dropped, clipped. */
+        for (phase = 0; phase < 2; ++phase) {
+            g_shrub_pass = phase;
+            current_decl = -1;
+            for (v = 0; v < g_w.word_count; ++v) {
+                const uint32_t ii = g_w.word_list[v];
+                const XlvInstance *in = &g_w.instances[ii];
+                const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
+                if ((in->kind == 2) != phase)
                     continue;
+                if (g_w.occl && !pvs_visible(g_w.occl[ii]))
+                    continue;
+                if (shrub_hidden(ii)) {
+                    ++g_shrubs_hidden;
+                    continue;
+                }
+                if (!sphere_in_view(c, in->centre, in->radius))
+                    continue;
+                if (in->draw_distance > 0.0f) {
+                    const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
+                    if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius))
+                        continue;
+                }
+                if (own_colours != current_decl) {
+                    D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
+                    current_decl = own_colours;
+                }
+                shader_matrix(in->matrix, NULL);
+                draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+                ++words_drawn;
             }
-            if (own_colours != current_decl) {
-                D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
-                current_decl = own_colours;
-            }
-            shader_matrix(in->matrix, NULL);
-            draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
-            ++words_drawn;
-        }
-        current_decl = -1;
+            current_decl = -1;
 
-        /* The static triangles the shader dropped, clipped. */
-        clip_shader();
-        for (v = 0; g_w.bounds && v < g_w.h.instances.count; ++v) {
-            const float *b = g_w.bounds + v * 4;
-            const XlvInstance *in;
-            if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
-                continue;
-            if (g_w.occl && g_w.occl[v] != PVS_ALWAYS && !pvs_visible(g_w.occl[v]))
-                continue;
-            if (shrub_hidden(v))
-                continue;
-            in = &g_w.instances[v];
-            clip_mesh(in->matrix, NULL, in->mesh,
-                      in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0,
-                      in->kind == 2);
+            clip_shader();
+            for (v = 0; g_w.bounds && v < g_w.h.instances.count; ++v) {
+                const float *b = g_w.bounds + v * 4;
+                const XlvInstance *in = &g_w.instances[v];
+                if ((in->kind == 2) != phase)
+                    continue;
+                if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
+                    continue;
+                if (g_w.occl && g_w.occl[v] != PVS_ALWAYS && !pvs_visible(g_w.occl[v]))
+                    continue;
+                if (shrub_hidden(v))
+                    continue;
+                clip_mesh(in->matrix, NULL, in->mesh,
+                          in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0, 0);
+            }
         }
+        g_shrub_pass = 0;
     }
 
     PART(2);
+    g_shrub_pass = 0;
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
     ring_begin_frame();
     tint(0xFF808000u);

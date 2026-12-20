@@ -41,4 +41,13 @@ ShrubHiding shrub_hiding(
     std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table
 );
 
+// Which shrubs the game hides outright, by the same two switches as ShrubProc and without its
+// view tests (a fraction of its cost): `out` gets one byte per shrub instance in the game's order,
+// 1 for one in a class whose mode bit 0 is set or whose draw distance is 0. Empty when the shrub
+// globals or `class_table` are not usable.
+void shrub_hidden_flags(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table,
+    std::vector<std::uint8_t>& out
+);
+
 }  // namespace openrac::game::rac1
