@@ -51,6 +51,9 @@ extern "C" void openrac_gsview_world_drawn(long frame_number);
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 );
+#if defined(OPENRAC_XBOX)
+extern "C" void openrac_xbox_gs_snapshot(void);  // xbox/platform/gs_d3d.c
+#endif
 #endif
 #include "common/crash.h"
 #include "common/log.h"
@@ -651,6 +654,14 @@ void openrac_game_store_image(const openrac_game_image* image) {
                 std::span<std::uint8_t>(out, bytes)
             )) {
             return;
+        }
+#endif
+#if defined(OPENRAC_XBOX)
+        // The frame buffer read back (the pause and vendor menus keep the picture to draw over):
+        // the Xbox's backend keeps a copy of what the screen shows, which the game's putting it
+        // back draws (gs_view's kSnapshotTexture).
+        if (image->psm == 0) {
+            openrac_xbox_gs_snapshot();
         }
 #endif
         // Nothing to answer with: black, as an empty frame buffer reads.

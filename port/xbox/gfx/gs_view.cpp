@@ -94,6 +94,27 @@ std::uint32_t high_nibble(std::uint8_t psm) {
 
 // ---- The chip's memory ----
 
+// A 64-bit hash of `n` bytes (two 32-bit lanes: the Pentium III multiplies 32 bits at a time).
+// What finds an upload or a texture's pages the same as before without comparing them byte by
+// byte against a kept copy, which read twice the memory (the pause menu: 3 MB a frame).
+inline std::uint64_t hash_bytes(const std::uint8_t* p, std::size_t n, std::uint64_t seed = 0) {
+    std::uint32_t a = 2166136261u ^ static_cast<std::uint32_t>(seed), b = 0x9E3779B9u ^ static_cast<std::uint32_t>(seed >> 32);
+    std::size_t i = 0;
+    for (; i + 4 <= n; i += 4) {
+        std::uint32_t w;
+        std::memcpy(&w, p + i, 4);
+        a = (a ^ w) * 16777619u;
+        b = (b + w) * 2654435761u;
+        b = (b << 13) | (b >> 19);
+    }
+    for (; i < n; ++i) {
+        a = (a ^ p[i]) * 16777619u;
+        b = (b + p[i]) * 2654435761u;
+    }
+    a ^= static_cast<std::uint32_t>(n);
+    return (std::uint64_t{a} << 32) | (b ^ (a >> 7));
+}
+
 struct Memory {
     std::vector<std::uint8_t> bytes = std::vector<std::uint8_t>(kMemBytes);
     std::vector<std::uint32_t> page_gen = std::vector<std::uint32_t>(kPages, 1);
@@ -109,6 +130,7 @@ struct Memory {
     // it is, so one table per layout gives it, and the page's first block the rest.
     struct PageTable {
         int pw = 0, ph = 0;
+        int pw_shift = 0, ph_shift = 0;  // log2 of pw and ph (powers of two: no division a pixel)
         std::vector<std::uint32_t> off;  // nibbles from the page's start, row by row
     };
     static const PageTable& page_table(std::uint8_t layout) {
@@ -120,6 +142,8 @@ struct Memory {
             static const int dims[4][2] = {{64, 32}, {64, 64}, {128, 64}, {128, 128}};
             t.pw = dims[which][0];
             t.ph = dims[which][1];
+            t.pw_shift = t.pw == 128 ? 7 : 6;
+            t.ph_shift = t.ph == 128 ? 7 : t.ph == 64 ? 6 : 5;
             t.off.resize(static_cast<std::size_t>(t.pw) * t.ph);
             for (int y = 0; y < t.ph; ++y) {
                 for (int x = 0; x < t.pw; ++x) {
@@ -138,9 +162,11 @@ struct Memory {
         const int bits = pixel_bits(psm);
         const std::uint32_t per_row = (bits == 8 || bits == 4) && layout == psm
                                           ? std::max<std::uint32_t>(bw / 2, 1) : bw;
-        const std::uint32_t page = static_cast<std::uint32_t>(y / t.ph) * per_row
-                                   + static_cast<std::uint32_t>(x / t.pw);
-        const std::uint32_t n = ((bp + page * 32) * 512 + t.off[static_cast<std::size_t>(y % t.ph) * t.pw + x % t.pw]
+        // x and y are never negative here (rectangles from (0, 0), transfers inside the buffer).
+        const std::uint32_t ux = static_cast<std::uint32_t>(x), uy = static_cast<std::uint32_t>(y);
+        const std::uint32_t page = (uy >> t.ph_shift) * per_row + (ux >> t.pw_shift);
+        const std::uint32_t n = ((bp + page * 32) * 512
+                                 + t.off[((uy & static_cast<std::uint32_t>(t.ph - 1)) << t.pw_shift) + (ux & static_cast<std::uint32_t>(t.pw - 1))]
                                  + high_nibble(psm)) % (kMemBytes * 2);
 #if !defined(OPENRAC_XBOX)
         static const bool check = std::getenv("OPENRAC_GSVIEW_CHECK") != nullptr;
@@ -163,13 +189,14 @@ struct Memory {
         const std::uint32_t wrap = kMemBytes * 2;
         const std::uint32_t per_row = (bits == 8 || bits == 4) && layout == psm
                                           ? std::max<std::uint32_t>(bw / 2, 1) : bw;
+        const std::uint32_t xmask = static_cast<std::uint32_t>(t.pw - 1);
         for (int y = 0; y < h; ++y) {
-            const std::uint32_t* row = &t.off[static_cast<std::size_t>(y % t.ph) * t.pw];
-            const std::uint32_t page_row = static_cast<std::uint32_t>(y / t.ph) * per_row;
+            const std::uint32_t* row = &t.off[static_cast<std::size_t>(y & (t.ph - 1)) << t.pw_shift];
+            const std::uint32_t page_row = (static_cast<std::uint32_t>(y) >> t.ph_shift) * per_row;
             for (int x = 0; x < w; ++x) {
-                const std::uint32_t page = page_row + static_cast<std::uint32_t>(x / t.pw);
+                const std::uint32_t page = page_row + (static_cast<std::uint32_t>(x) >> t.pw_shift);
                 const std::uint32_t nib =
-                    ((bp + page * 32) * 512 + row[x % t.pw] + high) % wrap;
+                    ((bp + page * 32) * 512 + row[static_cast<std::uint32_t>(x) & xmask] + high) % wrap;
 #if !defined(OPENRAC_XBOX)
                 static const bool check = std::getenv("OPENRAC_GSVIEW_CHECK") != nullptr;
                 if (check && nib != nibble(psm, x, y, bp, bw)) {
@@ -298,6 +325,10 @@ struct CachedTexture {
     std::uint64_t hash = 0;       // of its texels, to find a version read before
     std::uint32_t first = 0, last = 0, clut_first = 0, clut_last = 0;
     bool has_clut = false;
+    // The hash of the bytes its pages (and its palette's) held when it was read; `fingerprinted`
+    // when there is one (texture_lookup).
+    std::uint64_t fingerprint = 0;
+    bool fingerprinted = false;
 };
 
 struct Translator::Impl {
@@ -440,6 +471,10 @@ struct Translator::Impl {
 
     // Screen targets: frame buffer pages a full-width FRAME draws into this frame.
     std::vector<std::uint32_t> screen_pages;
+    // Pictures put straight into a screen's memory this frame (the pause menu puts the picture it
+    // kept of the level back, page by page, each frame): that screen's page, to be drawn as a
+    // picture before the next primitive (screen_upload_draw), or ~0u.
+    std::uint32_t screen_upload_page = ~0u;
 
     Frame* out = nullptr;
     bool split_next = false;  // the next primitive starts a draw of its own (after a marker)
@@ -450,6 +485,7 @@ struct Translator::Impl {
     // after it, so that the same bytes again into unchanged pages can be skipped.
     struct LastUpload {
         std::vector<std::uint8_t> bytes;
+        std::uint64_t hash = 0;  // of `bytes`
         std::vector<std::pair<std::uint32_t, std::uint32_t>> pages;  // page, its generation
         std::uint32_t used = 0;                                      // the frame it was last sent
     };
@@ -538,8 +574,8 @@ struct Translator::Impl {
             it = last_uploads.end();
         }
 #endif
-        if (it != last_uploads.end() && it->second.bytes.size() == bytes
-            && std::memcmp(it->second.bytes.data(), data, bytes) == 0) {
+        const std::uint64_t h = hash_bytes(data, bytes);
+        if (it != last_uploads.end() && it->second.bytes.size() == bytes && it->second.hash == h) {
             bool same = true;
             for (const auto& pg : it->second.pages) {
                 same = same && mem.page_gen[pg.first] == pg.second;
@@ -564,6 +600,7 @@ struct Translator::Impl {
             LastUpload& lu = last_uploads[key];
             last_upload_bytes -= lu.bytes.size();
             lu.bytes.assign(data, data + bytes);
+            lu.hash = h;
             last_upload_bytes += bytes;
             lu.pages.clear();
             for (std::uint32_t pg : pages_seen) {
@@ -639,6 +676,19 @@ struct Translator::Impl {
             ++stamp;
             pages_seen.clear();
             apply_pixels(part.data(), part.size());
+        }
+#if !defined(OPENRAC_XBOX)
+        if (const char* tr = std::getenv("OPENRAC_GSVIEW_TRACE"); tr != nullptr && static_cast<long>(frame_no) >= std::atol(tr)) {
+            std::fprintf(stderr, "upload f%u dbp %u dbw %u psm %u at %d,%d %dx%d\n", frame_no, dbp, dbw, dpsm, x, y, w, h);
+        }
+#endif
+        // Into a screen's frame buffer (32-bit): the picture shows, drawn before what comes next.
+        if (dpsm == gs::kPsmct32 || dpsm == gs::kPsmct24) {
+            for (std::uint32_t p : screen_pages) {
+                if (dbp >= p * 32 && dbp < p * 32 + 32 * 112) {
+                    screen_upload_page = p;
+                }
+            }
         }
         trx = Transfer{};
         trx.active = w > 0 && h > 0;
@@ -771,6 +821,45 @@ struct Translator::Impl {
             return c;
         }
 
+        // Its pages written since: the bytes they hold now, hashed. A version read from the same
+        // bytes before is current again, without reading its texels back (the menus put a font,
+        // a frame and a picture in the same place one after another, every frame).
+        std::uint64_t fp = 0;
+#if !defined(OPENRAC_XBOX)
+        static const bool no_fp = std::getenv("OPENRAC_GSVIEW_NOFP") != nullptr;  // to compare
+#else
+        static const bool no_fp = false;
+#endif
+        const bool fingerprinted = !no_fp && range_hash(c->first, c->last, fp)
+                                   && (!c->has_clut || range_hash(c->clut_first, c->clut_last, fp));
+        if (fingerprinted) {
+            std::vector<std::uint32_t>& ids = index[key];
+            for (std::size_t i = 0; i < ids.size(); ++i) {
+                auto sv = store.find(ids[i]);
+                if (sv == store.end() || sv->second.made_at == 0 || !sv->second.fingerprinted || sv->second.fingerprint != fp) {
+                    continue;
+                }
+                const std::uint32_t id = ids[i];
+                ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i));
+                ids.push_back(id);
+                sv->second.made_at = mem.gen;
+                sv->second.last_used = frame_no;
+                if (out) {
+                    ++out->stats.textures_known;
+                }
+                return &sv->second;
+            }
+        }
+        if (out) {
+            ++out->stats.textures_read;
+        }
+#if !defined(OPENRAC_XBOX)
+        if (const char* tr = std::getenv("OPENRAC_GSVIEW_TRACE"); tr != nullptr && static_cast<long>(frame_no) >= std::atol(tr)) {
+            std::fprintf(stderr, "read f%u key %s %dx%d psm %u span %u bytes fingerprinted %d versions %zu\n", frame_no, key.c_str(), w, h,
+                         t0.psm, (c->last - c->first) / 2, fingerprinted ? 1 : 0, index[key].size());
+        }
+#endif
+
         // Read it back.
         const gs::Texa tx = gs::Texa::decode(texa);
         std::uint32_t palette[256];
@@ -811,7 +900,20 @@ struct Translator::Impl {
         c->has_clut = hc;
         c->made_at = mem.gen;
         c->last_used = frame_no;
+        c->fingerprint = fp;
+        c->fingerprinted = fingerprinted;
         return c;
+    }
+
+    // Hashes the chip's memory between nibbles `from` and `to` into `h`: false (and nothing
+    // hashed) when the span wraps or is over 256 KB (a big texture is read back as before).
+    bool range_hash(std::uint32_t from, std::uint32_t to, std::uint64_t& h) const {
+        const std::uint32_t a = (from / 2) & ~3u, b = (to / 2) | 3u;
+        if (b < a || b - a >= 256 * 1024 || b >= kMemBytes) {
+            return false;
+        }
+        h = hash_bytes(mem.bytes.data() + a, b - a + 1, h ^ (std::uint64_t{a} << 1));
+        return true;
     }
 
     // ---- Drawing ----
@@ -963,6 +1065,41 @@ struct Translator::Impl {
         return v;
     }
 
+    // Pictures put straight into the screen's memory: the game putting back the picture it read
+    // from its frame buffer (the pause menu, each frame, page by page). The port's frame buffer
+    // is the Xbox's, not the chip's memory, so what the game read back was black: the backend's
+    // copy of that picture (kSnapshotTexture) is drawn over the whole screen instead, opaque, at
+    // the place the uploads came.
+    void screen_upload_draw() {
+        const std::uint32_t p = screen_upload_page;
+        screen_upload_page = ~0u;
+        if (p == ~0u || out == nullptr) {
+            return;
+        }
+        DrawState st;
+        st.texture = kSnapshotTexture;
+        st.tfx = 1;  // decal: the picture's colour as it is
+        st.tcc = false;
+        st.clamp_u = st.clamp_v = true;
+        st.sx0 = 0;
+        st.sy0 = 0;
+        st.sx1 = static_cast<std::uint16_t>(out->width - 1);
+        st.sy1 = static_cast<std::uint16_t>(out->height - 1);
+        Vertex a{}, b{};
+        a.q = 1.0f;
+        a.rgba = 0x80808080u;
+        b = a;
+        b.x = static_cast<float>(out->width);
+        b.y = static_cast<float>(out->height);
+        b.u = 1.0f;
+        b.v = 1.0f;
+        const std::uint32_t was = target_now;
+        target_now = 0;
+        emit_sprite(st, a, b);
+        target_now = was;
+        ++out->stats.screen_pictures;
+    }
+
     void emit(const DrawState& st, bool lines, const Vertex* v, int n) {
         Frame& f = *out;
         if (f.draws.empty() || !(f.draws.back().state == st) || f.draws.back().lines != lines
@@ -980,6 +1117,9 @@ struct Translator::Impl {
     }
 
     void draw_primitive(int type) {
+        if (screen_upload_page != ~0u) {
+            screen_upload_draw();
+        }
         bool skip = false;
         const DrawState st = state_now(skip);
         ++out->stats.primitives;
@@ -1118,6 +1258,13 @@ struct Translator::Impl {
             case gs::kTex0_1:
             case gs::kTex0_2:
                 ctx[reg - gs::kTex0_1].tex0 = v;
+#if !defined(OPENRAC_XBOX)
+                if (const char* tr = std::getenv("OPENRAC_GSVIEW_TRACE"); tr != nullptr && static_cast<long>(frame_no) >= std::atol(tr)) {
+                    const auto t0 = gs::Tex0::decode(v);
+                    std::fprintf(stderr, "tex0 f%u ctx%d tbp %u psm %u tw %u th %u cbp %u cpsm %u csa %u cld %u\n", frame_no,
+                                 reg - gs::kTex0_1, t0.tbp0, t0.psm, t0.tw, t0.th, t0.cbp, t0.cpsm, t0.csa, t0.cld);
+                }
+#endif
                 break;
             case gs::kClamp1:
             case gs::kClamp2:
@@ -1574,14 +1721,21 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     m->gif = Impl::Gif{};
     m->split_next = false;
     m->queued = 0;
+    m->screen_upload_page = ~0u;
     m->walk_chain(ram, ram_size, tag);
     m->run_vif();
+    m->screen_upload_draw();
     m->out = nullptr;
 }
 
 const Texture* Translator::texture(std::uint32_t id) const {
     auto it = m->store.find(id);
     return it == m->store.end() ? nullptr : &it->second.tex;
+}
+
+std::string Translator::texture_key(std::uint32_t id) const {
+    auto it = m->store.find(id);
+    return it == m->store.end() ? std::string() : it->second.key;
 }
 
 std::size_t Translator::texture_count() const {

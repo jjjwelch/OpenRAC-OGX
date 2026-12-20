@@ -92,6 +92,9 @@ void render_soft(const Frame& f, const Translator& t, std::vector<std::uint32_t>
         std::vector<float>& zb = out_buf.z;
         Texture target_tex;
         const Texture* tex = nullptr;
+        if (s.texture == kSnapshotTexture) {
+            continue;  // the Xbox's copy of its screen: none here
+        }
         if (s.texture & kTargetTexture) {
             if (Buf* b = target_buf(s.texture & ~kTargetTexture)) {
                 target_tex.width = b->w;

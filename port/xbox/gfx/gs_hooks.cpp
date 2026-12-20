@@ -268,9 +268,9 @@ extern "C" void openrac_gsview_frame(
         const FrameStats& st = s.frame.stats;
         openrac::log::info(
             "picture: {} draws, {} primitives ({} off screen, {} frame copies left out), {} VU1 "
-            "calls not drawn, {} textures; {} uploads ({} the same as before, {} KB written){}",
+            "calls not drawn, {} textures ({} read back, {} found again); {} uploads ({} the same as before, {} KB written, {} pictures put in the screen){}",
             s.frame.draws.size(), st.primitives, st.offscreen, st.frame_copies, st.vu_calls,
-            s.translator.texture_count(), st.uploads, st.uploads_same, st.upload_bytes / 1024,
+            s.translator.texture_count(), st.textures_read, st.textures_known, st.uploads, st.uploads_same, st.upload_bytes / 1024, st.screen_pictures,
             st.chain_broken ? ", chain cut short" : ""
         );
         // At 733 MHz (the Xbox's Pentium III): microseconds a frame for each part.
@@ -407,8 +407,39 @@ extern "C" void openrac_gsview_frame(
             if (std::getenv("OPENRAC_GSVIEW_TRACE") != nullptr) {
                 std::fprintf(stderr, "dump %ld: %zu draws, %zu targets, world_at %d\n", frame_number, s.frame.draws.size(),
                              s.frame.targets.size(), s.frame.world_at);
+                // Each texture the frame draws with, as /tmp/gstex_<frame>_<id>.ppm (colour) and _a.pgm (alpha).
+                for (const auto& d : s.frame.draws) {
+                    const std::uint32_t id = d.state.texture;
+                    if (id == 0 || (id & kTargetTexture) != 0) {
+                        continue;
+                    }
+                    if (const Texture* t = s.translator.texture(id)) {
+                        char name[96];
+                        std::snprintf(name, sizeof name, "/tmp/gstex_%ld_%u.ppm", frame_number, id);
+                        if (std::FILE* f = std::fopen(name, "wb")) {
+                            std::fprintf(f, "P6\n%d %d\n255\n", t->width, t->height);
+                            for (std::uint32_t px : t->rgba) {
+                                const unsigned char rgb[3] = {static_cast<unsigned char>(px), static_cast<unsigned char>(px >> 8),
+                                                              static_cast<unsigned char>(px >> 16)};
+                                std::fwrite(rgb, 1, 3, f);
+                            }
+                            std::fclose(f);
+                        }
+                        std::snprintf(name, sizeof name, "/tmp/gstex_%ld_%u_a.pgm", frame_number, id);
+                        if (std::FILE* f = std::fopen(name, "wb")) {
+                            std::fprintf(f, "P5\n%d %d\n255\n", t->width, t->height);
+                            for (std::uint32_t px : t->rgba) {
+                                const unsigned char a = static_cast<unsigned char>(px >> 24);
+                                std::fwrite(&a, 1, 1, f);
+                            }
+                            std::fclose(f);
+                        }
+                    }
+                }
                 for (const auto& d : s.frame.draws) {
                     const auto& v0 = s.frame.vertices[d.first];
+                    std::fprintf(stderr, "  [tfx %u tcc %d key %s]", d.state.tfx, d.state.tcc ? 1 : 0,
+                                 s.translator.texture_key(d.state.texture).c_str());
                     std::fprintf(stderr, "  draw target %u tex %08x count %u blend %d a%u b%u c%u d%u fix %u sc %u,%u-%u,%u zt %d/%u at %d v0 %.1f,%.1f z%.4f q%.3f uv %.3f,%.3f rgba %08x\n", d.target,
                                  d.state.texture, d.count, d.state.blend ? 1 : 0, d.state.a, d.state.b, d.state.c, d.state.d,
                                  d.state.fix, d.state.sx0, d.state.sy0, d.state.sx1, d.state.sy1, d.state.depth_test ? 1 : 0,

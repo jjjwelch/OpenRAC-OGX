@@ -300,6 +300,33 @@ typedef struct Target {
 static Target g_targets[16];
 static DWORD g_frame_no;
 
+/* The snapshot (OPENRAC_GS_SNAPSHOT): the screen's picture when the game last read its frame
+ * buffer back, copied from the front buffer by the next frame drawn. */
+static D3DTexture *g_snap;
+static D3DSurface *g_snap_surf;
+static volatile LONG g_snap_wanted;
+
+void openrac_xbox_gs_snapshot(void) {
+    InterlockedExchange(&g_snap_wanted, 1);
+}
+
+/* The picture on the screen now (the last frame shown) into the snapshot. */
+static void snapshot_take(void) {
+    D3DSurface *front;
+    if (!g_snap) {
+        if (FAILED(D3DDevice_CreateTexture(640, 480, 1, 0, D3DFMT_LIN_A8R8G8B8, 0, &g_snap))) {
+            g_snap = NULL;
+            return;
+        }
+        g_snap_surf = D3DTexture_GetSurfaceLevel2(g_snap, 0);
+    }
+    front = D3DDevice_GetBackBuffer2(-1);
+    if (front) {
+        D3DDevice_CopyRects(front, NULL, 0, g_snap_surf, NULL);
+        D3DSurface_Release(front);
+    }
+}
+
 static Target *target_of(uint32_t fbp, int w, int h, int make) {
     int i;
     for (i = 0; i < 16; ++i)
@@ -404,7 +431,10 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
     if (d->texture) {
         D3DBaseTexture *bt = NULL;
         int linear_tex = 0;
-        if (d->texture & 0x80000000u) {
+        if (d->texture == OPENRAC_GS_SNAPSHOT) {
+            bt = (D3DBaseTexture *)g_snap;
+            linear_tex = 1;
+        } else if (d->texture & 0x80000000u) {
             int i;
             for (i = 0; i < 16; ++i)
                 if (g_targets[i].tex && g_targets[i].fbp == (d->texture & 0x7FFFFFFFu)) {
@@ -536,6 +566,9 @@ int openrac_xbox_gs_render(void *device) {
         return 1;
     }
 
+    /* The game read its frame buffer back since the last frame: what the screen shows now kept. */
+    if (InterlockedExchange(&g_snap_wanted, 0))
+        snapshot_take();
     D3DDevice_SetRenderTarget(back, depth);
     D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
     D3DDevice_BeginScene();
@@ -595,8 +628,13 @@ int openrac_xbox_gs_render(void *device) {
             }
             cur_target = d->target;
         }
-        /* A target sampled: a linear texture, addressed in texels. */
-        if (d->texture & 0x80000000u) {
+        /* A target or the snapshot sampled: a linear texture, addressed in texels. */
+        if (d->texture == OPENRAC_GS_SNAPSHOT) {
+            if (!g_snap)
+                continue; /* none taken: the draws over it show on the clear */
+            tu = 640.0f;
+            tv = 480.0f;
+        } else if (d->texture & 0x80000000u) {
             uint32_t j;
             for (j = 0; j < 16; ++j)
                 if (g_targets[j].tex && g_targets[j].fbp == (d->texture & 0x7FFFFFFFu)) {

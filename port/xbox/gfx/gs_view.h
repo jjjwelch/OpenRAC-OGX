@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <string>
 #include <vector>
 
 namespace openrac::gsview {
@@ -71,6 +72,9 @@ struct DrawState {
 
 // A texture id that names an off-screen target's picture.
 constexpr std::uint32_t kTargetTexture = 0x80000000u;
+// The texture id of the picture the screen showed when the game read its frame buffer back (the
+// backend keeps it: OPENRAC_GS_SNAPSHOT), sampled over u and v from 0 to 1.
+constexpr std::uint32_t kSnapshotTexture = 0xFFFFFFFFu;
 
 // An off-screen target: kTargetWidth x kTargetHeight pixels, whatever width the game gives its
 // frame (one page holds panels of 128, 256 and 512 in the same frame: the save screen's).
@@ -99,6 +103,9 @@ struct FrameStats {
     std::uint32_t uploads = 0;       // IMAGE transfers in the list.
     std::uint32_t uploads_same = 0;  // ...of them the same as last time at their place (skipped).
     std::uint32_t upload_bytes = 0;
+    std::uint32_t textures_read = 0;   // Textures read back from the chip's memory.
+    std::uint32_t textures_known = 0;  // ...found the same as a version read before instead.
+    std::uint32_t screen_pictures = 0; // Pictures put straight into the screen's memory, drawn.
     std::uint32_t chain_words = 0;   // Words of the DMA chain walked.  // Bytes the transfers wrote (the skipped ones not counted).
     std::uint32_t vu_calls = 0;      // MSCAL/MSCNT: VU1 work not drawn (the 3D world).
     bool chain_broken = false;       // The walk stopped on a bad tag.
@@ -148,6 +155,8 @@ public:
 
     // A texture a draw names, or null.
     const Texture* texture(std::uint32_t id) const;
+    // What decides a texture's texels (TEX0's bits and TEXA's, as text), for traces.
+    std::string texture_key(std::uint32_t id) const;
 
     // How many textures are cached.
     std::size_t texture_count() const;

@@ -13,9 +13,16 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* A draw's texture: the picture the screen showed when the game last read its frame buffer back
+ * (the pause and vendor menus draw themselves over it), in u and v from 0 to 1. */
+#define OPENRAC_GS_SNAPSHOT 0xFFFFFFFFu
+
 #ifdef __cplusplus
 extern "C" {
 #endif
+/* The game read its frame buffer back (sceGsExecStoreImage): the next frame drawn keeps a copy of
+ * the picture the screen shows, for the draws of OPENRAC_GS_SNAPSHOT. Any thread. */
+void openrac_xbox_gs_snapshot(void);
 
 typedef struct openrac_gs_vertex {
     float x, y, z, u, v, q;
@@ -24,7 +31,7 @@ typedef struct openrac_gs_vertex {
 
 typedef struct openrac_gs_draw {
     uint32_t target;  /* 0 the screen, else an off-screen target's FBP + 1 */
-    uint32_t texture; /* 0 none, a texture id, or 0x80000000 | a target's FBP */
+    uint32_t texture; /* 0 none, a texture id, 0x80000000 | a target's FBP, or OPENRAC_GS_SNAPSHOT */
     uint8_t tcc, tfx, linear, clamp_u, clamp_v;
     uint8_t blend, a, b, c, d, fix;
     uint8_t alpha_test, atst, aref;

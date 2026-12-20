@@ -132,6 +132,9 @@ static struct {
 /* Off: the direct path (an instance a draw), as before the command buffers; Black and White
  * together switch (openrac_xbox_world_toggle). */
 static int g_use_cells = 1;
+/* For a debugger: the word loop's instances looked at, then left out by visibility word, by the
+ * game's shrub hiding, out of view, beyond their draw distance; and drawn. */
+volatile uint32_t g_word_why[6];
 /* The debug view (Back and Black together, openrac_xbox_world_debug): 0 normal; 1 each kind
  * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
  * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
@@ -2583,19 +2586,28 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
                 if ((in->kind == 2) != phase)
                     continue;
-                if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii]))
+                ++g_word_why[0];
+                if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                    ++g_word_why[1];
                     continue;
+                }
                 if (shrub_hidden(ii)) {
                     ++g_shrubs_hidden;
+                    ++g_word_why[2];
                     continue;
                 }
-                if (!sphere_in_view(c, in->centre, in->radius))
+                if (!sphere_in_view(c, in->centre, in->radius)) {
+                    ++g_word_why[3];
                     continue;
+                }
                 if (in->draw_distance > 0.0f) {
                     const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
-                    if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius))
+                    if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
+                        ++g_word_why[4];
                         continue;
+                    }
                 }
+                ++g_word_why[5];
                 if (own_colours != current_decl) {
                     D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
                     current_decl = own_colours;
