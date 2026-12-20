@@ -85,6 +85,7 @@ static struct {
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
     uint16_t *occl;                 /* per instance: its visibility word (PVS_ALWAYS when none) */
+    uint32_t *word_list, word_count; /* the static instances with a word: drawn directly when visible */
     uint8_t *pvs;                   /* the game's baked camera grid (scene/pvs.h), or NULL */
     uint32_t pvs_bytes;
     uint8_t mask[128];              /* this frame's visibility mask */
@@ -223,6 +224,7 @@ static void unload(void) {
     free(g_w.bounds);
     free(g_w.occl);
     free(g_w.pvs);
+    free(g_w.word_list);
     free(g_w.qbox);
     if (g_w.class_vertices) {
         uint32_t k;
@@ -1529,26 +1531,24 @@ static void build_cells(void) {
     if (nx > 64) nx = 64;
     if (ny > 64) ny = 64;
 
-    /* The groups: one per visibility word the instances use (they show or hide together),
-     * then the always-visible rest by area. */
-    word_group = (uint16_t *)malloc(65536 * 2);
-    words = (uint16_t *)malloc(1025 * 2);
-    if (!word_group || !words) {
-        free(word_group); free(words);
-        return;
-    }
-    memset(word_group, 0xFF, 65536 * 2);
-    for (i = 0; i < g_w.h.instances.count; ++i) {
+    /* The instances with a visibility word are not recorded: a recorded buffer per word (973 in
+     * Veldin) ran out of memory (boot81-82). They are drawn directly, those the camera's cell
+     * can see; the always-visible rest is recorded by area. */
+    word_group = NULL;
+    words = NULL;
+    g_w.word_list = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
+    g_w.word_count = 0;
+    for (i = 0; g_w.word_list && i < g_w.h.instances.count; ++i) {
         const XlvInstance *in = &g_w.instances[i];
-        const unsigned w = g_w.occl ? g_w.occl[i] : PVS_ALWAYS;
-        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || w == PVS_ALWAYS || word_group[w] != 0xFFFF)
+        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || !g_w.occl || g_w.occl[i] == PVS_ALWAYS)
             continue;
-        if (nwords >= 1024)
-            continue; /* (more words than bits: the rest by area) */
-        word_group[w] = (uint16_t)nwords;
-        words[nwords++] = (uint16_t)w;
+        g_w.word_list[g_w.word_count++] = i;
     }
-    ngroups = nwords + nx * ny;
+    if (!g_w.word_list)
+        g_w.word_count = 0;
+    statics -= g_w.word_count;
+    nwords = 0;
+    ngroups = nx * ny;
 
     /* Each static instance's group (times two: the near half second), then the instances by group. */
     cell_of = (uint32_t *)malloc(g_w.h.instances.count * 4 + 4);
@@ -1571,11 +1571,9 @@ static void build_cells(void) {
         y = (uint32_t)((in->centre[1] - lo[1]) / side);
         if (x >= nx) x = nx - 1;
         if (y >= ny) y = ny - 1;
-        {
-            const unsigned w = g_w.occl ? g_w.occl[i] : PVS_ALWAYS;
-            const uint32_t g = (w != PVS_ALWAYS && word_group[w] != 0xFFFF) ? word_group[w] : nwords + y * nx + x;
-            cell_of[i] = g * 2 + (in->draw_distance > 0.0f ? 1 : 0);
-        }
+        if (g_w.word_list && g_w.occl && g_w.occl[i] != PVS_ALWAYS)
+            continue; /* drawn directly (above) */
+        cell_of[i] = (y * nx + x) * 2 + (in->draw_distance > 0.0f ? 1 : 0);
         ++count[cell_of[i]];
     }
     for (c = 1; c < ngroups * 2; ++c)
@@ -1588,7 +1586,7 @@ static void build_cells(void) {
     g_w.cell_count = ngroups;
     for (c = 0; c < ngroups; ++c) {
         struct Cell *cell = &g_w.cells[c];
-        cell->word = c < nwords ? words[c] : (uint16_t)PVS_ALWAYS;
+        cell->word = (uint16_t)PVS_ALWAYS;
         const uint32_t *far_list = order + first[c * 2], *near_list = order + first[c * 2 + 1];
         const uint32_t nfar = count[c * 2], nnear = count[c * 2 + 1];
         float bl[3] = {1e30f, 1e30f, 1e30f}, bh[3] = {-1e30f, -1e30f, -1e30f};
@@ -1641,8 +1639,8 @@ static void build_cells(void) {
     }
     log_line("world: %d instances recorded in %d groups' command buffers, %d KB", (int)statics, (int)ngroups,
              (int)(g_w.cell_bytes / 1024));
-    log_line("world: %d of the groups by the game's visibility words (%d bytes of its camera grid)", (int)nwords,
-             (int)g_w.pvs_bytes, 0);
+    log_line("world: %d instances with the game's visibility words, drawn directly when seen (%d bytes of its camera grid)",
+             (int)g_w.word_count, (int)g_w.pvs_bytes, 0);
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
 }
 
@@ -1737,10 +1735,10 @@ void openrac_xbox_world_toggle(void) {
 
 /* Back and Black together: the next debug view. */
 void openrac_xbox_world_debug(void) {
-    static const char *const names[4] = {
+    static const char *const names[5] = {
         "world: debug view off", "world: debug view: terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow",
-        "world: debug view: no terrain", "world: debug view: no clipped pieces"};
-    g_debug = (g_debug + 1) % 4;
+        "world: debug view: no terrain", "world: debug view: no clipped pieces", "world: debug view: no shrubs"};
+    g_debug = (g_debug + 1) % 5;
     openrac_xbox_log_info(names[g_debug]);
 }
 
@@ -1891,7 +1889,13 @@ static int dropped(const float *vv) {
 /* `mesh` at the column-major matrix `m` (plus `offset`, or NULL): its triangles the shader drops,
  * clipped to the guard frustum, in world space (drawn through the shader with identity rows, clip_shader). `colours`:
  * the instance's own colours in the GPU's memory, or NULL. */
-static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky) {
+/* `near_cull`: a triangle with a corner nearer than the near plane is left out, not clipped, as the
+ * PS2's shrub renderer leaves it (it does not clip): a shrub the camera is inside or brushing past
+ * (Veldin's sand drift at the hangar's door) shows nothing of itself, where clipping it drew its
+ * underside across the floor and over Ratchet (boot82's debug views: those brown slabs were a
+ * shrub's). Its triangles beyond the guard band's sides are still clipped. */
+static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, const DWORD *colours, int sky,
+                      int near_cull) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
     float rows[12], slack, scale;
     uint32_t s, at = 0;
@@ -1966,6 +1970,8 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
                 drop |= dropped(c3[k].view);
             }
             if (!drop)
+                continue;
+            if (near_cull && (c3[0].view[2] < NEAR_PLANE || c3[1].view[2] < NEAR_PLANE || c3[2].view[2] < NEAR_PLANE))
                 continue;
             /* Wholly outside one of the planes it is clipped to: the clipping keeps nothing of it
              * (the same test it makes), so its colours are not fetched from the GPU's memory. */
@@ -2069,7 +2075,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The near plane half a unit out: what comes nearer (a ledge the camera brushes past) is cut
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
-    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
+    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0;
     static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
@@ -2186,7 +2192,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
 
-        if (g_debug == 2 && in->kind == 0)
+        if ((g_debug == 2 && in->kind == 0) || (g_debug == 4 && in->kind == 2))
             continue;
         tint(in->kind == 0 ? 0xFF800000u : in->kind == 1 ? 0xFF008000u : in->kind == 2 ? 0xFF000080u : 0);
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
@@ -2228,7 +2234,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 current_decl = -1;
                 clip_mesh(in->matrix, sky ? c->eye : NULL, in->mesh,
                           in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL,
-                          sky);
+                          sky, in->kind == 2);
             }
             continue;
         }
@@ -2289,6 +2295,29 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         record_start();
         current_decl = -1;
 
+        /* The instances with a visibility word, drawn directly: those the camera's cell sees,
+         * in view and within their draw distances. */
+        for (v = 0; v < g_w.word_count; ++v) {
+            const uint32_t ii = g_w.word_list[v];
+            const XlvInstance *in = &g_w.instances[ii];
+            const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
+            if (!pvs_visible(g_w.occl[ii]) || !sphere_in_view(c, in->centre, in->radius))
+                continue;
+            if (in->draw_distance > 0.0f) {
+                const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
+                if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius))
+                    continue;
+            }
+            if (own_colours != current_decl) {
+                D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
+                current_decl = own_colours;
+            }
+            shader_matrix(in->matrix, NULL);
+            draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+            ++words_drawn;
+        }
+        current_decl = -1;
+
         /* The static triangles the shader dropped, clipped. */
         clip_shader();
         for (v = 0; g_w.bounds && v < g_w.h.instances.count; ++v) {
@@ -2300,7 +2329,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 continue;
             in = &g_w.instances[v];
             clip_mesh(in->matrix, NULL, in->mesh,
-                      in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0);
+                      in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL, 0,
+                      in->kind == 2);
         }
     }
 
@@ -2375,7 +2405,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             for (k = 0; k < g_w.h.moby_classes.count; ++k)
                 if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
                     break;
-            clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0);
+            clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0, 0);
         }
     }
 
@@ -2392,11 +2422,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         char line[260];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run; %lu triangles clipped",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run, %lu seen by word; %lu triangles clipped",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
                   (unsigned long)c->moby_count, (unsigned long)mobys_posed, (unsigned long)(g_posed_vertices / frames),
-                  (unsigned long)cells_run, (unsigned long)g_clip_tris);
+                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
