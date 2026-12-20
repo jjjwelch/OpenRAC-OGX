@@ -29,8 +29,9 @@ typedef struct {
     char magic[4];
     uint32_t version, level, background;
     struct { uint32_t count, offset; } textures, vertices, indices, meshes, submeshes, instances, colours,
-        moby_classes, skins;
+        moby_classes, skins, occlusion, pvs; /* occlusion and pvs: version 4 */
 } XlvHeader;
+#define PVS_ALWAYS 0x7F80u /* the visibility word every mask sets: always drawn */
 typedef struct {
     uint16_t width, height;
     uint8_t format, flags;
@@ -83,6 +84,11 @@ static struct {
     XlvSubmesh *submeshes;
     XlvInstance *instances;
     D3DVertexBuffer *sub_streams;   /* per submesh: its vertices */
+    uint16_t *occl;                 /* per instance: its visibility word (PVS_ALWAYS when none) */
+    uint8_t *pvs;                   /* the game's baked camera grid (scene/pvs.h), or NULL */
+    uint32_t pvs_bytes;
+    uint8_t mask[128];              /* this frame's visibility mask */
+    uint8_t mask_kept;              /* a mask from inside the grid is kept in mask */
     float *bounds;                  /* per instance: its sphere (4 floats), radius -1 for none to clip
                                      * (the sky, no mesh): the clipping's scan reads 16 bytes, not 96 */
     float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
@@ -112,6 +118,7 @@ static struct {
     struct Cell {
         float centre[3], radius;
         float reach;        /* the near buffer's: drawn while the eye is this close (draw distances) */
+        uint16_t word;      /* the visibility word its instances share, or PVS_ALWAYS (by area) */
         D3DPushBuffer *far_pb, *near_pb;
     } *cells;
     uint32_t cell_count;
@@ -209,6 +216,8 @@ static void unload(void) {
     free(g_w.sub_streams);
     free(g_w.cpos);
     free(g_w.bounds);
+    free(g_w.occl);
+    free(g_w.pvs);
     free(g_w.qbox);
     if (g_w.class_vertices) {
         uint32_t k;
@@ -282,6 +291,8 @@ static void *alloc_read(HANDLE f, uint32_t offset, uint32_t bytes) {
 }
 
 static void build_cells(void);
+static int pvs_visible(unsigned word);
+static void pvs_update(const float *eye);
 
 /* The small copy of the vertices' positions: per mesh, its box (from its vertices), and each
  * coordinate in 16 bits within it. */
@@ -754,7 +765,7 @@ static int load(int number) {
         log_line("world: no D:\\data\\xbox\\level_%02d.xlv (convert it with xbox/tools/make_levels.py)", number, 0, 0);
         return 0;
     }
-    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version != 2 && g_w.h.version != 3)) {
+    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version < 2 || g_w.h.version > 4)) {
         char why[160];
         _snprintf(why, sizeof why, "world: level_%02d.xlv is not a level this build reads (starts %02x %02x %02x %02x, version %lu; 2 and 3 are read)",
                   number, (unsigned char)g_w.h.magic[0], (unsigned char)g_w.h.magic[1], (unsigned char)g_w.h.magic[2],
@@ -763,6 +774,11 @@ static int load(int number) {
         openrac_xbox_log_info(why);
         CloseHandle(f);
         return 0;
+    }
+    if (g_w.h.version < 4) {
+        /* No visibility: those header words were the start of the texture table. */
+        g_w.h.occlusion.count = g_w.h.occlusion.offset = 0;
+        g_w.h.pvs.count = g_w.h.pvs.offset = 0;
     }
 
     /* Textures: each read into a texture of its own - the 16-bit formats swizzled, DXT copied in
@@ -922,6 +938,28 @@ static int load(int number) {
             CloseHandle(f2);
         }
     }
+    /* The game's visibility: each instance's word and the camera grid (version 4). */
+    g_w.occl = (uint16_t *)malloc((g_w.h.instances.count + 1) * 2);
+    for (i = 0; g_w.occl && i < g_w.h.instances.count; ++i)
+        g_w.occl[i] = PVS_ALWAYS;
+    if (g_w.occl && g_w.h.occlusion.count == g_w.h.instances.count && g_w.h.pvs.count >= 8) {
+        HANDLE f3 = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f3 != INVALID_HANDLE_VALUE) {
+            g_w.pvs = (uint8_t *)malloc(g_w.h.pvs.count);
+            if (!read_at(f3, g_w.h.occlusion.offset, g_w.occl, g_w.h.instances.count * 2)
+                || !g_w.pvs || !read_at(f3, g_w.h.pvs.offset, g_w.pvs, g_w.h.pvs.count)) {
+                free(g_w.pvs);
+                g_w.pvs = NULL;
+                for (i = 0; i < g_w.h.instances.count; ++i)
+                    g_w.occl[i] = PVS_ALWAYS;
+            } else {
+                g_w.pvs_bytes = g_w.h.pvs.count;
+            }
+            CloseHandle(f3);
+        }
+    }
+    memset(g_w.mask, 0xFF, sizeof g_w.mask);
+    g_w.mask_kept = 0;
     for (i = 0; g_w.skins && g_w.class_vertices && i < g_w.h.moby_classes.count; ++i) {
         const XlvMobyClass *k = &g_w.moby_classes[i];
         uint32_t first, count = 0, s2;
@@ -1040,6 +1078,8 @@ static uint32_t cull(const openrac_gs_world *c, int statics) {
         const XlvInstance *in = &g_w.instances[i];
         float d[3], z, x, y;
         if (in->kind == 3 || in->mesh >= g_w.h.meshes.count)
+            continue;
+        if (g_w.occl && g_w.occl[i] != PVS_ALWAYS && !pvs_visible(g_w.occl[i]))
             continue;
         d[0] = in->centre[0] - c->eye[0];
         d[1] = in->centre[1] - c->eye[1];
@@ -1460,8 +1500,9 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
 static void build_cells(void) {
     const float side = 64.0f;
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
-    uint32_t i, nx, ny, c, statics = 0, recorded = 0;
+    uint32_t i, nx, ny, c, statics = 0, recorded = 0, nwords = 0, ngroups;
     uint32_t *cell_of, *order, *first, *count;
+    uint16_t *word_group, *words;
     DWORD start = GetTickCount();
 
     if (!make_shaders())
@@ -1483,14 +1524,35 @@ static void build_cells(void) {
     if (nx > 64) nx = 64;
     if (ny > 64) ny = 64;
 
-    /* Each static instance's cell (times two: the near half second), then the instances by cell. */
+    /* The groups: one per visibility word the instances use (they show or hide together),
+     * then the always-visible rest by area. */
+    word_group = (uint16_t *)malloc(65536 * 2);
+    words = (uint16_t *)malloc(1025 * 2);
+    if (!word_group || !words) {
+        free(word_group); free(words);
+        return;
+    }
+    memset(word_group, 0xFF, 65536 * 2);
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        const unsigned w = g_w.occl ? g_w.occl[i] : PVS_ALWAYS;
+        if (in->kind == 3 || in->mesh >= g_w.h.meshes.count || w == PVS_ALWAYS || word_group[w] != 0xFFFF)
+            continue;
+        if (nwords >= 1024)
+            continue; /* (more words than bits: the rest by area) */
+        word_group[w] = (uint16_t)nwords;
+        words[nwords++] = (uint16_t)w;
+    }
+    ngroups = nwords + nx * ny;
+
+    /* Each static instance's group (times two: the near half second), then the instances by group. */
     cell_of = (uint32_t *)malloc(g_w.h.instances.count * 4 + 4);
     order = (uint32_t *)malloc(statics * 4 + 4);
-    first = (uint32_t *)calloc(nx * ny * 2 + 1, 4);
-    count = (uint32_t *)calloc(nx * ny * 2 + 1, 4);
-    g_w.cells = (struct Cell *)calloc(nx * ny, sizeof(struct Cell));
+    first = (uint32_t *)calloc(ngroups * 2 + 1, 4);
+    count = (uint32_t *)calloc(ngroups * 2 + 1, 4);
+    g_w.cells = (struct Cell *)calloc(ngroups, sizeof(struct Cell));
     if (!cell_of || !order || !first || !count || !g_w.cells) {
-        free(cell_of); free(order); free(first); free(count); free(g_w.cells);
+        free(cell_of); free(order); free(first); free(count); free(g_w.cells); free(word_group); free(words);
         g_w.cells = NULL;
         return;
     }
@@ -1504,19 +1566,24 @@ static void build_cells(void) {
         y = (uint32_t)((in->centre[1] - lo[1]) / side);
         if (x >= nx) x = nx - 1;
         if (y >= ny) y = ny - 1;
-        cell_of[i] = (y * nx + x) * 2 + (in->draw_distance > 0.0f ? 1 : 0);
+        {
+            const unsigned w = g_w.occl ? g_w.occl[i] : PVS_ALWAYS;
+            const uint32_t g = (w != PVS_ALWAYS && word_group[w] != 0xFFFF) ? word_group[w] : nwords + y * nx + x;
+            cell_of[i] = g * 2 + (in->draw_distance > 0.0f ? 1 : 0);
+        }
         ++count[cell_of[i]];
     }
-    for (c = 1; c < nx * ny * 2; ++c)
+    for (c = 1; c < ngroups * 2; ++c)
         first[c] = first[c - 1] + count[c - 1];
-    memset(count, 0, (nx * ny * 2 + 1) * 4);
+    memset(count, 0, (ngroups * 2 + 1) * 4);
     for (i = 0; i < g_w.h.instances.count; ++i)
         if (cell_of[i] != ~0u)
             order[first[cell_of[i]] + count[cell_of[i]]++] = i;
 
-    g_w.cell_count = nx * ny;
-    for (c = 0; c < nx * ny; ++c) {
+    g_w.cell_count = ngroups;
+    for (c = 0; c < ngroups; ++c) {
         struct Cell *cell = &g_w.cells[c];
+        cell->word = c < nwords ? words[c] : (uint16_t)PVS_ALWAYS;
         const uint32_t *far_list = order + first[c * 2], *near_list = order + first[c * 2 + 1];
         const uint32_t nfar = count[c * 2], nnear = count[c * 2 + 1];
         float bl[3] = {1e30f, 1e30f, 1e30f}, bh[3] = {-1e30f, -1e30f, -1e30f};
@@ -1550,7 +1617,7 @@ static void build_cells(void) {
             recorded += nnear;
         }
     }
-    free(cell_of); free(order); free(first); free(count);
+    free(cell_of); free(order); free(first); free(count); free(word_group); free(words);
     /* What recording left Direct3D believing: forgotten (the frame sets what it uses). */
     forget_state();
     if (recorded != statics) {
@@ -1567,9 +1634,94 @@ static void build_cells(void) {
         g_w.cell_count = 0;
         return;
     }
-    log_line("world: %d instances recorded in %d cells' command buffers, %d KB", (int)statics, (int)(nx * ny),
+    log_line("world: %d instances recorded in %d groups' command buffers, %d KB", (int)statics, (int)ngroups,
              (int)(g_w.cell_bytes / 1024));
+    log_line("world: %d of the groups by the game's visibility words (%d bytes of its camera grid)", (int)nwords,
+             (int)g_w.pvs_bytes, 0);
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
+}
+
+
+/* ---- The game's baked visibility (scene/pvs.h, docs/engine/formats/OCCLUSION.md) ----
+ *
+ * A sparse grid of 4-unit camera cells, each naming a mask of 1,024 bits; each terrain fragment
+ * and tie has a word (byte index in the high byte, one bit in the low one) and shows only when
+ * the camera's cell's mask has its bit. The levels count on it to hide what is never meant to be
+ * seen: Veldin's ground under the hangar's floor, which pokes through the floor without it. */
+
+static unsigned pvs_u16(size_t at) {
+    return g_w.pvs[at] | ((unsigned)g_w.pvs[at + 1] << 8);
+}
+
+/* ORs cell `c`'s mask into `out`; 0 when the cell is empty or a read would leave the grid. */
+static int pvs_lookup(const int *c, uint8_t *out) {
+    size_t masks, node = 4;
+    int axis;
+    if (!g_w.pvs || g_w.pvs_bytes < 8)
+        return 0;
+    masks = pvs_u16(0) | ((size_t)pvs_u16(2) << 16);
+    if (masks < 8 || masks > g_w.pvs_bytes)
+        return 0;
+    for (axis = 2; axis >= 0; --axis) {
+        long offset;
+        unsigned count, slot;
+        if (node > masks || masks - node < 4)
+            return 0;
+        offset = (long)c[axis] - (long)pvs_u16(node);
+        count = pvs_u16(node + 2);
+        if (count > (masks - node - 4) / 2 || offset < 0 || offset >= (long)count)
+            return 0;
+        slot = pvs_u16(node + 4 + (size_t)offset * 2);
+        if (axis) {
+            if (!slot)
+                return 0;
+            node = (size_t)slot * 4;
+        } else {
+            const size_t at = masks + (size_t)slot * 128;
+            int i;
+            if (slot == 0xFFFF || at > g_w.pvs_bytes || g_w.pvs_bytes - at < 128)
+                return 0;
+            for (i = 0; i < 128; ++i)
+                out[i] |= g_w.pvs[at + i];
+        }
+    }
+    return 1;
+}
+
+/* This frame's mask for the eye (UpdateOcclusion): its cell's, else its six neighbours' together;
+ * outside the grid the last mask found stays; before any, everything shows. */
+static void pvs_update(const float *eye) {
+    int c[3], k;
+    uint8_t m[128];
+    if (!g_w.pvs)
+        return;
+    for (k = 0; k < 3; ++k) {
+        const float v = eye[k] * 0.25f;
+        if (!(v > -1e9f && v < 1e9f))
+            return;
+        c[k] = (int)v; /* truncated, as the game does */
+    }
+    memset(m, 0, sizeof m);
+    if (!pvs_lookup(c, m)) {
+        int found = 0, axis, step;
+        for (axis = 0; axis < 3; ++axis)
+            for (step = -1; step <= 1; step += 2) {
+                int n[3] = {c[0], c[1], c[2]};
+                n[axis] += step;
+                found |= pvs_lookup(n, m);
+            }
+        if (!found)
+            return; /* outside: the kept mask (or everything) */
+    }
+    m[127] |= 128;
+    memcpy(g_w.mask, m, sizeof m);
+    g_w.mask_kept = 1;
+}
+
+/* Whether visibility word `word` shows under this frame's mask; a malformed word always does. */
+static int pvs_visible(unsigned word) {
+    const unsigned byte = word >> 8, bit = word & 255;
+    return byte >= 128 || !bit || (bit & (bit - 1)) || (g_w.mask[byte] & bit);
 }
 
 /* Black and White together: the recorded cells or the direct path (to compare). */
@@ -1998,6 +2150,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
     }
     clip_camera(c);
+    pvs_update(c->eye);
     use_cells = g_use_cells && g_w.cells != NULL && shaders;
     nvis = cull(c, !use_cells);
     for (v = 0; v < nvis; ++v) {
@@ -2082,6 +2235,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             float d[3];
             if (!cell->far_pb && !cell->near_pb)
                 continue;
+            if (cell->word != PVS_ALWAYS && !pvs_visible(cell->word))
+                continue;
             if (!sphere_in_view(c, cell->centre, cell->radius))
                 continue;
             if (cell->far_pb) {
@@ -2109,6 +2264,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             const float *b = g_w.bounds + v * 4;
             const XlvInstance *in;
             if (b[3] < 0.0f || !leaves_guard(b, b[3]) || !sphere_in_view(c, b, b[3]))
+                continue;
+            if (g_w.occl && g_w.occl[v] != PVS_ALWAYS && !pvs_visible(g_w.occl[v]))
                 continue;
             in = &g_w.instances[v];
             clip_mesh(in->matrix, NULL, in->mesh,

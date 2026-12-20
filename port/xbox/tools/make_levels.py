@@ -48,6 +48,10 @@ The file, little-endian (version 3):
            u32 first skin (0xFFFFFFFF: not skinned; else the skin of the mesh's first vertex,
            the rest following in its vertices' order)
   skin     u8 joints[4], u8 weights[4]
+  (version 4) then two more sections after skins in the header: occlusion (u16 per instance, the
+           game's visibility word: byte index in the high byte, one bit in the low byte; 0x7F80
+           always visible) and pvs (the game's baked camera grid, pvs.bin as it is, count = bytes;
+           scene/pvs.h reads it)
 """
 
 import io
@@ -60,7 +64,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-VERSION = 3
+VERSION = 4
+ALWAYS = 0x7F80  # the visibility word every mask sets (scene/pvs.h's kAlways)
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
 DXT = "--no-dxt" not in __import__("sys").argv  # textures as DXT (xbox: formats 3 and 4)
@@ -108,6 +113,8 @@ class Writer:
         self.meshes = []
         self.submeshes = []
         self.instances = []
+        self.occlusion = []
+        self.pvs = b""
         self.colours = []
         self.colour_count = 0
         self.mesh_files = {}  # path -> (mesh index, slots per submesh vertex)
@@ -241,7 +248,7 @@ class Writer:
                 self.mesh_files[rel] = self.add_mesh(glb, merged)
         return self.mesh_files[rel]
 
-    def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None):
+    def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None, occlusion=ALWAYS):
         m = np.array(matrix, np.float32).reshape(4, 4).T  # column-major to a row-major array
         _, _, cx, cy, cz, r = self.meshes[mesh]
         world = m @ np.array([cx, cy, cz, 1.0], np.float32)
@@ -252,6 +259,7 @@ class Writer:
             self.colours.append(colours)
             self.colour_count += len(colours)
         self.instances.append((mesh, KINDS[kind], list(np.array(matrix, np.float32)), *world[:3].tolist(), r * scale, draw_distance, first))
+        self.occlusion.append(int(occlusion) & 0xFFFF)
 
     def write(self, out, level, background):
         textures = []
@@ -293,7 +301,7 @@ class Writer:
             indices += b"\0\0"
         colours = np.concatenate(self.colours).astype("<u4").tobytes() if self.colours else b""
 
-        header_size = 16 + 8 * 9
+        header_size = 16 + 8 * 11
         tex_table = header_size
         tex_size = 16 * len(textures)
         offset = tex_table + tex_size
@@ -313,7 +321,10 @@ class Writer:
         k_off = align(c_off + len(colours))
         j_off = align(k_off + 16 * len(self.moby_classes))
         skins = np.concatenate(self.skins).tobytes() if self.skins else b""
-        end = j_off + len(skins)
+        o_off = align(j_off + len(skins))
+        occlusion = np.array(self.occlusion, "<u2").tobytes()
+        p_off = align(o_off + len(occlusion))
+        end = p_off + len(self.pvs)
 
         buf = bytearray(end)
         struct.pack_into("<4sIII", buf, 0, b"OXLV", VERSION, level, background)
@@ -321,6 +332,7 @@ class Writer:
             (len(textures), tex_table), (self.vertex_count, v_off), (self.index_count, i_off),
             (len(self.meshes), m_off), (len(self.submeshes), s_off), (len(self.instances), n_off),
             (self.colour_count, c_off), (len(self.moby_classes), k_off), (self.skin_count, j_off),
+            (len(self.occlusion), o_off), (len(self.pvs), p_off),
         ]):
             struct.pack_into("<II", buf, 16 + 8 * k, count, off)
         for k, ((w, h, fmt, flags), blob, off) in enumerate(zip(textures, blobs, tex_data_offsets)):
@@ -339,6 +351,8 @@ class Writer:
         for k, (cls, mesh, scale, first_skin) in enumerate(self.moby_classes):
             struct.pack_into("<IIfI", buf, k_off + 16 * k, cls, mesh, scale, first_skin)
         buf[j_off : j_off + len(skins)] = skins
+        buf[o_off : o_off + len(occlusion)] = occlusion
+        buf[p_off : p_off + len(self.pvs)] = self.pvs
         out.write_bytes(bytes(buf))
         return end
 
@@ -362,6 +376,38 @@ def convert(level_dir, out_dir):
     level = int(manifest["level"])
     w = Writer(level_dir)
 
+    # The game's baked visibility (pvs.json, pvs.bin), when it matches this export: each terrain
+    # fragment's and tie's word, as scene/level.cpp gives them; the rest always visible.
+    pvs = None
+    try:
+        pj = json.loads((level_dir / "pvs.json").read_text())
+        if (pj.get("format") == 1 and pj.get("game") == "rac1" and pj.get("version") == manifest.get("version")
+                and pj.get("level") == level and pj.get("grid") == "pvs.bin"):
+            pvs = pj
+            w.pvs = (level_dir / "pvs.bin").read_bytes()
+    except (OSError, ValueError):
+        pvs = None
+
+    def terrain_word(name):
+        # "Terrain_NNN" or "Terrain_cK_NNN": the fragment's number (scene/level.cpp).
+        if pvs is None or not name.startswith("Terrain_"):
+            return ALWAYS
+        rest = name[8:]
+        if rest.startswith("c") and "_" in rest:
+            rest = rest.split("_", 1)[1]
+        if not rest.isdigit() or int(rest) >= len(pvs["terrain"]):
+            return ALWAYS
+        return int(pvs["terrain"][int(rest)])
+
+    def tie_word(inst):
+        if pvs is None or not isinstance(inst.get("occlusion_index"), (int, float)):
+            return ALWAYS
+        index = inst.get("index", -1)
+        words = pvs.get("tie_words") or []
+        if isinstance(index, (int, float)) and 0 <= index < len(words):
+            return int(words[int(index)])
+        return int(pvs.get("ties", {}).get(str(int(inst["occlusion_index"])), ALWAYS))
+
     # The terrain: one mesh per fragment, where it is.
     terrain = Glb(level_dir / manifest["terrain"])
     for node in terrain.json["nodes"]:
@@ -369,7 +415,7 @@ def convert(level_dir, out_dir):
             continue
         mesh, _ = w.add_mesh(terrain, terrain.json["meshes"][node["mesh"]])
         matrix = node.get("matrix", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *node.get("translation", [0, 0, 0]), 1])
-        w.instance(mesh, "terrain", matrix)
+        w.instance(mesh, "terrain", matrix, occlusion=terrain_word(node.get("name", "")))
 
     # The ties and the shrubs, each with its palette resolved per vertex.
     for kind, key in (("tie", "ties"), ("shrub", "shrubs")):
@@ -380,7 +426,8 @@ def convert(level_dir, out_dir):
                 continue
             mesh, slots = w.class_mesh(cls["mesh"])
             colours = palette_colours(slots, inst["colours"]) if inst.get("colours") else None
-            w.instance(mesh, kind, inst["matrix"], float(inst.get("draw_distance", 0) or 0), colours)
+            w.instance(mesh, kind, inst["matrix"], float(inst.get("draw_distance", 0) or 0), colours,
+                       occlusion=tie_word(inst) if kind == "tie" else ALWAYS)
 
     # The moby classes: their meshes in the bind pose, drawn where the running game puts them.
     for cls, info in sorted(manifest["classes"].get("moby", {}).items(), key=lambda kv: int(kv[0])):
