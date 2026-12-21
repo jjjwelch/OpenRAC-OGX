@@ -55,6 +55,12 @@ typedef struct {
     float draw_distance;
     uint32_t first_colour;
 } XlvInstance;
+/* What the frame's loop over the directly drawn instances reads for each, packed (the instances
+ * themselves are 96 bytes apart: boot95's profile had the loop mostly waiting on memory). */
+struct WordCull {
+    float centre[3], radius, reach; /* reach: the draw distance plus the radius, squared; 0: none */
+    uint32_t ii;
+};
 typedef struct {
     uint32_t class_id, mesh;
     float scale;
@@ -87,6 +93,9 @@ static struct {
     uint16_t *occl;                 /* per instance: its visibility word (PVS_ALWAYS when none) */
     uint32_t *word_list, word_count; /* the static instances drawn directly: those with a word (when
                                       * visible) and the shrubs (when the game draws them) */
+    uint32_t word_shrubs_from;   /* word_list: the terrain and ties first, the shrubs from here */
+    struct WordCull *wcull;      /* word_list's instances' culling data, in its order, packed */
+    uint32_t *sky_list, sky_list_count; /* the sky's instances */
     uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
     uint32_t shrub_total;           /* the level's shrubs, in the game's order */
     uint8_t *pvs;                   /* the game's baked camera grid (scene/pvs.h), or NULL */
@@ -244,6 +253,8 @@ static void unload(void) {
     free(g_w.occl);
     free(g_w.pvs);
     free(g_w.word_list);
+    free(g_w.wcull);
+    free(g_w.sky_list);
     free(g_w.shrub_of);
     g_w.shrub_of = NULL;
     g_w.shrub_total = 0;
@@ -1124,9 +1135,13 @@ static uint32_t cull(const openrac_gs_world *c, int statics) {
     const float r[3] = {-c->left[0], -c->left[1], -c->left[2]};
     const float hx = sqrtf(1.0f + c->tan_x * c->tan_x), hy = sqrtf(1.0f + c->tan_y * c->tan_y);
     uint32_t i, n = 0;
-    for (i = 0; i < g_w.h.instances.count; ++i)
-        if (g_w.instances[i].kind == 3)
-            g_w.visible[n++] = i;
+    if (g_w.sky_list)
+        for (i = 0; i < g_w.sky_list_count; ++i)
+            g_w.visible[n++] = g_w.sky_list[i];
+    else
+        for (i = 0; i < g_w.h.instances.count; ++i)
+            if (g_w.instances[i].kind == 3)
+                g_w.visible[n++] = i;
     for (i = 0; statics && i < g_w.h.instances.count; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         float d[3], z, x, y;
@@ -1840,6 +1855,41 @@ static void build_cells(void) {
     }
     if (!g_w.word_list)
         g_w.word_count = 0;
+    /* The shrubs after the rest (the frame draws them in a pass of their own), in the same order. */
+    g_w.word_shrubs_from = g_w.word_count;
+    g_w.wcull = (struct WordCull *)malloc((g_w.word_count + 1) * sizeof *g_w.wcull);
+    if (g_w.word_list && g_w.wcull) {
+        uint32_t *sorted = (uint32_t *)malloc((g_w.word_count + 1) * 4), n = 0, pass;
+        if (sorted) {
+            for (pass = 0; pass < 2; ++pass) {
+                if (pass == 1)
+                    g_w.word_shrubs_from = n;
+                for (i = 0; i < g_w.word_count; ++i)
+                    if ((g_w.instances[g_w.word_list[i]].kind == 2) == (int)pass)
+                        sorted[n++] = g_w.word_list[i];
+            }
+            memcpy(g_w.word_list, sorted, g_w.word_count * 4);
+            free(sorted);
+        } else {
+            free(g_w.wcull);
+            g_w.wcull = NULL;
+        }
+    }
+    for (i = 0; g_w.wcull && i < g_w.word_count; ++i) {
+        const XlvInstance *in = &g_w.instances[g_w.word_list[i]];
+        struct WordCull *w = &g_w.wcull[i];
+        w->centre[0] = in->centre[0];
+        w->centre[1] = in->centre[1];
+        w->centre[2] = in->centre[2];
+        w->radius = in->radius;
+        w->reach = in->draw_distance > 0.0f ? (in->draw_distance + in->radius) * (in->draw_distance + in->radius) : 0.0f;
+        w->ii = g_w.word_list[i];
+    }
+    g_w.sky_list_count = 0;
+    g_w.sky_list = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
+    for (i = 0; g_w.sky_list && i < g_w.h.instances.count; ++i)
+        if (g_w.instances[i].kind == 3)
+            g_w.sky_list[g_w.sky_list_count++] = i;
     statics -= g_w.word_count;
     nwords = 0;
     ngroups = nx * ny;
@@ -2823,36 +2873,74 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
          * them after both (RENDER_PIPELINE.md 2). Each pass: the instances drawn directly (those
          * with a visibility word the camera's cell sees; the shrubs the game draws), in view and
          * within their draw distances, then the triangles the shader dropped, clipped. */
+        /* The view's sides, once a frame (sphere_in_view's work, per instance before). */
+        const float side_r[3] = {-c->left[0], -c->left[1], -c->left[2]};
+        const float side_hx = sqrtf(1.0f + c->tan_x * c->tan_x), side_hy = sqrtf(1.0f + c->tan_y * c->tan_y);
         for (phase = 0; phase < 2; ++phase) {
+            const uint32_t from = g_w.wcull ? (phase ? g_w.word_shrubs_from : 0) : 0;
+            const uint32_t to = g_w.wcull ? (phase ? g_w.word_count : g_w.word_shrubs_from) : g_w.word_count;
             g_shrub_pass = phase;
             current_decl = -1;
-            for (v = 0; v < g_w.word_count; ++v) {
+            for (v = from; v < to; ++v) {
                 const uint32_t ii = g_w.word_list[v];
-                const XlvInstance *in = &g_w.instances[ii];
-                const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
-                if ((in->kind == 2) != phase)
-                    continue;
-                ++g_word_why[0];
-                if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
-                    ++g_word_why[1];
-                    continue;
-                }
-                if (shrub_hidden(ii)) {
-                    ++g_shrubs_hidden;
-                    ++g_word_why[2];
-                    continue;
-                }
-                if (!sphere_in_view(c, in->centre, in->radius)) {
-                    ++g_word_why[3];
-                    continue;
-                }
-                if (in->draw_distance > 0.0f) {
-                    const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
-                    if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
+                const XlvInstance *in;
+                int own_colours;
+                if (g_w.wcull) {
+                    const struct WordCull *w = &g_w.wcull[v];
+                    float d[3], z, x, y;
+                    ++g_word_why[0];
+                    if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                        ++g_word_why[1];
+                        continue;
+                    }
+                    if (phase && shrub_hidden(ii)) {
+                        ++g_shrubs_hidden;
+                        ++g_word_why[2];
+                        continue;
+                    }
+                    d[0] = w->centre[0] - c->eye[0];
+                    d[1] = w->centre[1] - c->eye[1];
+                    d[2] = w->centre[2] - c->eye[2];
+                    z = dot3(d, c->forward);
+                    x = dot3(d, side_r);
+                    y = dot3(d, c->up);
+                    if (z < -w->radius || z > 2000.0f + w->radius
+                        || fabsf(x) - z * c->tan_x > w->radius * side_hx || fabsf(y) - z * c->tan_y > w->radius * side_hy) {
+                        ++g_word_why[3];
+                        continue;
+                    }
+                    if (w->reach > 0.0f && dot3(d, d) > w->reach) {
                         ++g_word_why[4];
                         continue;
                     }
+                    in = &g_w.instances[ii];
+                } else {
+                    in = &g_w.instances[ii];
+                    if ((in->kind == 2) != phase)
+                        continue;
+                    ++g_word_why[0];
+                    if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                        ++g_word_why[1];
+                        continue;
+                    }
+                    if (shrub_hidden(ii)) {
+                        ++g_shrubs_hidden;
+                        ++g_word_why[2];
+                        continue;
+                    }
+                    if (!sphere_in_view(c, in->centre, in->radius)) {
+                        ++g_word_why[3];
+                        continue;
+                    }
+                    if (in->draw_distance > 0.0f) {
+                        const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
+                        if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
+                            ++g_word_why[4];
+                            continue;
+                        }
+                    }
                 }
+                own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
                 ++g_word_why[5];
                 /* Its own command buffer, when it has one and stays inside the guard frustum. */
                 run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu
