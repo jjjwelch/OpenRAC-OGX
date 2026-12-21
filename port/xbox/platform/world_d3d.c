@@ -1590,7 +1590,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
  * use (the texture, the alpha test and blend, the depth writes, the texture's wrapping, the
  * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
  * One that does not fit stays drawn directly. */
-#define INST_CHUNK (1024u * 1024u)
+#define INST_CHUNK (256u * 1024u)
 /* The order the instances are recorded in: smallest first (their cost drawn directly is mostly
  * each draw's own, not their triangles'), so that when memory runs short the big ones are what
  * stay direct. */
@@ -1610,7 +1610,7 @@ volatile uint32_t g_rec_fail[4];
 volatile uint32_t g_run_miss[2];
 
 /* Whether memory still has a piece of `bytes` in one block (textures and movie frames need one). */
-#define INST_PIECE_FLOOR (2u * 1024u * 1024u)
+#define INST_PIECE_FLOOR (1024u * 1024u)
 static int piece_free(uint32_t bytes) {
     void *p = XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
     if (!p)
