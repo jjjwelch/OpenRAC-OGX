@@ -109,7 +109,10 @@ static struct {
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
     uint8_t *skin_gpu;              /* the same where the chip reads them, unused joints' weights 0 */
     D3DVertexBuffer *skin_streams;  /* per submesh of a skinned class: its vertices' joints and weights */
-    uint8_t *class_joints;          /* per class: the joints its vertices use (highest + 1) */
+    uint8_t *class_joints;          /* per class: 1 when every submesh's joints fit the constants */
+    uint32_t *sub_joint_first;      /* per submesh of a skinned class: its joints' place in sub_joints */
+    uint8_t *sub_joint_count;       /* and how many (the palette sent for it, its vertices renumbered) */
+    uint8_t *sub_joints;
     uint8_t **class_vertices;       /* per moby class: a skinned mesh's positions (12 bytes each) in cached memory */
     float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
     float *groups;                  /* per 32 triangles of a submesh: a sphere round them (4 floats) */
@@ -208,14 +211,17 @@ static const char kShader[] =
 /* Posed mobys on the chip (boot98; the processor posed them before, 6-17 ms a frame on Veldin):
  * each vertex's position moved by up to four of the palette's joints (stream 1: their numbers,
  * then their weights, a byte each, as D3DCOLORs, so .z .y .x .w in that order), then as kShader.
- * The palette from c-36, three rows a joint (40 at most: c-38 and c-37 are Direct3D's own, the
- * viewport's; the device in its 192-constant mode); c84 (765, -35.75: a joint number's
- * first row, a0 taking the floor); c87-c89 the moby's rows, c90-c93 the camera's, c94 as c8, c95
+ * The palette from c-36, three rows a joint, places 0-39 to c83, places 40-58 from c-96 (c-38 and
+ * c-37 are Direct3D's own, the viewport's; the device in its 192-constant mode); c84 (765, -35.75,
+ * 83, -180: a joint place's first row, past place 39 moved down to c-96, a0 taking the floor);
+ * c87-c89 the moby's rows, c90-c93 the camera's, c94 as c8, c95
  * as c9 (the shared camera constants copied up, out of the palette's way). */
-#define SKIN_JOINTS 40
+#define SKIN_JOINTS 59
 static const char kShaderSkin[] =
     "xvs.1.1\n"
     "mad r6, v1.zyxw, c84.x, c84.y\n"
+    "sge r9, r6, c84.z\n"
+    "mad r6, r9, c84.w, r6\n"
     "mov a0.x, r6.x\n"
     "dp4 r7.x, v0, c[a0.x+0]\n"
     "dp4 r7.y, v0, c[a0.x+1]\n"
@@ -332,6 +338,9 @@ static void unload(void) {
         XPhysicalFree(g_w.skin_gpu);
     free(g_w.skin_streams);
     free(g_w.class_joints);
+    free(g_w.sub_joint_first);
+    free(g_w.sub_joint_count);
+    free(g_w.sub_joints);
     free(g_w.groups);
     free(g_w.sub_groups);
     free(g_w.colour_streams);
@@ -1132,10 +1141,17 @@ static int load(int number) {
                     o[4 + j] = sk[4] == 255 ? (j == 0 ? 255 : 0) : sk[4 + j];
                 }
             }
-            for (i = 0; i < g_w.h.moby_classes.count; ++i) {
+            /* Each submesh its own palette: the joints its vertices use, in order, and its
+             * vertices' joint numbers made places in that list (a class may use 111 joints, more
+             * than the constants hold, while one submesh uses a few). */
+            g_w.sub_joint_first = (uint32_t *)calloc(g_w.h.submeshes.count + 1, 4);
+            g_w.sub_joint_count = (uint8_t *)calloc(g_w.h.submeshes.count + 1, 1);
+            g_w.sub_joints = (uint8_t *)malloc((size_t)g_w.h.submeshes.count * SKIN_JOINTS + 1);
+            for (i = 0; g_w.sub_joint_first && g_w.sub_joint_count && g_w.sub_joints && i < g_w.h.moby_classes.count; ++i) {
                 const XlvMobyClass *k = &g_w.moby_classes[i];
                 const XlvMesh *mesh;
-                uint32_t first, count = 0, s2, e2, most = 0;
+                uint32_t first, count = 0, s2, e2;
+                int fits = 1;
                 if (k->first_skin == 0xFFFFFFFFu || k->mesh >= g_w.h.meshes.count)
                     continue;
                 mesh = &g_w.meshes[k->mesh];
@@ -1144,32 +1160,44 @@ static int load(int number) {
                     count += g_w.submeshes[mesh->first_submesh + s2].vertices;
                 if (k->first_skin + count > g_w.h.skins.count)
                     continue;
-                for (e2 = 0; e2 < count; ++e2) {
-                    const uint8_t *o = g_w.skin_gpu + (size_t)(k->first_skin + e2) * 8;
-                    int j;
-                    for (j = 0; j < 4; ++j)
-                        if (o[4 + j] && o[j] + 1u > most)
-                            most = o[j] + 1u;
-                }
-                g_w.class_joints[i] = most > 255 ? 255 : (uint8_t)most;
                 for (s2 = 0; s2 < mesh->submeshes; ++s2) {
                     const uint32_t si = mesh->first_submesh + s2;
-                    XGSetVertexBufferHeader(g_w.submeshes[si].vertices * 8, 0, 0, 0, &g_w.skin_streams[si],
-                                            (k->first_skin + g_w.submeshes[si].first_vertex - first) * 8);
+                    const XlvSubmesh *sub = &g_w.submeshes[si];
+                    uint8_t place[256];
+                    uint32_t n = 0;
+                    memset(place, 0xFF, sizeof place);
+                    g_w.sub_joint_first[si] = si * SKIN_JOINTS;
+                    for (e2 = 0; e2 < sub->vertices && fits; ++e2) {
+                        uint8_t *o = g_w.skin_gpu + (size_t)(k->first_skin + sub->first_vertex - first + e2) * 8;
+                        int j;
+                        for (j = 0; j < 4; ++j) {
+                            if (place[o[j]] == 0xFF) {
+                                if (n == SKIN_JOINTS) {
+                                    fits = 0;
+                                    break;
+                                }
+                                place[o[j]] = (uint8_t)n;
+                                g_w.sub_joints[si * SKIN_JOINTS + n++] = o[j];
+                            }
+                            o[j] = place[o[j]];
+                        }
+                    }
+                    g_w.sub_joint_count[si] = (uint8_t)n;
+                    XGSetVertexBufferHeader(sub->vertices * 8, 0, 0, 0, &g_w.skin_streams[si],
+                                            (k->first_skin + sub->first_vertex - first) * 8);
                     D3DResource_Register((D3DResource *)&g_w.skin_streams[si], g_w.skin_gpu);
                 }
+                g_w.class_joints[i] = fits ? 1 : 0;
             }
             {
-                int classes = 0, fit = 0, most = 0;
+                int classes = 0, fit = 0;
                 for (i = 0; i < g_w.h.moby_classes.count; ++i)
-                    if (g_w.class_joints[i]) {
+                    if (g_w.moby_classes[i].first_skin != 0xFFFFFFFFu) {
                         ++classes;
-                        fit += g_w.class_joints[i] <= SKIN_JOINTS;
-                        if (g_w.class_joints[i] > most)
-                            most = g_w.class_joints[i];
+                        fit += g_w.class_joints[i] != 0;
                     }
-                log_line("world: %d skinned classes, %d posed on the chip (up to 40 joints), the most joints %d",
-                         classes, fit, most);
+                log_line("world: %d skinned classes, %d posed on the chip (each submesh up to %d joints)",
+                         classes, fit, SKIN_JOINTS);
             }
         }
     }
@@ -1510,26 +1538,15 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     uint64_t t0 = cycles_now(), t1;
     for (s = 0; s < mesh->submeshes; ++s)
         count += g_w.submeshes[mesh->first_submesh + s].vertices;
-    if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_w.class_joints[k] <= nj
-        && g_w.class_joints[k] <= SKIN_JOINTS && g_skin_on) {
-        /* On the chip: the palette's joints as constants, the moby's matrix in c87-c89. */
+    if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_skin_on) {
+        /* On the chip: each submesh's joints as constants, the moby's matrix in c87-c89. */
         static float rows[SKIN_JOINTS * 12];
-        const uint32_t used = g_w.class_joints[k];
         const float *mm = c->mobys[v].matrix;
         float mrow[12];
-        uint32_t j;
         int r, q;
-        for (j = 0; j < used; ++j)
-            for (r = 0; r < 3; ++r) {
-                rows[j * 12 + r * 4 + 0] = joints[j][r];
-                rows[j * 12 + r * 4 + 1] = joints[j][3 + r];
-                rows[j * 12 + r * 4 + 2] = joints[j][6 + r];
-                rows[j * 12 + r * 4 + 3] = joints[j][9 + r];
-            }
         for (r = 0; r < 3; ++r)
             for (q = 0; q < 4; ++q)
                 mrow[r * 4 + q] = mm[q * 4 + r];
-        D3DDevice_SetVertexShaderConstant(-36, rows, used * 3);
         D3DDevice_SetVertexShaderConstant(87, mrow, 3);
         g_posed_vertices += count;
         t1 = cycles_now();
@@ -1538,6 +1555,23 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
         for (s = 0; s < mesh->submeshes; ++s) {
             const uint32_t si = mesh->first_submesh + s;
             const XlvSubmesh *sub = &g_w.submeshes[si];
+            const uint32_t used = g_w.sub_joint_count[si];
+            const uint8_t *list = &g_w.sub_joints[g_w.sub_joint_first[si]];
+            uint32_t j;
+            if (sub->indices == 0 || used == 0)
+                continue;
+            for (j = 0; j < used; ++j) {
+                const float *jm = list[j] < nj ? joints[list[j]] : joints[0];
+                for (r = 0; r < 3; ++r) {
+                    rows[j * 12 + r * 4 + 0] = jm[r];
+                    rows[j * 12 + r * 4 + 1] = jm[3 + r];
+                    rows[j * 12 + r * 4 + 2] = jm[6 + r];
+                    rows[j * 12 + r * 4 + 3] = jm[9 + r];
+                }
+            }
+            D3DDevice_SetVertexShaderConstant(-36, rows, (used < 40 ? used : 40) * 3);
+            if (used > 40)
+                D3DDevice_SetVertexShaderConstant(-96, rows + 40 * 12, (used - 40) * 3);
             D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
             D3DDevice_SetStreamSource(1, &g_w.skin_streams[si], 8);
             submesh_state(sub, 0);
@@ -2930,7 +2964,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
         if (g_shader_skin) {
-            static const float skin_k[4] = {765.0f, -35.75f, 0.0f, 0.0f};
+            static const float skin_k[4] = {765.0f, -35.75f, 83.0f, -180.0f};
             D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
             D3DDevice_SetVertexShaderConstant(90, cam, 5);
             D3DDevice_SetVertexShaderConstant(95, guard_normal, 1);
