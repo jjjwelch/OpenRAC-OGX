@@ -1631,21 +1631,13 @@ static void build_instance_buffers(void) {
             pb->Size = 0;
             pb->AllocationSize = room - at;
             D3DDevice_BeginPushBuffer(pb);
-            /* Everything its draws use, set whatever Direct3D believes is set already. */
-            D3DDevice_SetTexture(0, NULL);
-            D3DDevice_SetStreamSource(0, NULL, 0);
-            D3DDevice_SetStreamSource(1, NULL, 0);
-            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
-            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
-            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
-            D3DDevice_SetRenderState(D3DRS_ALPHAREF, 0);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_MIRROR);
-            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_MIRROR);
-            forget_state();
+            /* Every state its draws depend on set in the recording itself (record_start: each
+             * written twice, so Direct3D cannot leave one out), then its shader. boot91 set only
+             * the few its draws change, so the rest (the colour operation among them, and the
+             * streams' layout) were whatever Direct3D last had at load. */
+            record_start();
+            if (shader)
+                D3DDevice_SetVertexShader(g_shader_inst);
             for (r = 0; r < 3; ++r)
                 for (c2 = 0; c2 < 4; ++c2)
                     rows[r * 4 + c2] = in->matrix[c2 * 4 + r];
@@ -2747,6 +2739,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     /* What the buffers left the device holding, set again directly. */
                     record_start();
                     forget_state();
+                    /* The shader and layout sent again: Direct3D believes they are what the last
+                     * recording made at load, not what the buffers just left. */
+                    D3DDevice_SetVertexShader(own_colours ? g_shader_own : g_shader_inst);
                     current_decl = -1;
                     ran = 0;
                 }
@@ -2792,6 +2787,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             if (ran) {
                 record_start();
                 forget_state();
+                D3DDevice_SetVertexShader(g_shader_own);
+                D3DDevice_SetVertexShader(g_shader_inst);
                 ran = 0;
             }
             current_decl = -1;
