@@ -1288,6 +1288,9 @@ static int sphere_in_view(const openrac_gs_world *c, const float *centre, float 
 /* What the game's shrub renderer drew of each of the level's shrubs this frame (openrac_gs_world's
  * shrub_alpha), or NULL when not known (every shrub drawn); the shrubs left out for it. */
 static const uint8_t *g_shrub_alpha;
+/* Shrubs the game drew that the camera grid's words (0) or the draw distance (1) would have left
+ * out: what boot99 left out. */
+volatile uint32_t g_shrub_disagree[2];
 static uint32_t g_shrubs_hidden;
 
 /* Whether instance `i` is a shrub the game did not draw this frame. */
@@ -3129,8 +3132,20 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 if (g_w.wcull) {
                     const struct WordCull *w = &g_w.wcull[v];
                     float d[3], z, x, y;
+                    /* A shrub the game's shrub renderer decided on this frame (shrub_alpha): drawn
+                     * when it does and in view, as the PS2 does; the camera grid's words and the
+                     * draw distance are for the rest (boot99's grass and flowers coming and going
+                     * at the start where they disagreed with the game). */
+                    const int game_decides = phase && g_shrub_alpha && g_w.shrub_of && g_w.shrub_of[ii] != ~0u;
+                    if (game_decides && !shrub_hidden(ii)) {
+                        const float e0 = w->centre[0] - c->eye[0], e1 = w->centre[1] - c->eye[1], e2 = w->centre[2] - c->eye[2];
+                        if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii]))
+                            ++g_shrub_disagree[0];
+                        if (w->reach > 0.0f && e0 * e0 + e1 * e1 + e2 * e2 > w->reach)
+                            ++g_shrub_disagree[1];
+                    }
                     ++g_word_why[0];
-                    if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                    if (!game_decides && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
                         ++g_word_why[1];
                         continue;
                     }
@@ -3150,7 +3165,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                         ++g_word_why[3];
                         continue;
                     }
-                    if (w->reach > 0.0f && dot3(d, d) > w->reach) {
+                    if (!game_decides && w->reach > 0.0f && dot3(d, d) > w->reach) {
                         ++g_word_why[4];
                         continue;
                     }
