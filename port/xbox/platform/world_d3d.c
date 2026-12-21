@@ -133,7 +133,8 @@ static struct {
      * NULL: drawn directly. The buffers sit one after another in inst_mem. */
     D3DPushBuffer **inst_pb;
     D3DPushBuffer *inst_headers;
-    void *inst_mem;
+    void **inst_mem;        /* the blocks (INST_CHUNK each, or one instance's own when bigger) */
+    uint32_t inst_chunks;
     uint32_t inst_bytes, inst_recorded;
 } g_w = {-1};
 
@@ -269,8 +270,11 @@ static void unload(void) {
     free(g_w.moby_classes);
     free(g_w.inst_pb);
     free(g_w.inst_headers);
-    if (g_w.inst_mem)
-        XPhysicalFree(g_w.inst_mem);
+    if (g_w.inst_mem) {
+        for (i = 0; i < g_w.inst_chunks; ++i)
+            XPhysicalFree(g_w.inst_mem[i]);
+        free(g_w.inst_mem);
+    }
     if (g_w.cells) {
         for (i = 0; i < g_w.cell_count; ++i) {
             if (g_w.cells[i].far_pb)
@@ -1569,40 +1573,32 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
  * use (the texture, the alpha test and blend, the depth writes, the texture's wrapping, the
  * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
  * One that does not fit stays drawn directly. */
+#define INST_CHUNK (1024u * 1024u)
 static void build_instance_buffers(void) {
-    uint32_t v, total = 0, at = 0, recorded = 0, shader;
+    uint32_t v, at = 0, room = 0, recorded = 0, shader, bytes = 0, max_chunks;
     D3DPushBuffer *tmpl;
-    uint8_t *mem;
+    uint8_t *mem = NULL;
     if (!g_w.word_list || g_w.word_count == 0)
         return;
-    /* What a recording may take: its indices, and room for the states and the matrix. */
-    for (v = 0; v < g_w.word_count; ++v) {
-        const XlvMesh *mesh = &g_w.meshes[g_w.instances[g_w.word_list[v]].mesh];
-        uint32_t k;
-        total += 512;
-        for (k = 0; k < mesh->submeshes; ++k)
-            total += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
-    }
-    total = (total + total / 4 + 65536 + 4095) & ~4095u;
+    max_chunks = g_w.word_count + 1;
     g_w.inst_pb = (D3DPushBuffer **)calloc(g_w.h.instances.count, sizeof *g_w.inst_pb);
     g_w.inst_headers = (D3DPushBuffer *)calloc(g_w.word_count, sizeof *g_w.inst_headers);
+    g_w.inst_mem = (void **)calloc(max_chunks, sizeof *g_w.inst_mem);
     tmpl = D3DDevice_CreatePushBuffer2(4096, FALSE);
-    mem = (uint8_t *)XPhysicalAlloc(total, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
-    if (!g_w.inst_pb || !g_w.inst_headers || !tmpl || !mem) {
+    if (!g_w.inst_pb || !g_w.inst_headers || !g_w.inst_mem || !tmpl) {
         if (tmpl)
             D3DResource_Release((D3DResource *)tmpl);
-        if (mem)
-            XPhysicalFree(mem);
         free(g_w.inst_pb);
         free(g_w.inst_headers);
+        free(g_w.inst_mem);
         g_w.inst_pb = NULL;
         g_w.inst_headers = NULL;
-        log_line("world: no memory for the instances' command buffers (%d KB); drawing directly", (int)(total / 1024), 0, 0);
+        g_w.inst_mem = NULL;
         return;
     }
-    g_w.inst_mem = mem;
     /* Twice over the list: those drawn with the mesh's own colours, then with the instance's
-     * (the shader set before each recording, outside it). */
+     * (the shader set before each recording, outside it). The buffers fill blocks of 1 MB one
+     * after another (boot90 asked for all of Veldin's in one block of 11 MB, and got none). */
     for (shader = 0; shader < 2; ++shader) {
         D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
         for (v = 0; v < g_w.word_count; ++v) {
@@ -1619,12 +1615,21 @@ static void build_instance_buffers(void) {
             for (k = 0; k < mesh->submeshes; ++k)
                 need += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
             need += need / 4;
-            if (at + need > total)
-                continue; /* no room: drawn directly */
+            if (need > room - at || !mem) {
+                const uint32_t size = need > INST_CHUNK ? (need + 4095) & ~4095u : INST_CHUNK;
+                if (g_w.inst_chunks == max_chunks)
+                    break;
+                mem = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+                if (!mem)
+                    break; /* the rest drawn directly */
+                g_w.inst_mem[g_w.inst_chunks++] = mem;
+                at = 0;
+                room = size;
+            }
             memcpy(pb, tmpl, sizeof *pb);
             pb->Data = (DWORD)(mem + at);
             pb->Size = 0;
-            pb->AllocationSize = total - at;
+            pb->AllocationSize = room - at;
             D3DDevice_BeginPushBuffer(pb);
             /* Everything its draws use, set whatever Direct3D believes is set already. */
             D3DDevice_SetTexture(0, NULL);
@@ -1641,7 +1646,6 @@ static void build_instance_buffers(void) {
             D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_MIRROR);
             D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_MIRROR);
             forget_state();
-            g_set.address = -1;
             for (r = 0; r < 3; ++r)
                 for (c2 = 0; c2 < 4; ++c2)
                     rows[r * 4 + c2] = in->matrix[c2 * 4 + r];
@@ -1658,21 +1662,22 @@ static void build_instance_buffers(void) {
                              inst_colours ? &g_w.colour_streams[g_w.colour_stream_first[ii] + k] : NULL, 0);
             }
             g_shrub_pass = 0;
-            if (FAILED(D3DDevice_EndPushBuffer()) || pb->Size == 0 || pb->Size > need) {
+            if (FAILED(D3DDevice_EndPushBuffer()) || pb->Size == 0 || pb->Size > room - at)
                 continue; /* drawn directly */
-            }
             pb->AllocationSize = pb->Size;
             g_w.inst_pb[ii] = pb;
             at += (pb->Size + 63) & ~63u;
+            bytes += pb->Size;
             ++recorded;
         }
     }
     D3DResource_Release((D3DResource *)tmpl);
     forget_state();
-    g_w.inst_bytes = at;
+    g_w.inst_bytes = bytes;
     g_w.inst_recorded = recorded;
     log_line("world: %d of %d instances recorded each in a command buffer of its own, %d KB",
-             (int)recorded, (int)g_w.word_count, (int)(at / 1024));
+             (int)recorded, (int)g_w.word_count, (int)(bytes / 1024));
+    log_line("world: those buffers in %d blocks", (int)g_w.inst_chunks, 0, 0);
 }
 
 static void build_cells(void) {
