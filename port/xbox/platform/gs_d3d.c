@@ -302,6 +302,7 @@ static DWORD g_frame_no;
 
 /* The snapshot (OPENRAC_GS_SNAPSHOT): the screen's picture when the game last read its frame
  * buffer back, copied from the front buffer by the next frame drawn. */
+void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
 static D3DTexture *g_snap;
 static D3DSurface *g_snap_surf;
 static volatile LONG g_snap_wanted;
@@ -311,15 +312,26 @@ void openrac_xbox_gs_snapshot(void) {
 }
 
 /* The picture on the screen now (the last frame shown) into the snapshot. */
+/* Made at the first frame and kept: 1.2 MB in one piece, which after a level's command buffers
+ * are recorded the console may no longer have (boot90-94's grey pause screen). */
+static void snapshot_make(void) {
+    static int tried;
+    if (g_snap || tried)
+        return;
+    tried = 1;
+    if (FAILED(D3DDevice_CreateTexture(640, 480, 1, 0, D3DFMT_LIN_A8R8G8B8, 0, &g_snap))) {
+        g_snap = NULL;
+        openrac_xbox_log_info("picture: no memory for the paused screen's picture");
+        return;
+    }
+    g_snap_surf = D3DTexture_GetSurfaceLevel2(g_snap, 0);
+}
+
 static void snapshot_take(void) {
     D3DSurface *front;
-    if (!g_snap) {
-        if (FAILED(D3DDevice_CreateTexture(640, 480, 1, 0, D3DFMT_LIN_A8R8G8B8, 0, &g_snap))) {
-            g_snap = NULL;
-            return;
-        }
-        g_snap_surf = D3DTexture_GetSurfaceLevel2(g_snap, 0);
-    }
+    snapshot_make();
+    if (!g_snap)
+        return;
     front = D3DDevice_GetBackBuffer2(-1);
     if (front) {
         D3DDevice_CopyRects(front, NULL, 0, g_snap_surf, NULL);
@@ -566,6 +578,7 @@ int openrac_xbox_gs_render(void *device) {
         return 1;
     }
 
+    snapshot_make();
     /* The game read its frame buffer back since the last frame: what the screen shows now kept. */
     if (InterlockedExchange(&g_snap_wanted, 0))
         snapshot_take();

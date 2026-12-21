@@ -1594,6 +1594,16 @@ volatile uint32_t g_rec_fail[4];
 /* Instances drawn directly though in view: no recording (0), near enough to need the guard (1). */
 volatile uint32_t g_run_miss[2];
 
+/* Whether memory still has a piece of `bytes` in one block (textures and movie frames need one). */
+#define INST_PIECE_FLOOR (2u * 1024u * 1024u)
+static int piece_free(uint32_t bytes) {
+    void *p = XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
+    if (!p)
+        return 0;
+    XPhysicalFree(p);
+    return 1;
+}
+
 static uint32_t free_memory(void) {
     MEMORYSTATUS ms;
     GlobalMemoryStatus(&ms);
@@ -1678,7 +1688,8 @@ static void build_instance_buffers(void) {
                 /* A retry (it did not fit where it was) gets a block of twice what was thought. */
                 const uint32_t want = fresh ? need * 2 : need;
                 const uint32_t size = want > INST_CHUNK ? (want + 4095) & ~4095u : INST_CHUNK;
-                if (g_w.inst_chunks == max_chunks || free_memory() < size + INST_FREE_FLOOR) {
+                if (g_w.inst_chunks == max_chunks || free_memory() < size + INST_FREE_FLOOR
+                    || !piece_free(INST_PIECE_FLOOR)) {
                     out_of_memory = 1; /* the rest drawn directly */
                     break;
                 }
@@ -1779,7 +1790,8 @@ static void build_instance_buffers(void) {
              (int)g_rec_fail[1], (int)g_rec_fail[2]);
     log_line("world: %d retried in a block of their own", (int)g_rec_fail[3], 0, 0);
     if (out_of_memory)
-        log_line("world: recording stopped to keep %d KB free; the rest drawn directly", (int)(INST_FREE_FLOOR / 1024), 0, 0);
+        log_line("world: recording stopped to keep %d KB free, %d KB of it in one piece; the rest drawn directly",
+                 (int)(INST_FREE_FLOOR / 1024), (int)(INST_PIECE_FLOOR / 1024), 0);
 }
 
 static void build_cells(void) {
