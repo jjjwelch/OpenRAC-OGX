@@ -107,6 +107,9 @@ static struct {
     float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
                                      * GPU's copy is write-combined: uncached, slow to read) */
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
+    uint8_t *skin_gpu;              /* the same where the chip reads them, unused joints' weights 0 */
+    D3DVertexBuffer *skin_streams;  /* per submesh of a skinned class: its vertices' joints and weights */
+    uint8_t *class_joints;          /* per class: the joints its vertices use (highest + 1) */
     uint8_t **class_vertices;       /* per moby class: a skinned mesh's positions (12 bytes each) in cached memory */
     float *qbox;                    /* per mesh: the box's centre and step (4 floats) */
     float *groups;                  /* per 32 triangles of a submesh: a sphere round them (4 floats) */
@@ -202,6 +205,65 @@ static const char kShader[] =
     "mov oD0, v3\n"
     "mov oT0, v9\n";
 
+/* Posed mobys on the chip (boot98; the processor posed them before, 6-17 ms a frame on Veldin):
+ * each vertex's position moved by up to four of the palette's joints (stream 1: their numbers,
+ * then their weights, a byte each, as D3DCOLORs, so .z .y .x .w in that order), then as kShader.
+ * The palette from c-36, three rows a joint (40 at most: c-38 and c-37 are Direct3D's own, the
+ * viewport's; the device in its 192-constant mode); c84 (765, -35.75: a joint number's
+ * first row, a0 taking the floor); c87-c89 the moby's rows, c90-c93 the camera's, c94 as c8, c95
+ * as c9 (the shared camera constants copied up, out of the palette's way). */
+#define SKIN_JOINTS 40
+static const char kShaderSkin[] =
+    "xvs.1.1\n"
+    "mad r6, v1.zyxw, c84.x, c84.y\n"
+    "mov a0.x, r6.x\n"
+    "dp4 r7.x, v0, c[a0.x+0]\n"
+    "dp4 r7.y, v0, c[a0.x+1]\n"
+    "dp4 r7.z, v0, c[a0.x+2]\n"
+    "mul r8.xyz, r7.xyz, v2.z\n"
+    "mov a0.x, r6.y\n"
+    "dp4 r7.x, v0, c[a0.x+0]\n"
+    "dp4 r7.y, v0, c[a0.x+1]\n"
+    "dp4 r7.z, v0, c[a0.x+2]\n"
+    "mad r8.xyz, r7.xyz, v2.y, r8.xyz\n"
+    "mov a0.x, r6.z\n"
+    "dp4 r7.x, v0, c[a0.x+0]\n"
+    "dp4 r7.y, v0, c[a0.x+1]\n"
+    "dp4 r7.z, v0, c[a0.x+2]\n"
+    "mad r8.xyz, r7.xyz, v2.x, r8.xyz\n"
+    "mov a0.x, r6.w\n"
+    "dp4 r7.x, v0, c[a0.x+0]\n"
+    "dp4 r7.y, v0, c[a0.x+1]\n"
+    "dp4 r7.z, v0, c[a0.x+2]\n"
+    "mad r8.xyz, r7.xyz, v2.w, r8.xyz\n"
+    "mov r8.w, c94.x\n"
+    "dp4 r0.x, r8, c87\n"
+    "dp4 r0.y, r8, c88\n"
+    "dp4 r0.z, r8, c89\n"
+    "mov r0.w, c94.x\n"
+    "dp4 r1.x, r0, c90\n"
+    "dp4 r1.y, r0, c91\n"
+    "dp4 r1.z, r0, c92\n"
+    "dp4 r1.w, r0, c93\n"
+    "mul r3.x, r1.z, c95.z\n"
+    "mad r3.x, r1.w, c95.w, r3.x\n"
+    "max r5.xy, r1.xy, -r1.xy\n"
+    "mul r5.xy, r5.xy, c95.y\n"
+    "max r5.x, r5.x, r5.y\n"
+    "max r5.x, r5.x, c94.y\n"
+    "slt r2.x, r1.w, r5.x\n"
+    "mad r2.y, r1.w, c94.w, -r3.x\n"
+    "mad oPos.z, r2.x, r2.y, r3.x\n"
+    "mov oPos.xyw, r1\n"
+    "mov oD0, v3\n"
+    "mov oT0, v9\n";
+static DWORD g_shader_skin;
+static const DWORD kDeclSkin[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
+    D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR), D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+    D3DVSD_STREAM(1), D3DVSD_REG(1, D3DVSDT_D3DCOLOR), D3DVSD_REG(2, D3DVSDT_D3DCOLOR),
+    D3DVSD_END()};
+
 static DWORD g_decl_colours; /* the vertex shader handle: positions and coordinates, colours apart */
 
 static void log_line(const char *fmt, int a, int b, int c) {
@@ -266,6 +328,10 @@ static void unload(void) {
         free(g_w.class_vertices);
     }
     free(g_w.skins);
+    if (g_w.skin_gpu)
+        XPhysicalFree(g_w.skin_gpu);
+    free(g_w.skin_streams);
+    free(g_w.class_joints);
     free(g_w.groups);
     free(g_w.sub_groups);
     free(g_w.colour_streams);
@@ -1037,6 +1103,76 @@ static int load(int number) {
                                 g_w.submeshes[i].first_vertex * 24);
         D3DResource_Register((D3DResource *)&g_w.sub_streams[i], g_w.vertex_mem);
     }
+    /* The skinned classes' joints and weights where the chip reads them, a stream per submesh,
+     * and each class's joint count (posed on the chip when its palette fits the constants). */
+    if (g_w.skins && g_w.h.skins.count) {
+        g_w.skin_gpu = (uint8_t *)XPhysicalAlloc(g_w.h.skins.count * 8, MAXULONG_PTR, 0,
+                                                 PAGE_READWRITE | PAGE_WRITECOMBINE);
+        g_w.skin_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
+        g_w.class_joints = (uint8_t *)calloc(g_w.h.moby_classes.count + 1, 1);
+        if (!g_w.skin_gpu || !g_w.skin_streams || !g_w.class_joints) {
+            if (g_w.skin_gpu)
+                XPhysicalFree(g_w.skin_gpu);
+            free(g_w.skin_streams);
+            free(g_w.class_joints);
+            g_w.skin_gpu = NULL;
+            g_w.skin_streams = NULL;
+            g_w.class_joints = NULL;
+        } else {
+            uint32_t e;
+            for (e = 0; e < g_w.h.skins.count; ++e) {
+                const uint8_t *sk = g_w.skins + (size_t)e * 8;
+                uint8_t *o = g_w.skin_gpu + (size_t)e * 8;
+                int j;
+                /* An unused slot (weight 0, its number perhaps past the palette) given the first
+                 * joint's number, so that it reads a real joint; a lone joint (weight 255 first)
+                 * as it is. */
+                for (j = 0; j < 4; ++j) {
+                    o[j] = sk[4 + j] ? sk[j] : sk[0];
+                    o[4 + j] = sk[4] == 255 ? (j == 0 ? 255 : 0) : sk[4 + j];
+                }
+            }
+            for (i = 0; i < g_w.h.moby_classes.count; ++i) {
+                const XlvMobyClass *k = &g_w.moby_classes[i];
+                const XlvMesh *mesh;
+                uint32_t first, count = 0, s2, e2, most = 0;
+                if (k->first_skin == 0xFFFFFFFFu || k->mesh >= g_w.h.meshes.count)
+                    continue;
+                mesh = &g_w.meshes[k->mesh];
+                first = g_w.submeshes[mesh->first_submesh].first_vertex;
+                for (s2 = 0; s2 < mesh->submeshes; ++s2)
+                    count += g_w.submeshes[mesh->first_submesh + s2].vertices;
+                if (k->first_skin + count > g_w.h.skins.count)
+                    continue;
+                for (e2 = 0; e2 < count; ++e2) {
+                    const uint8_t *o = g_w.skin_gpu + (size_t)(k->first_skin + e2) * 8;
+                    int j;
+                    for (j = 0; j < 4; ++j)
+                        if (o[4 + j] && o[j] + 1u > most)
+                            most = o[j] + 1u;
+                }
+                g_w.class_joints[i] = most > 255 ? 255 : (uint8_t)most;
+                for (s2 = 0; s2 < mesh->submeshes; ++s2) {
+                    const uint32_t si = mesh->first_submesh + s2;
+                    XGSetVertexBufferHeader(g_w.submeshes[si].vertices * 8, 0, 0, 0, &g_w.skin_streams[si],
+                                            (k->first_skin + g_w.submeshes[si].first_vertex - first) * 8);
+                    D3DResource_Register((D3DResource *)&g_w.skin_streams[si], g_w.skin_gpu);
+                }
+            }
+            {
+                int classes = 0, fit = 0, most = 0;
+                for (i = 0; i < g_w.h.moby_classes.count; ++i)
+                    if (g_w.class_joints[i]) {
+                        ++classes;
+                        fit += g_w.class_joints[i] <= SKIN_JOINTS;
+                        if (g_w.class_joints[i] > most)
+                            most = g_w.class_joints[i];
+                    }
+                log_line("world: %d skinned classes, %d posed on the chip (up to 40 joints), the most joints %d",
+                         classes, fit, most);
+            }
+        }
+    }
     /* A colour stream per submesh of each instance that has its own colours. */
     g_w.colour_stream_first = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
     for (i = 0; i < g_w.h.instances.count; ++i) {
@@ -1360,6 +1496,9 @@ static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin,
     }
 }
 
+/* Off from a debugger (0): posed on the processor, to compare. */
+volatile int g_skin_on = 1;
+volatile uint32_t g_skinned_on_chip;
 static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
@@ -1371,6 +1510,46 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     uint64_t t0 = cycles_now(), t1;
     for (s = 0; s < mesh->submeshes; ++s)
         count += g_w.submeshes[mesh->first_submesh + s].vertices;
+    if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_w.class_joints[k] <= nj
+        && g_w.class_joints[k] <= SKIN_JOINTS && g_skin_on) {
+        /* On the chip: the palette's joints as constants, the moby's matrix in c87-c89. */
+        static float rows[SKIN_JOINTS * 12];
+        const uint32_t used = g_w.class_joints[k];
+        const float *mm = c->mobys[v].matrix;
+        float mrow[12];
+        uint32_t j;
+        int r, q;
+        for (j = 0; j < used; ++j)
+            for (r = 0; r < 3; ++r) {
+                rows[j * 12 + r * 4 + 0] = joints[j][r];
+                rows[j * 12 + r * 4 + 1] = joints[j][3 + r];
+                rows[j * 12 + r * 4 + 2] = joints[j][6 + r];
+                rows[j * 12 + r * 4 + 3] = joints[j][9 + r];
+            }
+        for (r = 0; r < 3; ++r)
+            for (q = 0; q < 4; ++q)
+                mrow[r * 4 + q] = mm[q * 4 + r];
+        D3DDevice_SetVertexShaderConstant(-36, rows, used * 3);
+        D3DDevice_SetVertexShaderConstant(87, mrow, 3);
+        g_posed_vertices += count;
+        t1 = cycles_now();
+        g_pose_cycles += t1 - t0;
+        D3DDevice_SetVertexShader(g_shader_skin);
+        for (s = 0; s < mesh->submeshes; ++s) {
+            const uint32_t si = mesh->first_submesh + s;
+            const XlvSubmesh *sub = &g_w.submeshes[si];
+            D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
+            D3DDevice_SetStreamSource(1, &g_w.skin_streams[si], 8);
+            submesh_state(sub, 0);
+            D3DDevice_FlushVertexCache();
+            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+            ++g_draws;
+        }
+        D3DDevice_SetVertexShader(g_shader_own);
+        ++g_skinned_on_chip;
+        g_posedraw_cycles += cycles_now() - t1;
+        return 1;
+    }
     bytes = (count * 12 + 15) & ~15u;
     /* No room in the ring (or no posed shader): drawn in its bind pose instead. */
     if (!g_ring || !g_shader_posed || g_ring_at + bytes > RING_SLOT_BYTES
@@ -1448,6 +1627,28 @@ static int make_shaders(void) {
     XGBuffer_Release(code);
     if (errors)
         XGBuffer_Release(errors);
+    code = errors = NULL;
+    if (ok) {
+        /* c-96 to c95 for the posing shader's palette; the fixed pipeline (the 2D picture's
+         * transformed vertices) still works in this mode. */
+        D3DDevice_SetShaderConstantMode(D3DSCM_192CONSTANTSANDFIXEDPIPELINE);
+        if (SUCCEEDED(XGAssembleShader("skin.vsh", kShaderSkin, sizeof kShaderSkin - 1, 0, NULL, &code, &errors, NULL,
+                                       NULL, NULL, NULL)) && code) {
+            if (FAILED(D3DDevice_CreateVertexShader(kDeclSkin, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                    &g_shader_skin, 0)))
+                g_shader_skin = 0;
+        } else {
+            char line[240];
+            _snprintf(line, sizeof line, "world: the posing shader did not assemble (posed on the processor): %s",
+                      errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+    }
     if (!ok) {
         g_shader_own = g_shader_inst = 0;
         log_line("world: the vertex shader could not be created", 0, 0, 0);
@@ -2728,6 +2929,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         cam[19] = -1.0f;
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
+        if (g_shader_skin) {
+            static const float skin_k[4] = {765.0f, -35.75f, 0.0f, 0.0f};
+            D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
+            D3DDevice_SetVertexShaderConstant(90, cam, 5);
+            D3DDevice_SetVertexShaderConstant(95, guard_normal, 1);
+        }
     }
     clip_camera(c);
     pvs_update(c->eye);
