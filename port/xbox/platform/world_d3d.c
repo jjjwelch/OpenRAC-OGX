@@ -127,6 +127,14 @@ static struct {
     } *cells;
     uint32_t cell_count;
     uint32_t cell_bytes;    /* the buffers' total size */
+    /* Each static instance recorded on its own (build_instance_buffers): its draws (matrix,
+     * states, indices) as a command buffer the frame runs, instead of drawing it piece by piece
+     * (each piece's indices copied into the chip's queue: Veldin's 2,000-3,400 draws a frame).
+     * NULL: drawn directly. The buffers sit one after another in inst_mem. */
+    D3DPushBuffer **inst_pb;
+    D3DPushBuffer *inst_headers;
+    void *inst_mem;
+    uint32_t inst_bytes, inst_recorded;
 } g_w = {-1};
 
 /* Off: the direct path (an instance a draw), as before the command buffers; Black and White
@@ -259,6 +267,10 @@ static void unload(void) {
         XPhysicalFree(g_w.sky_mem);
     free(g_w.visible);
     free(g_w.moby_classes);
+    free(g_w.inst_pb);
+    free(g_w.inst_headers);
+    if (g_w.inst_mem)
+        XPhysicalFree(g_w.inst_mem);
     if (g_w.cells) {
         for (i = 0; i < g_w.cell_count; ++i) {
             if (g_w.cells[i].far_pb)
@@ -1550,6 +1562,119 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
 /* The static instances by area (a grid on the ground, 64 units a side), each cell recorded as two
  * buffers: what is always drawn, and what has a draw distance (shrubs), drawn while the eye is
  * near enough. Any failure leaves the direct path. */
+/* Records each instance of the word list into a command buffer of its own (inst_pb), the
+ * buffers one after another in one block of the chip's memory: a frame runs those it shows
+ * (D3DDevice_RunPushBuffer, the chip jumps to it and back) instead of drawing them, except those
+ * near enough to need draw_mesh_guarded. Each buffer stands alone: it sets every state its draws
+ * use (the texture, the alpha test and blend, the depth writes, the texture's wrapping, the
+ * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
+ * One that does not fit stays drawn directly. */
+static void build_instance_buffers(void) {
+    uint32_t v, total = 0, at = 0, recorded = 0, shader;
+    D3DPushBuffer *tmpl;
+    uint8_t *mem;
+    if (!g_w.word_list || g_w.word_count == 0)
+        return;
+    /* What a recording may take: its indices, and room for the states and the matrix. */
+    for (v = 0; v < g_w.word_count; ++v) {
+        const XlvMesh *mesh = &g_w.meshes[g_w.instances[g_w.word_list[v]].mesh];
+        uint32_t k;
+        total += 512;
+        for (k = 0; k < mesh->submeshes; ++k)
+            total += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
+    }
+    total = (total + total / 4 + 65536 + 4095) & ~4095u;
+    g_w.inst_pb = (D3DPushBuffer **)calloc(g_w.h.instances.count, sizeof *g_w.inst_pb);
+    g_w.inst_headers = (D3DPushBuffer *)calloc(g_w.word_count, sizeof *g_w.inst_headers);
+    tmpl = D3DDevice_CreatePushBuffer2(4096, FALSE);
+    mem = (uint8_t *)XPhysicalAlloc(total, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    if (!g_w.inst_pb || !g_w.inst_headers || !tmpl || !mem) {
+        if (tmpl)
+            D3DResource_Release((D3DResource *)tmpl);
+        if (mem)
+            XPhysicalFree(mem);
+        free(g_w.inst_pb);
+        free(g_w.inst_headers);
+        g_w.inst_pb = NULL;
+        g_w.inst_headers = NULL;
+        log_line("world: no memory for the instances' command buffers (%d KB); drawing directly", (int)(total / 1024), 0, 0);
+        return;
+    }
+    g_w.inst_mem = mem;
+    /* Twice over the list: those drawn with the mesh's own colours, then with the instance's
+     * (the shader set before each recording, outside it). */
+    for (shader = 0; shader < 2; ++shader) {
+        D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
+        for (v = 0; v < g_w.word_count; ++v) {
+            const uint32_t ii = g_w.word_list[v];
+            const XlvInstance *in = &g_w.instances[ii];
+            const XlvMesh *mesh = &g_w.meshes[in->mesh];
+            const int inst_colours = g_w.colour_stream_first[ii] != ~0u;
+            D3DPushBuffer *pb = &g_w.inst_headers[v];
+            uint32_t k, need = 512;
+            float rows[12];
+            int r, c2;
+            if (inst_colours != (int)shader)
+                continue;
+            for (k = 0; k < mesh->submeshes; ++k)
+                need += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
+            need += need / 4;
+            if (at + need > total)
+                continue; /* no room: drawn directly */
+            memcpy(pb, tmpl, sizeof *pb);
+            pb->Data = (DWORD)(mem + at);
+            pb->Size = 0;
+            pb->AllocationSize = total - at;
+            D3DDevice_BeginPushBuffer(pb);
+            /* Everything its draws use, set whatever Direct3D believes is set already. */
+            D3DDevice_SetTexture(0, NULL);
+            D3DDevice_SetStreamSource(0, NULL, 0);
+            D3DDevice_SetStreamSource(1, NULL, 0);
+            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            D3DDevice_SetRenderState(D3DRS_ALPHAREF, 0);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_MIRROR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_MIRROR);
+            forget_state();
+            g_set.address = -1;
+            for (r = 0; r < 3; ++r)
+                for (c2 = 0; c2 < 4; ++c2)
+                    rows[r * 4 + c2] = in->matrix[c2 * 4 + r];
+            D3DDevice_SetVertexShaderConstant(0, rows, 3);
+            D3DDevice_FlushVertexCache();
+            /* The shrubs' cut-outs blended (submesh_state), as the shrub pass draws them. */
+            g_shrub_pass = in->kind == 2;
+            for (k = 0; k < mesh->submeshes; ++k) {
+                const uint32_t si = mesh->first_submesh + k;
+                const XlvSubmesh *sub = &g_w.submeshes[si];
+                if (sub->indices == 0)
+                    continue;
+                draw_submesh(sub, &g_w.sub_streams[si],
+                             inst_colours ? &g_w.colour_streams[g_w.colour_stream_first[ii] + k] : NULL, 0);
+            }
+            g_shrub_pass = 0;
+            if (FAILED(D3DDevice_EndPushBuffer()) || pb->Size == 0 || pb->Size > need) {
+                continue; /* drawn directly */
+            }
+            pb->AllocationSize = pb->Size;
+            g_w.inst_pb[ii] = pb;
+            at += (pb->Size + 63) & ~63u;
+            ++recorded;
+        }
+    }
+    D3DResource_Release((D3DResource *)tmpl);
+    forget_state();
+    g_w.inst_bytes = at;
+    g_w.inst_recorded = recorded;
+    log_line("world: %d of %d instances recorded each in a command buffer of its own, %d KB",
+             (int)recorded, (int)g_w.word_count, (int)(at / 1024));
+}
+
 static void build_cells(void) {
     const float side = 64.0f;
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
@@ -1691,6 +1816,7 @@ static void build_cells(void) {
              (int)(g_w.cell_bytes / 1024));
     log_line("world: %d instances drawn directly when seen (%d bytes of the game's camera grid)",
              (int)g_w.word_count, (int)g_w.pvs_bytes, 0);
+    build_instance_buffers();
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
 }
 
@@ -2323,7 +2449,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The near plane half a unit out: what comes nearer (a ledge the camera brushes past) is cut
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
-    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0;
+    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0, words_run = 0;
+    int run = 0, ran = 0;
     int phase;
     static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders, guarded;
@@ -2608,9 +2735,26 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     }
                 }
                 ++g_word_why[5];
+                /* Its own command buffer, when it has one and stays inside the guard frustum. */
+                run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu
+                      && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
+                if (!run && ran) {
+                    /* What the buffers left the device holding, set again directly. */
+                    record_start();
+                    forget_state();
+                    current_decl = -1;
+                    ran = 0;
+                }
                 if (own_colours != current_decl) {
                     D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
                     current_decl = own_colours;
+                }
+                if (run) {
+                    D3DDevice_RunPushBuffer(g_w.inst_pb[ii], NULL);
+                    ran = 1;
+                    ++words_run;
+                    ++words_drawn;
+                    continue;
                 }
                 shader_matrix(in->matrix, NULL);
                 if (leaves_guard(in->centre, in->radius)) {
@@ -2639,6 +2783,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
                 }
                 ++words_drawn;
+            }
+            if (ran) {
+                record_start();
+                forget_state();
+                ran = 0;
             }
             current_decl = -1;
 
@@ -2746,14 +2895,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (report_at == 0)
         report_at = GetTickCount();
     if (GetTickCount() - report_at >= 10000) {
-        char line[340];
+        char line[380];
         const DWORD span = GetTickCount() - report_at;
         _snprintf(line, sizeof line,
-                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run, %lu drawn directly, %lu shrubs the game left out; %lu triangles clipped",
+                  "world: %lu fps, %lu ms a frame drawing; %lu of %lu instances, %lu draws; %lu of %lu mobys (%lu posed, %lu vertices a frame); %lu cells run, %lu drawn (%lu from their own buffers), %lu shrubs the game left out; %lu triangles clipped",
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
                   (unsigned long)c->moby_count, (unsigned long)mobys_posed, (unsigned long)(g_posed_vertices / frames),
-                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)g_shrubs_hidden,
+                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)words_run, (unsigned long)g_shrubs_hidden,
                   (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
