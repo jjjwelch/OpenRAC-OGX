@@ -135,7 +135,8 @@ static struct {
     D3DPushBuffer *inst_headers;
     void **inst_mem;        /* the blocks (INST_CHUNK each, or one instance's own when bigger) */
     uint32_t inst_chunks;
-    uint32_t inst_bytes, inst_recorded;
+    uint32_t inst_bytes, inst_recorded, inst_shared;
+    uint8_t *inst_own;      /* per instance: its buffer is its mesh's, shared (position set before) */
 } g_w = {-1};
 
 /* Off: the direct path (an instance a draw), as before the command buffers; Black and White
@@ -269,6 +270,7 @@ static void unload(void) {
     free(g_w.visible);
     free(g_w.moby_classes);
     free(g_w.inst_pb);
+    free(g_w.inst_own);
     free(g_w.inst_headers);
     if (g_w.inst_mem) {
         for (i = 0; i < g_w.inst_chunks; ++i)
@@ -1574,18 +1576,43 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
  * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
  * One that does not fit stays drawn directly. */
 #define INST_CHUNK (1024u * 1024u)
+/* The order the instances are recorded in: smallest first (their cost drawn directly is mostly
+ * each draw's own, not their triangles'), so that when memory runs short the big ones are what
+ * stay direct. */
+static uint32_t *g_order_need;
+static int order_by_need(const void *x, const void *y) {
+    const uint32_t a = g_order_need[*(const uint32_t *)x], b = g_order_need[*(const uint32_t *)y];
+    return a < b ? -1 : a > b;
+}
+
+/* Memory kept free for the rest of the game (posed vertices, movies, the next level's loading). */
+#define INST_FREE_FLOOR (10u * 1024u * 1024u)
+
+static uint32_t free_memory(void) {
+    MEMORYSTATUS ms;
+    GlobalMemoryStatus(&ms);
+    return (uint32_t)ms.dwAvailPhys;
+}
+
 static void build_instance_buffers(void) {
-    uint32_t v, at = 0, room = 0, recorded = 0, shader, bytes = 0, max_chunks;
-    D3DPushBuffer *tmpl;
+    uint32_t v, at = 0, room = 0, recorded = 0, shared = 0, shader, bytes = 0, max_chunks;
+    uint32_t *order = NULL, free_before;
+    int out_of_memory = 0;
+    D3DPushBuffer *tmpl, **mesh_pb = NULL;
     uint8_t *mem = NULL;
     if (!g_w.word_list || g_w.word_count == 0)
         return;
     max_chunks = g_w.word_count + 1;
     g_w.inst_pb = (D3DPushBuffer **)calloc(g_w.h.instances.count, sizeof *g_w.inst_pb);
+    g_w.inst_own = (uint8_t *)calloc(g_w.h.instances.count, 1);
+    mesh_pb = (D3DPushBuffer **)calloc((size_t)g_w.h.meshes.count * 2, sizeof *mesh_pb);
     g_w.inst_headers = (D3DPushBuffer *)calloc(g_w.word_count, sizeof *g_w.inst_headers);
     g_w.inst_mem = (void **)calloc(max_chunks, sizeof *g_w.inst_mem);
     tmpl = D3DDevice_CreatePushBuffer2(4096, FALSE);
-    if (!g_w.inst_pb || !g_w.inst_headers || !g_w.inst_mem || !tmpl) {
+    if (!g_w.inst_pb || !g_w.inst_headers || !g_w.inst_mem || !tmpl || !g_w.inst_own || !mesh_pb) {
+        free(mesh_pb);
+        free(g_w.inst_own);
+        g_w.inst_own = NULL;
         if (tmpl)
             D3DResource_Release((D3DResource *)tmpl);
         free(g_w.inst_pb);
@@ -1599,10 +1626,24 @@ static void build_instance_buffers(void) {
     /* Twice over the list: those drawn with the mesh's own colours, then with the instance's
      * (the shader set before each recording, outside it). The buffers fill blocks of 1 MB one
      * after another (boot90 asked for all of Veldin's in one block of 11 MB, and got none). */
-    for (shader = 0; shader < 2; ++shader) {
-        D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
+    order = (uint32_t *)malloc(g_w.word_count * sizeof *order);
+    g_order_need = (uint32_t *)malloc(g_w.word_count * sizeof *g_order_need);
+    if (order && g_order_need) {
         for (v = 0; v < g_w.word_count; ++v) {
-            const uint32_t ii = g_w.word_list[v];
+            const XlvMesh *mesh = &g_w.meshes[g_w.instances[g_w.word_list[v]].mesh];
+            uint32_t k, n = 0;
+            for (k = 0; k < mesh->submeshes; ++k)
+                n += g_w.submeshes[mesh->first_submesh + k].indices;
+            order[v] = v;
+            g_order_need[v] = n;
+        }
+        qsort(order, g_w.word_count, sizeof *order, order_by_need);
+    }
+    free_before = free_memory();
+    for (shader = 0; shader < 2 && !out_of_memory; ++shader) {
+        D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
+        for (v = 0; v < g_w.word_count && !out_of_memory; ++v) {
+            const uint32_t ii = g_w.word_list[order && g_order_need ? order[v] : v];
             const XlvInstance *in = &g_w.instances[ii];
             const XlvMesh *mesh = &g_w.meshes[in->mesh];
             const int inst_colours = g_w.colour_stream_first[ii] != ~0u;
@@ -1612,16 +1653,29 @@ static void build_instance_buffers(void) {
             int r, c2;
             if (inst_colours != (int)shader)
                 continue;
+            /* With the mesh's own colours, it draws as every other copy of its mesh but for its
+             * position: one recording per mesh (and shrub or not), its matrix set before. */
+            if (!inst_colours && mesh_pb[in->mesh * 2 + (in->kind == 2)]) {
+                g_w.inst_pb[ii] = mesh_pb[in->mesh * 2 + (in->kind == 2)];
+                g_w.inst_own[ii] = 1;
+                ++recorded;
+                ++shared;
+                continue;
+            }
             for (k = 0; k < mesh->submeshes; ++k)
                 need += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
             need += need / 4;
             if (need > room - at || !mem) {
                 const uint32_t size = need > INST_CHUNK ? (need + 4095) & ~4095u : INST_CHUNK;
-                if (g_w.inst_chunks == max_chunks)
+                if (g_w.inst_chunks == max_chunks || free_memory() < size + INST_FREE_FLOOR) {
+                    out_of_memory = 1; /* the rest drawn directly */
                     break;
+                }
                 mem = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
-                if (!mem)
-                    break; /* the rest drawn directly */
+                if (!mem) {
+                    out_of_memory = 1;
+                    break;
+                }
                 g_w.inst_mem[g_w.inst_chunks++] = mem;
                 at = 0;
                 room = size;
@@ -1630,19 +1684,37 @@ static void build_instance_buffers(void) {
             pb->Data = (DWORD)(mem + at);
             pb->Size = 0;
             pb->AllocationSize = room - at;
-            D3DDevice_BeginPushBuffer(pb);
-            /* Every state its draws depend on set in the recording itself (record_start: each
-             * written twice, so Direct3D cannot leave one out), then its shader. boot91 set only
-             * the few its draws change, so the rest (the colour operation among them, and the
-             * streams' layout) were whatever Direct3D last had at load. */
+            /* The 3D world's common states (combiner operation, filters, depth, blending
+             * functions) set outside the recording, so that Direct3D's idea of them, from which it
+             * builds what a draw sends, is the world's and not what the 2D picture left at load
+             * (boot91's lighting). The frame sets them the same way before replays run. */
             record_start();
-            if (shader)
-                D3DDevice_SetVertexShader(g_shader_inst);
+            D3DDevice_BeginPushBuffer(pb);
+            /* In the recording: its shader and the streams' layout, and each state its draws set
+             * per submesh, written after another value so that Direct3D cannot leave it out. */
+            D3DDevice_SetVertexShader(shader ? g_shader_own : g_shader_inst);
+            D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
+            D3DDevice_SetTexture(0, NULL);
+            D3DDevice_SetStreamSource(0, NULL, 0);
+            D3DDevice_SetStreamSource(1, NULL, 0);
+            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            D3DDevice_SetRenderState(D3DRS_ALPHAREF, 0);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TFACTOR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_CURRENT);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_MIRROR);
+            D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_MIRROR);
+            forget_state();
             for (r = 0; r < 3; ++r)
                 for (c2 = 0; c2 < 4; ++c2)
                     rows[r * 4 + c2] = in->matrix[c2 * 4 + r];
-            D3DDevice_SetVertexShaderConstant(0, rows, 3);
-            D3DDevice_FlushVertexCache();
+            if (inst_colours) {
+                D3DDevice_SetVertexShaderConstant(0, rows, 3);
+                D3DDevice_FlushVertexCache();
+            }
             /* The shrubs' cut-outs blended (submesh_state), as the shrub pass draws them. */
             g_shrub_pass = in->kind == 2;
             for (k = 0; k < mesh->submeshes; ++k) {
@@ -1658,6 +1730,10 @@ static void build_instance_buffers(void) {
                 continue; /* drawn directly */
             pb->AllocationSize = pb->Size;
             g_w.inst_pb[ii] = pb;
+            if (!inst_colours) {
+                mesh_pb[in->mesh * 2 + (in->kind == 2)] = pb;
+                g_w.inst_own[ii] = 1;
+            }
             at += (pb->Size + 63) & ~63u;
             bytes += pb->Size;
             ++recorded;
@@ -1667,9 +1743,18 @@ static void build_instance_buffers(void) {
     forget_state();
     g_w.inst_bytes = bytes;
     g_w.inst_recorded = recorded;
+    g_w.inst_shared = shared;
+    free(mesh_pb);
+    free(order);
+    free(g_order_need);
+    g_order_need = NULL;
     log_line("world: %d of %d instances recorded each in a command buffer of its own, %d KB",
              (int)recorded, (int)g_w.word_count, (int)(bytes / 1024));
-    log_line("world: those buffers in %d blocks", (int)g_w.inst_chunks, 0, 0);
+    log_line("world: those buffers in %d blocks; %d instances share their mesh's", (int)g_w.inst_chunks, (int)shared, 0);
+    log_line("world: memory free %d KB before recording, %d KB after", (int)(free_before / 1024),
+             (int)(free_memory() / 1024), 0);
+    if (out_of_memory)
+        log_line("world: recording stopped to keep %d KB free; the rest drawn directly", (int)(INST_FREE_FLOOR / 1024), 0, 0);
 }
 
 static void build_cells(void) {
@@ -2750,6 +2835,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     current_decl = own_colours;
                 }
                 if (run) {
+                    if (g_w.inst_own[ii])
+                        shader_matrix(in->matrix, NULL);
                     D3DDevice_RunPushBuffer(g_w.inst_pb[ii], NULL);
                     ran = 1;
                     ++words_run;
