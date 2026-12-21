@@ -1588,6 +1588,12 @@ static int order_by_need(const void *x, const void *y) {
 /* Memory kept free for the rest of the game (posed vertices, movies, the next level's loading). */
 #define INST_FREE_FLOOR (10u * 1024u * 1024u)
 
+/* Recordings that failed: Direct3D refused (0), recorded nothing (1), ran past the room given
+ * (2); and retries in a block of their own (3). */
+volatile uint32_t g_rec_fail[4];
+/* Instances drawn directly though in view: no recording (0), near enough to need the guard (1). */
+volatile uint32_t g_run_miss[2];
+
 static uint32_t free_memory(void) {
     MEMORYSTATUS ms;
     GlobalMemoryStatus(&ms);
@@ -1597,7 +1603,7 @@ static uint32_t free_memory(void) {
 static void build_instance_buffers(void) {
     uint32_t v, at = 0, room = 0, recorded = 0, shared = 0, shader, bytes = 0, max_chunks;
     uint32_t *order = NULL, free_before;
-    int out_of_memory = 0;
+    int out_of_memory = 0, fresh;
     D3DPushBuffer *tmpl, **mesh_pb = NULL;
     uint8_t *mem = NULL;
     if (!g_w.word_list || g_w.word_count == 0)
@@ -1640,6 +1646,7 @@ static void build_instance_buffers(void) {
         qsort(order, g_w.word_count, sizeof *order, order_by_need);
     }
     free_before = free_memory();
+    g_rec_fail[0] = g_rec_fail[1] = g_rec_fail[2] = g_rec_fail[3] = 0;
     for (shader = 0; shader < 2 && !out_of_memory; ++shader) {
         D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
         for (v = 0; v < g_w.word_count && !out_of_memory; ++v) {
@@ -1665,8 +1672,12 @@ static void build_instance_buffers(void) {
             for (k = 0; k < mesh->submeshes; ++k)
                 need += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
             need += need / 4;
-            if (need > room - at || !mem) {
-                const uint32_t size = need > INST_CHUNK ? (need + 4095) & ~4095u : INST_CHUNK;
+            fresh = 0;
+        again:
+            if (fresh || need > room - at || !mem) {
+                /* A retry (it did not fit where it was) gets a block of twice what was thought. */
+                const uint32_t want = fresh ? need * 2 : need;
+                const uint32_t size = want > INST_CHUNK ? (want + 4095) & ~4095u : INST_CHUNK;
                 if (g_w.inst_chunks == max_chunks || free_memory() < size + INST_FREE_FLOOR) {
                     out_of_memory = 1; /* the rest drawn directly */
                     break;
@@ -1726,8 +1737,19 @@ static void build_instance_buffers(void) {
                              inst_colours ? &g_w.colour_streams[g_w.colour_stream_first[ii] + k] : NULL, 0);
             }
             g_shrub_pass = 0;
-            if (FAILED(D3DDevice_EndPushBuffer()) || pb->Size == 0 || pb->Size > room - at)
-                continue; /* drawn directly */
+            {
+                const int failed = FAILED(D3DDevice_EndPushBuffer());
+                const int why = failed ? 0 : pb->Size == 0 ? 1 : pb->Size > room - at ? 2 : -1;
+                if (why >= 0) {
+                    ++g_rec_fail[why];
+                    if (why != 1 && !fresh) {
+                        fresh = 1;
+                        ++g_rec_fail[3];
+                        goto again;
+                    }
+                    continue; /* drawn directly */
+                }
+            }
             pb->AllocationSize = pb->Size;
             g_w.inst_pb[ii] = pb;
             if (!inst_colours) {
@@ -1753,6 +1775,9 @@ static void build_instance_buffers(void) {
     log_line("world: those buffers in %d blocks; %d instances share their mesh's", (int)g_w.inst_chunks, (int)shared, 0);
     log_line("world: memory free %d KB before recording, %d KB after", (int)(free_before / 1024),
              (int)(free_memory() / 1024), 0);
+    log_line("world: recordings that failed: %d refused, %d empty, %d too big", (int)g_rec_fail[0],
+             (int)g_rec_fail[1], (int)g_rec_fail[2]);
+    log_line("world: %d retried in a block of their own", (int)g_rec_fail[3], 0, 0);
     if (out_of_memory)
         log_line("world: recording stopped to keep %d KB free; the rest drawn directly", (int)(INST_FREE_FLOOR / 1024), 0, 0);
 }
@@ -2820,6 +2845,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 /* Its own command buffer, when it has one and stays inside the guard frustum. */
                 run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu
                       && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
+                if (!run && g_debug == 0)
+                    ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
                 if (!run && ran) {
                     /* What the buffers left the device holding, set again directly. */
                     record_start();
@@ -3010,6 +3037,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)(g_clip_rough / frames), (unsigned long)(g_clip_exact / frames));
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        _snprintf(line, sizeof line,
+                  "world: drawn directly though recordable, a frame: %lu with no recording, %lu near enough to need the guard",
+                  (unsigned long)(g_run_miss[0] / frames), (unsigned long)(g_run_miss[1] / frames));
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        g_run_miss[0] = g_run_miss[1] = 0;
         g_pose_cycles = g_posedraw_cycles = 0;
         g_clip_rough = g_clip_exact = 0;
         memset(g_part, 0, sizeof g_part);
