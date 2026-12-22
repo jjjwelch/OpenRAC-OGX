@@ -40,6 +40,7 @@ typedef struct openrac_gs_draw {
     uint32_t fbmsk;
     uint16_t sx0, sy0, sx1, sy1;
     uint32_t first, count;
+    uint32_t own; /* not 0: no vertices, the world's own[own - 1] drawn here */
 } openrac_gs_draw;
 
 typedef struct openrac_gs_target {
@@ -65,6 +66,20 @@ typedef struct openrac_gs_shrub_static {
     float draw_distance, x, y, z, width, height, offset;
     uint8_t fade, billboard, pad[2];
 } openrac_gs_shrub_static;
+
+/* A moby a menu draws with a list of its own (a framed box, the Ratchet or an item it shows): at its
+ * place in the frame's draws (openrac_gs_draw's own), on the screen or into the small picture a
+ * box then shows. Its joints are joints[palette_first] on, as a world moby's; `width` x `height`
+ * the picture it is centred in, the focal lengths in that picture's pixels. */
+#define OPENRAC_GS_OWN 48
+typedef struct openrac_gs_own {
+    int32_t class_id;
+    uint32_t alpha; /* 0x80 whole */
+    float matrix[16];
+    float eye[3], forward[3], left[3], up[3];
+    float focal_x, focal_y, width, height;
+    uint16_t palette_first, palette_joints;
+} openrac_gs_own;
 
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
@@ -93,6 +108,8 @@ typedef struct openrac_gs_world {
     uint32_t shrub_static_count;
     /* The game's fog (UpdateFog, the view context's +0x218): its colour (0x00RRGGBB), the depths
      * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
+    uint32_t own_count;
+    openrac_gs_own own[OPENRAC_GS_OWN];
     uint32_t fog_colour;
     float fog_near, fog_far, fog_near_f, fog_far_f;
 } openrac_gs_world;
@@ -100,6 +117,11 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
+/* The render thread: the menus' own mobys, a run of them at a time (world_d3d.c). */
+int openrac_xbox_own_begin(int level, const void *place); /* a D3DRECT: drawn nowhere else */
+void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,
+                           float frame_w, float frame_h, int on_screen, float ox, float oy);
+void openrac_xbox_own_end(void);
 /* The game thread: whether the loaded level's file has a skin for moby class `class_id` (worth
  * working its joint palette out for; the render thread poses only those). */
 int openrac_xbox_world_skinned(int level, int32_t class_id);

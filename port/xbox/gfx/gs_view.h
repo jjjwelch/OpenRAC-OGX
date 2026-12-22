@@ -90,6 +90,7 @@ struct Draw {
     std::uint32_t target = 0;  // 0: the screen; else the FBP of an off-screen target, plus 1.
     DrawState state;
     bool lines = false;        // Line list; else triangle list.
+    std::uint32_t own = 0;     // Not 0: no vertices, the menu's moby Mark::id here (its own list).
     std::uint32_t first = 0;   // First vertex in Frame::vertices.
     std::uint32_t count = 0;   // Vertices: a multiple of 3 (2 for lines).
 };
@@ -132,10 +133,20 @@ struct Texture {
     std::uint32_t version = 0;         // Changes when the texels do: a backend uploads again.
 };
 
+// A place in the display list (the address its next packet was to go at) where the game drew a moby
+// with a list of its own, and the number a Draw names it by (Draw::own).
+struct Mark {
+    std::uint32_t at = 0, id = 0;
+    std::uint32_t word = ~0u;  // The translator's: where the walk came by it.
+};
+
 class Translator {
 public:
     Translator();
     ~Translator();
+
+    // The marks to look for in the next frame's list, and after it: those it came by have `word` set.
+    std::vector<Mark>& marks();
 
     // A texture upload the game made outside the list (openrac_game_load_image): `pixels` in raster
     // order of `psm`, a w x h rectangle at (x, y) of the buffer at block `bp`, `bw` 64-pixel units.

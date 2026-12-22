@@ -53,6 +53,11 @@ extern "C" void openrac_gsview_frame(
 );
 #if defined(OPENRAC_XBOX)
 extern "C" void openrac_xbox_gs_snapshot(void);  // xbox/platform/gs_d3d.c
+extern "C" void openrac_gsview_mobys(
+    const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t list, int count, std::uint32_t at
+);
+// The list place the commands that follow belong at (openrac_frame_anchor), for the menus' mobys.
+static std::uint32_t g_xbox_anchor;
 #endif
 #endif
 #include "common/crash.h"
@@ -1303,6 +1308,9 @@ void openrac_frame_list_begin(gaddr root) {
 
 void openrac_frame_anchor(gaddr list_cursor) {
     OPENRAC_RECORD("openrac_frame_anchor", anchor(list_cursor));
+#if defined(OPENRAC_GS_VIEW) && defined(OPENRAC_XBOX)
+    g_xbox_anchor = list_cursor;
+#endif
     (void)list_cursor;
 }
 
@@ -1343,6 +1351,12 @@ void openrac_frame_world_hidden(const gaddr* mobys, int count) {
 
 int openrac_frame_mobys(gaddr list, int count) {
     return c_boundary::call("openrac_frame_mobys", 0, [&]() -> int {
+#if defined(OPENRAC_GS_VIEW) && defined(OPENRAC_XBOX)
+        // The mobys a menu draws with a list of its own (its framed boxes, the Ratchet and the
+        // items it shows), where the list has got to (xbox/gfx/gs_hooks.cpp).
+        openrac_gsview_mobys(runtime::Memory::get().base(), static_cast<std::uint32_t>(runtime::Memory::get().ram_size()),
+                             list, count, g_xbox_anchor);
+#endif
 #ifdef OPENRAC_FRONTEND
         // Only the window records mobys; 0 says it did not draw them.
         if (g_window) {

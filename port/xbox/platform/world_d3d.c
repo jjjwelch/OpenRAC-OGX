@@ -1607,11 +1607,9 @@ static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin,
 /* Off from a debugger (0): posed on the processor, to compare. */
 volatile int g_skin_on = 1;
 volatile uint32_t g_skinned_on_chip;
-static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
+static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
-    const float(*joints)[12] = (const float(*)[12])c->joints[c->palette_first[v]];
-    const uint32_t nj = c->palette_joints[v];
     const uint8_t *src = g_w.class_vertices[k], *skin = g_w.skins + (size_t)cls->first_skin * 8;
     const uint32_t first = g_w.submeshes[mesh->first_submesh].first_vertex;
     uint32_t count = 0, s, bytes, base;
@@ -1621,7 +1619,6 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
     if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_skin_on) {
         /* On the chip: each submesh's joints as constants, the moby's matrix in c87-c89. */
         static float rows[SKIN_JOINTS * 12];
-        const float *mm = c->mobys[v].matrix;
         float mrow[12];
         int r, q;
         for (r = 0; r < 3; ++r)
@@ -3533,7 +3530,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             /* Posed: its triangles at the near plane are dropped, not clipped (the bind pose's
              * clipping would not match). */
             shader_matrix(m->matrix, NULL);
-            if (draw_posed(k, c, v)) {
+            if (draw_posed(k, (const float(*)[12])c->joints[c->palette_first[v]], c->palette_joints[v], m->matrix)) {
                 ++mobys_posed;
                 ++mobys_drawn;
                 continue;
@@ -3644,5 +3641,102 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, depth_clip_was);
     D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
+    D3DDevice_SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+}
+
+/* ---- The menus' own mobys ----
+ *
+ * A menu's boxes, the Ratchet and the items they show (openrac_gs_own): drawn at their place among
+ * the frame's draws, with the game's camera of that moment, onto the screen (`surface_w` x
+ * `surface_h`, a frame of `frame_w` x `frame_h` pixels stretched over it) or into a small picture
+ * (its pixels one to one in the target's corner). openrac_xbox_own_begin before the first of a run
+ * of them and openrac_xbox_own_end after the last, which leaves what the 2D path expects. The
+ * depth buffer, the run's alone, is cleared for it. */
+static DWORD g_own_clip_was;
+int openrac_xbox_own_begin(int level, const void *place) {
+    if (g_w.number != level || !g_w.moby_classes || !make_shaders())
+        return 0;
+    D3DDevice_SetScissors(1, FALSE, (const D3DRECT *)place);
+    D3DDevice_GetRenderState(D3DRS_DEPTHCLIPCONTROL, &g_own_clip_was);
+    D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
+    D3DDevice_SetIndices(&g_w.index_header, 0);
+    record_start();
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, FALSE);
+    D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+    D3DDevice_SetRenderState(D3DRS_LIGHTING, FALSE);
+    forget_state();
+    g_shrub_pass = 0;
+    g_tint = 0;
+    g_fade = 0x80;
+    fade_state();
+    return 1;
+}
+
+void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,
+                           float frame_w, float frame_h, int on_screen, float ox, float oy) {
+    static const float guard[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f}, no_fog[4] = {0.0f, 1.0f, 1.0f, 1.0f};
+    static const float skin_k[4] = {765.0f, -35.75f, 83.0f, -180.0f};
+    const float r[3] = {-o->left[0], -o->left[1], -o->left[2]}, *u = o->up, *f = o->forward;
+    const float n_plane = 0.05f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
+    /* The frame's pixels on the surface: stretched over the screen, one to one in a picture. */
+    const float px = on_screen ? surface_w / frame_w : 1.0f, py = on_screen ? surface_h / frame_h : 1.0f;
+    const float hw = surface_w * 0.5f, hh = surface_h * 0.5f;
+    const float ax = o->focal_x * px / hw, bx = (o->width * 0.5f * px + ox) / hw - 1.0f;
+    const float ay = o->focal_y * py / hh, by = 1.0f - (o->height * 0.5f * py + oy) / hh;
+    float cam[20];
+    uint32_t k;
+    int i;
+    for (k = 0; k < g_w.h.moby_classes.count; ++k)
+        if ((int32_t)g_w.moby_classes[k].class_id == o->class_id)
+            break;
+    if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count || o->alpha == 0)
+        return;
+    for (i = 0; i < 3; ++i) {
+        cam[i] = ax * r[i] + bx * f[i];
+        cam[4 + i] = ay * u[i] + by * f[i];
+        cam[8 + i] = q * f[i];
+        cam[12 + i] = f[i];
+    }
+    cam[3] = -dot3(o->eye, cam);
+    cam[7] = -dot3(o->eye, cam + 4);
+    cam[11] = -dot3(o->eye, cam + 8) - q * n_plane;
+    cam[15] = -dot3(o->eye, cam + 12);
+    cam[16] = 1.0f;
+    cam[17] = n_plane;
+    cam[18] = 0.0f;
+    cam[19] = -1.0f;
+    D3DDevice_SetVertexShaderConstant(4, cam, 5);
+    D3DDevice_SetVertexShaderConstant(9, guard, 1);
+    D3DDevice_SetVertexShaderConstant(10, no_fog, 1);
+    if (g_shader_skin) {
+        D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
+        D3DDevice_SetVertexShaderConstant(85, no_fog, 1);
+        D3DDevice_SetVertexShaderConstant(90, cam, 5);
+        D3DDevice_SetVertexShaderConstant(95, guard, 1);
+    }
+    memcpy(g_shared_k[0], cam, sizeof cam);
+    memcpy(g_shared_k[5], guard, sizeof guard);
+    memcpy(g_shared_k[6], no_fog, sizeof no_fog);
+    g_shared_lost = 0;
+    g_fade = o->alpha < 0x80 ? o->alpha : 0x80;
+    D3DDevice_SetVertexShader(g_shader_own);
+    shader_matrix(o->matrix, NULL);
+    if (!(o->palette_joints && g_w.class_vertices && g_w.class_vertices[k]
+          && draw_posed(k, (const float(*)[12])w->joints[o->palette_first], o->palette_joints, o->matrix)))
+        draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
+}
+
+void openrac_xbox_own_end(void) {
+    g_fade = 0x80;
+    fade_state();
+    D3DDevice_SetStreamSource(0, NULL, 0);
+    D3DDevice_SetStreamSource(1, NULL, 0);
+    D3DDevice_SetIndices(NULL, 0);
+    D3DDevice_SetTexture(0, NULL);
+    D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+    D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+    D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, g_own_clip_was);
+    D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 0.0f, 0);
     D3DDevice_SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 }

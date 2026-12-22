@@ -130,6 +130,18 @@ void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector
     }
 }
 
+// The menus' own mobys (openrac_gsview_mobys) not drawn yet: each with its place in the display list
+// being built, as the game's moment had it, and its pose.
+struct OwnMoby {
+    std::uint32_t at = 0, address = 0;
+    int age = 0;
+    openrac_gs_own o{};
+    std::vector<float> joints;  // 12 a joint, as openrac_gs_world's
+};
+std::vector<OwnMoby> g_own;
+// By Mark::id: its place in g_world.own plus 1, or 0 (not in this frame).
+std::vector<std::uint32_t> g_own_slot;
+
 void hand_over(State& s, bool submit) {
     // The textures this frame draws with that the render thread has not got in this version.
     for (std::uint32_t id : s.translator.take_evicted()) {
@@ -183,6 +195,7 @@ void hand_over(State& s, bool submit) {
         o.sy1 = st.sy1;
         o.first = d.first;
         o.count = d.count;
+        o.own = d.own != 0 && d.own < g_own_slot.size() ? g_own_slot[d.own] : 0;
     }
     g_targets.resize(s.frame.targets.size());
     for (std::size_t i = 0; i < s.frame.targets.size(); ++i) {
@@ -254,11 +267,120 @@ static std::uint64_t g_spent_translate, g_spent_world, g_spent_hand;
 // report that had them, and those frames; the cycles the replay took.
 static std::uint64_t g_shrubs_drawn, g_shrubs_held, g_shrub_frames, g_spent_shrubs;
 
+#if defined(OPENRAC_XBOX)
+// The game draws `count` mobys from `list` with a list of their own, at the place `at` of its
+// display list: the pause and title menus' framed boxes (class 1138, posed to each box's shape), the
+// Ratchet and the items the boxes show, the vendor's. Not the world's (one long list). Each is kept
+// with its matrix, its pose and the game's camera of this moment (a menu sets one per picture) for
+// the frame that sends the list.
+extern "C" void openrac_gsview_mobys(
+    const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t list, int count, std::uint32_t at
+) {
+    if (count <= 0 || count > 4 || at == 0 || at >= ram_size) {
+        return;
+    }
+    list &= ram_size - 1;
+    const int lv = openrac_game_loaded_overlay();
+    const std::span<const std::uint8_t> span(ram, ram_size);
+    const auto view = openrac::game::rac1::read_game_view(
+        span, openrac::game::rac1::rac1_addresses("rac1-pal", lv >= 0 ? lv : 99)
+    );
+    // The picture the camera is set for, in pixels: its focal lengths and half fields of view. A
+    // small picture's camera is set with a wider field than the screen's, but the zoom does not
+    // reach the moby program's scales: its mobys are drawn with the screen's focal lengths.
+    static float focal_x = 406.35f, focal_y = 426.0f;
+    const float width = 2.0f * view.focal_x * view.tan_half_fov_x, height = 2.0f * view.focal_y * view.tan_half_fov_y;
+    if (width > 500.0f && width < 524.0f) {
+        focal_x = view.focal_x;
+        focal_y = view.focal_y;
+    }
+    for (int i = 0; i < count; ++i) {
+        const std::uint32_t m = list + static_cast<std::uint32_t>(i) * 0x100u;
+        if (m + 0x100 > ram_size || ram[m + 0x20] >= 0x80 || (ram[m + 0x34] & 0x81) != 0) {
+            continue;
+        }
+        const auto live = openrac::game::rac1::read_live_moby(span, m);
+        if (!live || g_own.size() >= 2 * OPENRAC_GS_OWN) {
+            continue;
+        }
+        OwnMoby w;
+        w.at = at;
+        w.address = m;
+        w.o.class_id = live->class_id;
+        w.o.alpha = std::min<std::uint32_t>(ram[m + 0x23], 0x80u);
+        for (int k = 0; k < 16; ++k) {
+            w.o.matrix[k] = live->matrix[static_cast<std::size_t>(k)];
+        }
+        for (std::size_t k = 0; k < 3; ++k) {
+            w.o.eye[k] = view.camera_position[k];
+            w.o.forward[k] = view.forward[k];
+            w.o.left[k] = view.left[k];
+            w.o.up[k] = view.up[k];
+        }
+        w.o.focal_x = focal_x;
+        w.o.focal_y = focal_y;
+        w.o.width = width;
+        w.o.height = height;
+        for (const auto& j : openrac::scene::moby_palette(span, m)) {
+            for (int r = 0; r < 4; ++r) {
+                const float unit = r == 3 ? 1.0f / 1024.0f : 1.0f;
+                for (int k = 0; k < 3; ++k) {
+                    w.joints.push_back(j[r][k] * unit);
+                }
+            }
+        }
+        g_own.push_back(std::move(w));
+    }
+}
+
+// The marks the next frame's list is searched for: every moby waiting.
+static void set_marks(State& s) {
+    auto& marks = s.translator.marks();
+    marks.clear();
+    for (std::size_t i = 0; i < g_own.size(); ++i) {
+        marks.push_back({g_own[i].at, static_cast<std::uint32_t>(i) + 1});
+    }
+}
+
+// Those the frame's list held go with it (g_world.own, their joints after the world's), when it is
+// handed over; the rest wait for theirs, a few frames at most.
+static void take_own(State& s, bool keep) {
+    g_own_slot.assign(g_own.size() + 1, 0);
+    if (keep) {
+        g_world.own_count = 0;
+    }
+    for (const Mark& mk : s.translator.marks()) {
+        OwnMoby& w = g_own[mk.id - 1];
+        if (mk.word == ~0u) {
+            ++w.age;
+            continue;
+        }
+        w.age = 1000;
+        const std::size_t joints = w.joints.size() / 12;
+        if (!keep || g_world.own_count == OPENRAC_GS_OWN || g_world.joint_count + joints > OPENRAC_GS_JOINTS) {
+            continue;
+        }
+        openrac_gs_own& o = g_world.own[g_world.own_count++];
+        o = w.o;
+        o.palette_first = static_cast<std::uint16_t>(g_world.joint_count);
+        o.palette_joints = static_cast<std::uint16_t>(joints);
+        if (joints != 0) {
+            std::memcpy(g_world.joints[g_world.joint_count], w.joints.data(), joints * 12 * sizeof(float));
+        }
+        g_world.joint_count += static_cast<std::uint32_t>(joints);
+        g_own_slot[mk.id] = g_world.own_count;
+    }
+}
+#endif
+
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 ) {
     State& s = state();
     const std::uint64_t t0 = cycles();
+#if defined(OPENRAC_XBOX)
+    set_marks(s);
+#endif
     s.translator.frame(ram, ram_size, tag, s.frame);
     g_spent_translate += cycles() - t0;
     ++s.frames;
@@ -321,6 +443,7 @@ extern "C" void openrac_gsview_frame(
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
     g_world.moby_count = 0;
+    g_world.joint_count = 0;
     g_world.shrub_count = 0;
     g_world.shrub_static = nullptr;
     g_world.shrub_static_count = 0;
@@ -328,6 +451,10 @@ extern "C" void openrac_gsview_frame(
     if (!behind && g_world.level >= 0 && s.frame.world_at >= 0) {
         static std::vector<MobyDraw> mobys;
         Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
+        // Those a menu draws at places of their own in the frame are not the world's.
+        std::erase_if(mobys, [](const MobyDraw& m) {
+            return std::any_of(g_own.begin(), g_own.end(), [&](const OwnMoby& w) { return w.address == m.address; });
+        });
         // The title's scene: past "press start" (the New/Load menus), the boot program's camera
         // block is put back to its starting state (the eye at 256, 256, 64, the axes the world's)
         // while the game still shows the scene as the title left it: that camera, kept.
@@ -451,9 +578,11 @@ extern "C" void openrac_gsview_frame(
         g_world.tan_x = cam.tan_x;
         g_world.tan_y = cam.tan_y;
     }
+    take_own(s, !behind);
     const std::uint64_t t2 = cycles();
     g_spent_world += t2 - t1;
     hand_over(s, !behind);
+    g_own.erase(std::remove_if(g_own.begin(), g_own.end(), [](const OwnMoby& w) { return w.age > 3; }), g_own.end());
     g_spent_hand += cycles() - t2;
 #else
     if (std::getenv("OPENRAC_MOBY_DUMP") != nullptr && openrac_game_loaded_overlay() >= 0 && s.frame.world_at >= 0) {

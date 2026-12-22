@@ -289,13 +289,21 @@ static void tex_upload(const Upload *u) {
 
 /* ---- Off-screen targets ---- */
 
+/* The game's small pictures (a menu box's text, the Ratchet or item in one), each a place on one of
+ * two 512 x 512 sheets made at the first frame: a sheet each was 1 MB in one piece, and after the
+ * second one Veldin's memory had no such piece left (boot105 and before: boxes and words all
+ * white). Placed anew each frame, as big as the frame's scissors into them. */
+#define SHEETS 2
+#define SHEET 512
 typedef struct Target {
     uint32_t fbp;
-    int w, h;
-    D3DTexture *tex;
-    D3DSurface *surf;
-    DWORD cleared_frame;
+    int used;       /* in this frame's list */
+    int x, y, w, h; /* its place on the sheet; w 0: no room */
+    int sheet;
+    int cleared;
 } Target;
+static D3DTexture *g_sheet[SHEETS];
+static D3DSurface *g_sheet_surf[SHEETS];
 
 static Target g_targets[16];
 static DWORD g_frame_no;
@@ -311,6 +319,10 @@ void openrac_xbox_gs_snapshot(void) {
     InterlockedExchange(&g_snap_wanted, 1);
 }
 
+/* The depth buffer the small pictures' mobys are drawn with (a menu's Ratchet, an item): 512 KB,
+ * made at the first frame with the snapshot. */
+static D3DSurface *g_small_depth;
+
 /* The picture on the screen now (the last frame shown) into the snapshot. */
 /* Made at the first frame and kept: 1.2 MB in one piece, which after a level's command buffers
  * are recorded the console may no longer have (boot90-94's grey pause screen). */
@@ -325,6 +337,21 @@ static void snapshot_make(void) {
         return;
     }
     g_snap_surf = D3DTexture_GetSurfaceLevel2(g_snap, 0);
+    {
+        int i;
+        for (i = 0; i < SHEETS; ++i) {
+            if (FAILED(D3DDevice_CreateTexture(SHEET, SHEET, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_A8R8G8B8, 0, &g_sheet[i]))) {
+                g_sheet[i] = NULL;
+                openrac_xbox_log_info("picture: no memory for a sheet of the menus' small pictures");
+                continue;
+            }
+            g_sheet_surf[i] = D3DTexture_GetSurfaceLevel2(g_sheet[i], 0);
+        }
+    }
+    if (FAILED(D3DDevice_CreateDepthStencilSurface(512, 512, D3DFMT_LIN_D16, D3DMULTISAMPLE_NONE, &g_small_depth))) {
+        g_small_depth = NULL;
+        openrac_xbox_log_info("picture: no memory for the menus' small pictures' depth");
+    }
 }
 
 static void snapshot_take(void) {
@@ -339,28 +366,63 @@ static void snapshot_take(void) {
     }
 }
 
-static Target *target_of(uint32_t fbp, int w, int h, int make) {
+static Target *target_of(uint32_t fbp) {
     int i;
     for (i = 0; i < 16; ++i)
-        if (g_targets[i].tex && g_targets[i].fbp == fbp && g_targets[i].w == w && g_targets[i].h == h)
+        if (g_targets[i].used && g_targets[i].fbp == fbp && g_targets[i].w)
             return &g_targets[i];
-    if (!make)
-        return NULL;
-    for (i = 0; i < 16; ++i)
-        if (!g_targets[i].tex) {
-            Target *t = &g_targets[i];
-            if (FAILED(D3DDevice_CreateTexture(w, h, 1, D3DUSAGE_RENDERTARGET, D3DFMT_LIN_A8R8G8B8, 0, &t->tex))) {
-                t->tex = NULL;
-                return NULL;
-            }
-            t->surf = D3DTexture_GetSurfaceLevel2(t->tex, 0);
-            t->fbp = fbp;
-            t->w = w;
-            t->h = h;
-            t->cleared_frame = 0;
-            return t;
-        }
     return NULL;
+}
+
+/* This frame's pictures given their places: rows of them, the tallest first. */
+static void targets_place(const openrac_gs_target *t, uint32_t nt, const openrac_gs_draw *d, uint32_t nd) {
+    int x[SHEETS] = {0}, y[SHEETS] = {0}, row[SHEETS] = {0};
+    uint32_t i, k;
+    int done[16] = {0};
+    memset(g_targets, 0, sizeof g_targets);
+    if (nt > 16)
+        nt = 16;
+    for (k = 0; k < nt; ++k) {
+        g_targets[k].fbp = t[k].fbp;
+        g_targets[k].used = 1;
+    }
+    for (i = 0; i < nd; ++i)
+        for (k = 0; d[i].target && k < nt; ++k)
+            if (g_targets[k].fbp + 1 == d[i].target) {
+                const int w = d[i].sx1 + 1 > SHEET ? SHEET : d[i].sx1 + 1, h = d[i].sy1 + 1 > SHEET ? SHEET : d[i].sy1 + 1;
+                if (w > g_targets[k].w) g_targets[k].w = w;
+                if (h > g_targets[k].h) g_targets[k].h = h;
+            }
+    for (i = 0; i < nt; ++i) {
+        int best = -1, s;
+        Target *tg;
+        for (k = 0; k < nt; ++k)
+            if (!done[k] && (best < 0 || g_targets[k].h > g_targets[best].h
+                             || (g_targets[k].h == g_targets[best].h && g_targets[k].w > g_targets[best].w)))
+                best = (int)k;
+        done[best] = 1;
+        tg = &g_targets[best];
+        for (s = 0; s < SHEETS; ++s) {
+            if (!g_sheet[s])
+                continue;
+            if (x[s] + tg->w > SHEET) { /* the next row */
+                x[s] = 0;
+                y[s] += row[s];
+                row[s] = 0;
+            }
+            if (y[s] + tg->h > SHEET)
+                continue;
+            tg->sheet = s;
+            tg->x = x[s];
+            tg->y = y[s];
+            x[s] += tg->w;
+            if (tg->h > row[s])
+                row[s] = tg->h;
+            break;
+        }
+        if (s == SHEETS)
+            tg->w = 0;
+    }
 }
 
 /* ---- Drawing ---- */
@@ -435,7 +497,7 @@ static const DWORD kAlphaFunc[8] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_LESS, D3
                                     D3DCMP_EQUAL, D3DCMP_GREATEREQUAL, D3DCMP_GREATER, D3DCMP_NOTEQUAL};
 static const DWORD kDepthFunc[4] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_GREATEREQUAL, D3DCMP_GREATER};
 
-static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float sy) {
+static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float sy, int ox, int oy) {
     D3DRECT sc;
     DWORD write = 0;
 
@@ -447,12 +509,11 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
             bt = (D3DBaseTexture *)g_snap;
             linear_tex = 1;
         } else if (d->texture & 0x80000000u) {
-            int i;
-            for (i = 0; i < 16; ++i)
-                if (g_targets[i].tex && g_targets[i].fbp == (d->texture & 0x7FFFFFFFu)) {
-                    bt = (D3DBaseTexture *)g_targets[i].tex;
-                    linear_tex = 1;
-                }
+            const Target *tg = target_of(d->texture & 0x7FFFFFFFu);
+            if (tg) {
+                bt = (D3DBaseTexture *)g_sheet[tg->sheet];
+                linear_tex = 1;
+            }
         } else {
             Tex *t = tex_find(d->texture, 0);
             if (t)
@@ -508,10 +569,10 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
         write |= D3DCOLORWRITEENABLE_ALPHA;
     D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, write);
 
-    sc.x1 = (LONG)(d->sx0 * sx);
-    sc.y1 = (LONG)(d->sy0 * sy);
-    sc.x2 = (LONG)((d->sx1 + 1) * sx);
-    sc.y2 = (LONG)((d->sy1 + 1) * sy);
+    sc.x1 = (LONG)(d->sx0 * sx) + ox;
+    sc.y1 = (LONG)(d->sy0 * sy) + oy;
+    sc.x2 = (LONG)((d->sx1 + 1) * sx) + ox;
+    sc.y2 = (LONG)((d->sy1 + 1) * sy) + oy;
     D3DDevice_SetScissors(1, FALSE, &sc);
 }
 
@@ -525,6 +586,33 @@ int openrac_xbox_gs_render(void *device) {
     (void)device;
 
     box_init();
+    /* The game read its frame buffer back since the last frame: the last frame's world drawn again
+     * on its own and kept, as the PS2's buffer held it before the counters and the health went over
+     * it (boot105 and before kept what the screen showed, those with it). No world: the screen. */
+    if (InterlockedExchange(&g_snap_wanted, 0)) {
+        snapshot_make();
+        if (g_snap && g_now_p && g_now.world.valid && g_now.world.world_at >= 0) {
+            back = D3DDevice_GetBackBuffer2(0);
+            depth = D3DDevice_GetDepthStencilSurface2();
+            D3DDevice_SetRenderTarget(back, depth);
+            D3DDevice_SetScissors(0, FALSE, NULL);
+            D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
+            D3DDevice_BeginScene();
+            D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+            D3DDevice_SetRenderState(D3DRS_LIGHTING, FALSE);
+            D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+            D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+            D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+            openrac_xbox_world_render(&g_now.world);
+            D3DDevice_EndScene();
+            D3DDevice_CopyRects(back, NULL, 0, g_snap_surf, NULL);
+            D3DSurface_Release(back);
+            if (depth)
+                D3DSurface_Release(depth);
+        } else {
+            snapshot_take();
+        }
+    }
     EnterCriticalSection(&g_box);
     if (g_last_submit == 0 || GetTickCount() - g_last_submit > 30000) {
         LeaveCriticalSection(&g_box);
@@ -579,9 +667,7 @@ int openrac_xbox_gs_render(void *device) {
     }
 
     snapshot_make();
-    /* The game read its frame buffer back since the last frame: what the screen shows now kept. */
-    if (InterlockedExchange(&g_snap_wanted, 0))
-        snapshot_take();
+    targets_place(g_now.t, g_now.nt, g_now.d, g_now.nd);
     D3DDevice_SetRenderTarget(back, depth);
     D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
     D3DDevice_BeginScene();
@@ -620,54 +706,83 @@ int openrac_xbox_gs_render(void *device) {
         float vx = on_screen ? sx : 1.0f, vy = on_screen ? sy : 1.0f;
         float tu = 1.0f, tv = 1.0f;
         uint32_t k;
+        float uo = 0.0f, vo = 0.0f;
         Target *tg = NULL;
 
-        /* The draw's target. */
+        /* The draw's target: a small picture's place on its sheet. */
+        if (!on_screen) {
+            tg = target_of(d->target - 1);
+            if (!tg)
+                continue;
+        }
         if (d->target != cur_target) {
-            if (on_screen) {
+            if (on_screen)
                 D3DDevice_SetRenderTarget(back, depth);
-            } else {
-                uint32_t j;
-                for (j = 0; j < g_now.nt; ++j)
-                    if (g_now.t[j].fbp + 1 == d->target)
-                        tg = target_of(g_now.t[j].fbp, g_now.t[j].width, g_now.t[j].height, 1);
-                if (!tg)
-                    continue;
-                D3DDevice_SetRenderTarget(tg->surf, NULL);
-                if (tg->cleared_frame != g_frame_no) {
-                    D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET, 0, 0.0f, 0);
-                    tg->cleared_frame = g_frame_no;
-                }
-            }
+            else
+                D3DDevice_SetRenderTarget(g_sheet_surf[tg->sheet], NULL);
             cur_target = d->target;
         }
-        /* A target or the snapshot sampled: a linear texture, addressed in texels. */
+        if (tg && !tg->cleared) {
+            const D3DRECT place = {tg->x, tg->y, tg->x + tg->w, tg->y + tg->h};
+            D3DDevice_SetScissors(0, FALSE, NULL);
+            D3DDevice_Clear(1, &place, D3DCLEAR_TARGET, 0, 0.0f, 0);
+            tg->cleared = 1;
+        }
+        /* A small picture or the snapshot sampled: a linear texture, addressed in texels. */
         if (d->texture == OPENRAC_GS_SNAPSHOT) {
             if (!g_snap)
                 continue; /* none taken: the draws over it show on the clear */
             tu = 640.0f;
             tv = 480.0f;
         } else if (d->texture & 0x80000000u) {
-            uint32_t j;
-            for (j = 0; j < 16; ++j)
-                if (g_targets[j].tex && g_targets[j].fbp == (d->texture & 0x7FFFFFFFu)) {
-                    tu = (float)g_targets[j].w;
-                    tv = (float)g_targets[j].h;
-                }
+            const Target *from = target_of(d->texture & 0x7FFFFFFFu);
+            if (!from)
+                continue; /* no room for it: nothing, not a white box */
+            tu = tv = (float)SHEET;
+            uo = (float)from->x;
+            vo = (float)from->y;
         }
 
-        set_state(d, on_screen, vx, vy);
+        /* A menu's own moby (or a run of them into the same place). */
+        if (d->own) {
+            D3DRECT place = {0, 0, 640, 480};
+            int ok;
+            if (!on_screen) {
+                if (!g_small_depth)
+                    continue;
+                D3DDevice_SetRenderTarget(g_sheet_surf[tg->sheet], g_small_depth);
+                place.x1 = tg->x;
+                place.y1 = tg->y;
+                place.x2 = tg->x + tg->w;
+                place.y2 = tg->y + tg->h;
+            }
+            ok = openrac_xbox_own_begin(g_now.world.level, &place);
+            for (; i < g_now.nd && g_now.d[i].own && g_now.d[i].target == d->target; ++i)
+                if (ok && g_now.d[i].own <= g_now.world.own_count)
+                    openrac_xbox_own_draw(&g_now.world, &g_now.world.own[g_now.d[i].own - 1], on_screen ? 640.0f : 512.0f,
+                                          on_screen ? 480.0f : 512.0f, (float)g_now.width, (float)g_now.height, on_screen,
+                                          on_screen ? 0.0f : (float)tg->x, on_screen ? 0.0f : (float)tg->y);
+            --i;
+            if (ok)
+                openrac_xbox_own_end();
+            if (!on_screen)
+                D3DDevice_SetRenderTarget(g_sheet_surf[tg->sheet], NULL);
+            D3DDevice_SetVertexShader(BFVF);
+            continue;
+        }
+
+        set_state(d, on_screen, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
         for (k = 0; k < d->count; ++k) {
             const openrac_gs_vertex *s = &g_now.v[d->first + k];
             BVertex *b = &g_bv[d->first + k];
             uint32_t c = s->rgba;
-            b->x = s->x * vx;
-            b->y = s->y * vy;
+            b->x = s->x * vx + (tg ? (float)tg->x : 0.0f);
+            b->y = s->y * vy + (tg ? (float)tg->y : 0.0f);
             b->z = s->z;
             b->rhw = s->q != 0.0f ? s->q : 1.0f;
             b->colour = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
-            b->u = s->u * tu;
-            b->v = s->v * tv;
+            b->u = s->u * tu + uo;
+            b->v = s->v * tv + vo;
         }
         D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, d->count,
                                  &g_bv[d->first], sizeof(BVertex));

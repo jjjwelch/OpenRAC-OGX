@@ -1511,6 +1511,35 @@ struct Translator::Impl {
         std::uint32_t at;
     };
     std::vector<Run> runs;
+    std::vector<Mark> marks;
+
+    // Marks in the `bytes` read from `at` on: the word each comes before.
+    void see_marks(std::uint32_t at, std::uint32_t bytes) {
+        for (Mark& m : marks) {
+            if (m.word == ~0u && m.at >= at && m.at < at + bytes) {
+                m.word = static_cast<std::uint32_t>(words.size()) + (m.at - at) / 4;
+            }
+        }
+    }
+
+    // A moby of the game's own list, in the target being drawn, scissored as its context is.
+    void draw_mark(const Mark& mk) {
+        if (screen_upload_page != ~0u) {
+            screen_upload_draw();
+        }
+        const u64 was = prim;
+        prim = 0;  // context 1, untextured
+        bool skip = false;
+        DrawState st = state_now(skip);
+        prim = was;
+        Draw d;
+        d.target = target_now;
+        d.state = st;
+        d.own = mk.id;
+        d.first = static_cast<std::uint32_t>(out->vertices.size());
+        out->draws.push_back(d);
+        split_next = true;
+    }
 
     void run_at(std::uint32_t at) {
         if (runs.empty() || at != runs.back().at + 4 * static_cast<std::uint32_t>(words.size() - runs.back().first)) {
@@ -1572,6 +1601,12 @@ struct Translator::Impl {
                 words.push_back(v);
             }
             const std::uint32_t next = (addr + 16) & mask;
+            if (!marks.empty()) {
+                see_marks(addr, 16);  // its two words are in: the mark goes before what follows
+                if (id != 0 && id != 3 && id != 4) {
+                    see_marks(next, qwc * 16);
+                }
+            }
             switch (id) {
                 case 0:  // refe
                     data(a, qwc);
@@ -1618,7 +1653,18 @@ struct Translator::Impl {
         std::size_t i = 0;
         std::uint32_t cl = 1, wl = 1;
         const std::size_t n = words.size();
+        std::vector<Mark> seen;
+        for (const Mark& m : marks) {
+            if (m.word != ~0u) {
+                seen.push_back(m);
+            }
+        }
+        std::stable_sort(seen.begin(), seen.end(), [](const Mark& a, const Mark& b) { return a.word < b.word; });
+        std::size_t next_mark = 0;
         while (i < n) {
+            while (next_mark < seen.size() && i >= seen[next_mark].word && gif.mode < 0) {
+                draw_mark(seen[next_mark++]);
+            }
             const std::uint32_t w = words[i++];
             const std::uint32_t cmd = (w >> 24) & 0x7F;
             const std::uint32_t num = (w >> 16) & 0xFF;
@@ -1685,10 +1731,18 @@ struct Translator::Impl {
                     break;  // NOP, OFFSET, BASE, ITOP, STMOD, MSKPATH3, MARK, flushes
             }
         }
+        while (next_mark < seen.size()) {
+            draw_mark(seen[next_mark++]);
+        }
     }
 };
 
 Translator::Translator() : m(std::make_unique<Impl>()) {}
+
+std::vector<Mark>& Translator::marks() {
+    return m->marks;
+}
+
 Translator::~Translator() = default;
 
 void Translator::upload(std::uint32_t bp, std::uint32_t bw, std::uint8_t psm, int x, int y, int w,
