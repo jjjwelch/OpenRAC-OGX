@@ -1485,6 +1485,15 @@ static int g_fog_on; /* the frame fogs the world (not the sky, not the 2D pictur
  * only with a draw, so switched on after the sky's draws it did not reach the chip before the
  * level's recorded buffers ran, and most of the level went unfogged (boot102). */
 static float g_fog_k[4] = {0.0f, 1.0f, 1.0f, 1.0f};
+/* From a debugger: 1 no fog, 2 everything wholly fogged (what keeps its colour gets no fog). */
+volatile int g_fog_debug;
+/* The shared shader constants c4-c10 (camera, near plane, guard, fog) as the frame set them. A
+ * posed moby's joint palette (c-36 up, three a joint) runs over them past 13 joints; the next draw
+ * through the other shaders puts them back (shader_matrix). boot98-103 did not: every unposed moby
+ * listed after a posed one was transformed by joints for a camera and went missing, Veldin's
+ * plants all together, coming and going with which four mobys were nearest. */
+static float g_shared_k[7][4];
+static int g_shared_lost;
 static const float g_fog_none[4] = {0.0f, 1.0f, 1.0f, 1.0f};
 
 static void submesh_state(const XlvSubmesh *sub, int sky) {
@@ -1701,6 +1710,8 @@ static int draw_posed(uint32_t k, const openrac_gs_world *c, uint32_t v) {
             D3DDevice_SetVertexShaderConstant(-36, rows, (used < 40 ? used : 40) * 3);
             if (used > 40)
                 D3DDevice_SetVertexShaderConstant(-96, rows + 40 * 12, (used - 40) * 3);
+            if (used * 3 > 36 + 4)
+                g_shared_lost = 1;
             D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
             D3DDevice_SetStreamSource(1, &g_w.skin_streams[si], 8);
             submesh_state(sub, 0);
@@ -2968,6 +2979,10 @@ static void shader_matrix(const float *m, const float *offset) {
         rows[7] += offset[1];
         rows[11] += offset[2];
     }
+    if (g_shared_lost) {
+        D3DDevice_SetVertexShaderConstant(4, g_shared_k, 7);
+        g_shared_lost = 0;
+    }
     D3DDevice_SetVertexShaderConstant(0, rows, 3);
     D3DDevice_FlushVertexCache();
 }
@@ -3119,7 +3134,15 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 if (fog[3] > 1.0f)
                     fog[3] = 1.0f;
             }
+            if (g_fog_debug) {
+                fog[0] = 0.0f;
+                fog[1] = fog[2] = fog[3] = g_fog_debug == 2 ? 0.0f : 1.0f;
+            }
             D3DDevice_SetVertexShaderConstant(10, fog, 1);
+            memcpy(g_shared_k[0], cam, 5 * sizeof g_shared_k[0]);
+            memcpy(g_shared_k[5], guard_normal, sizeof g_shared_k[5]);
+            memcpy(g_shared_k[6], fog, sizeof g_shared_k[6]);
+            g_shared_lost = 0;
             if (g_shader_skin)
                 D3DDevice_SetVertexShaderConstant(85, fog, 1);
             D3DDevice_SetRenderState(D3DRS_FOGCOLOR, c->fog_colour | 0xFF000000u);
