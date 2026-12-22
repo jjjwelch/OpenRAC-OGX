@@ -1291,6 +1291,62 @@ static const uint8_t *g_shrub_alpha;
 /* Shrubs the game drew that the camera grid's words (0) or the draw distance (1) would have left
  * out: what boot99 left out. */
 volatile uint32_t g_shrub_disagree[2];
+/* Flicker finder (boot101): per instance, drawn in each of the last frames (bit 0 the latest) and
+ * the check that last left it out; g_flicker[reason][kind] counts drawn, left out, drawn again
+ * (reasons: 1 camera grid, 2 the game hid the shrub, 3 out of view, 4 draw distance). */
+static uint8_t *g_hist, *g_hist_why;
+static uint32_t g_hist_n;
+volatile uint32_t g_flicker[5][4];
+/* Mobys the same way, by class and place: [0] missing from the game's list for a frame between two
+ * it was drawn in, [1] in the list but left out by the port, [2] its class not found, [3] its class
+ * id of the last one missing from the list. */
+volatile uint32_t g_moby_flicker[4];
+static struct { uint32_t key; uint8_t listed, drawn, why; } g_mh[1024];
+static uint32_t moby_key(const openrac_gs_moby *m) {
+    return m->address * 2654435761u + 1u;
+}
+static void moby_drawn_note(int hs, int32_t class_id) {
+    g_mh[hs].drawn |= 1;
+    if ((g_mh[hs].drawn & 7) == 5) {
+        if (!(g_mh[hs].listed & 2)) {
+            ++g_moby_flicker[0];
+            g_moby_flicker[3] = (uint32_t)class_id;
+        } else
+            ++g_moby_flicker[1];
+    }
+}
+static int moby_slot(uint32_t key) {
+    uint32_t i = key & 1023, n;
+    for (n = 0; n < 1024; ++n, i = (i + 1) & 1023)
+        if (g_mh[i].key == key || g_mh[i].key == 0) {
+            g_mh[i].key = key;
+            return (int)i;
+        }
+    return -1;
+}
+static void hist_frame(void) {
+    uint32_t i;
+    if (g_hist_n != g_w.h.instances.count) {
+        free(g_hist);
+        free(g_hist_why);
+        g_hist_n = g_w.h.instances.count;
+        g_hist = (uint8_t *)calloc(g_hist_n + 1, 1);
+        g_hist_why = (uint8_t *)calloc(g_hist_n + 1, 1);
+    }
+    for (i = 0; g_hist && i < g_hist_n; ++i)
+        g_hist[i] = (uint8_t)(g_hist[i] << 1);
+}
+static void skip_note(uint32_t ii, int why) {
+    if (g_hist_why && ii < g_hist_n)
+        g_hist_why[ii] = (uint8_t)why;
+}
+static void drawn_note(uint32_t ii, uint32_t kind) {
+    if (!g_hist || ii >= g_hist_n)
+        return;
+    g_hist[ii] |= 1;
+    if ((g_hist[ii] & 7) == 5) /* drawn, left out, drawn */
+        ++g_flicker[g_hist_why[ii] < 5 ? g_hist_why[ii] : 0][kind < 4 ? kind : 0];
+}
 static uint32_t g_shrubs_hidden;
 
 /* Whether instance `i` is a shrub the game did not draw this frame. */
@@ -1363,13 +1419,35 @@ static uint32_t g_draws; /* draw calls this frame */
 
 /* Sets what `sub` needs and draws it, with its vertices from `stream` and colours from `colours`
  * (NULL: its own). Sets only what changed since the last (g_set). */
+/* The moby being drawn's fade (0x80 whole): below, its alpha scaled in texture stage 1 by the
+ * texture factor's and blended, its alpha test's reference scaled with it. */
+static uint32_t g_fade = 0x80, g_fade_set = 0x80;
+static void fade_state(void) {
+    if (g_fade == g_fade_set)
+        return;
+    if (g_fade < 0x80) {
+        D3DDevice_SetRenderState(D3DRS_TEXTUREFACTOR, (DWORD)(((g_fade * 255u) / 0x80u) << 24) | 0x00FFFFFFu);
+        D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        D3DDevice_SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
+        D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
+        D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAARG1, D3DTA_CURRENT);
+        D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
+    } else {
+        D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    }
+    g_fade_set = g_fade;
+}
+
 static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
                           ? g_w.textures[sub->texture] : NULL;
     const int textured = tex != NULL;
     const int shrub_cut = g_shrub_pass && sub->alpha == 1;
-    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky || shrub_cut,
-              zwrite = !sky && sub->alpha != 2, aref = shrub_cut ? 0x40 : 0x80;
+    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky || shrub_cut || g_fade < 0x80,
+              zwrite = !sky && sub->alpha != 2,
+              aref = ((shrub_cut ? 0x40 : 0x80) * (int)g_fade) >> 7;
+    fade_state();
 
     if (tex != g_set.tex) {
         D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
@@ -3120,6 +3198,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         /* The view's sides, once a frame (sphere_in_view's work, per instance before). */
         const float side_r[3] = {-c->left[0], -c->left[1], -c->left[2]};
         const float side_hx = sqrtf(1.0f + c->tan_x * c->tan_x), side_hy = sqrtf(1.0f + c->tan_y * c->tan_y);
+        hist_frame();
         for (phase = 0; phase < 2; ++phase) {
             const uint32_t from = g_w.wcull ? (phase ? g_w.word_shrubs_from : 0) : 0;
             const uint32_t to = g_w.wcull ? (phase ? g_w.word_count : g_w.word_shrubs_from) : g_w.word_count;
@@ -3147,11 +3226,13 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     ++g_word_why[0];
                     if (!game_decides && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
                         ++g_word_why[1];
+                        skip_note(ii, 1);
                         continue;
                     }
                     if (phase && shrub_hidden(ii)) {
                         ++g_shrubs_hidden;
                         ++g_word_why[2];
+                        skip_note(ii, 2);
                         continue;
                     }
                     d[0] = w->centre[0] - c->eye[0];
@@ -3163,10 +3244,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     if (z < -w->radius || z > 2000.0f + w->radius
                         || fabsf(x) - z * c->tan_x > w->radius * side_hx || fabsf(y) - z * c->tan_y > w->radius * side_hy) {
                         ++g_word_why[3];
+                        skip_note(ii, 3);
                         continue;
                     }
                     if (!game_decides && w->reach > 0.0f && dot3(d, d) > w->reach) {
                         ++g_word_why[4];
+                        skip_note(ii, 4);
                         continue;
                     }
                     in = &g_w.instances[ii];
@@ -3177,27 +3260,32 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     ++g_word_why[0];
                     if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
                         ++g_word_why[1];
+                        skip_note(ii, 1);
                         continue;
                     }
                     if (shrub_hidden(ii)) {
                         ++g_shrubs_hidden;
                         ++g_word_why[2];
+                        skip_note(ii, 2);
                         continue;
                     }
                     if (!sphere_in_view(c, in->centre, in->radius)) {
                         ++g_word_why[3];
+                        skip_note(ii, 3);
                         continue;
                     }
                     if (in->draw_distance > 0.0f) {
                         const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
                         if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
                             ++g_word_why[4];
+                            skip_note(ii, 4);
                             continue;
                         }
                     }
                 }
                 own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
                 ++g_word_why[5];
+                drawn_note(ii, in->kind);
                 /* Its own command buffer, when it has one and stays inside the guard frustum. */
                 run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu
                       && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
@@ -3293,10 +3381,28 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* Through the shader when there is one (its near-plane test; the parts in front of what it
      * drops are clipped after), else the fixed pipeline. */
     D3DDevice_SetVertexShader(shaders ? g_shader_own : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
+    {
+        uint32_t i2;
+        for (i2 = 0; i2 < 1024; ++i2) {
+            if (!g_mh[i2].key)
+                continue;
+            if ((g_mh[i2].drawn & 3) == 1 && !(g_mh[i2].listed & 1)) {
+                /* drawn two frames ago, not listed last frame: seen again below if it comes back */
+            }
+            g_mh[i2].listed = (uint8_t)(g_mh[i2].listed << 1);
+            g_mh[i2].drawn = (uint8_t)(g_mh[i2].drawn << 1);
+        }
+    }
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
         const openrac_gs_moby *m = &c->mobys[v];
         const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
         uint32_t k;
+        const int hs = moby_slot(moby_key(m));
+        if (hs >= 0)
+            g_mh[hs].listed |= 1;
+        if (m->fade == 0)
+            continue; /* past its draw distance (kept from an earlier frame's list) */
+        g_fade = m->fade < 0x80 ? m->fade : 0x80;
         for (k = 0; k < g_w.h.moby_classes.count; ++k)
             if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
                 break;
@@ -3321,6 +3427,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             if (draw_posed(k, c, v)) {
                 ++mobys_posed;
                 ++mobys_drawn;
+                if (hs >= 0)
+                    moby_drawn_note(hs, m->class_id);
                 continue;
             }
         }
@@ -3341,7 +3449,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
+        if (hs >= 0)
+            moby_drawn_note(hs, m->class_id);
     }
+    g_fade = 0x80;
+    fade_state();
     PART(3);
     /* The mobys' triangles the shader dropped, clipped. */
     tint(0xFF800080u);

@@ -351,7 +351,28 @@ extern "C" void openrac_gsview_frame(
             g_world.palette_joints[g_world.moby_count] = 0;
             openrac_gs_moby& o = g_world.mobys[g_world.moby_count++];
             o.class_id = m.class_id;
+            o.address = m.address;
             std::memcpy(o.matrix, m.matrix, sizeof o.matrix);
+            // MobyProc's distance fade (game/common/moby_proc.cpp, in the host's floats): 0x80
+            // nearer than 16 units inside its draw distance (+0x32), to 0 at it, along the view's
+            // depth, times its alpha (+0x23) >> 7. The PS2 brings a far moby in gradually; drawn
+            // whole the moment the game drew it, Veldin's plants and flowers popped (boot100).
+            o.fade = 0x80;
+            if (m.address + 0x100 <= ram_size) {
+                const std::uint8_t* b = ram + m.address;
+                float sph[4];
+                std::int16_t dd = 0;
+                std::memcpy(sph, b, sizeof sph);
+                std::memcpy(&dd, b + 0x32, sizeof dd);
+                if (dd > 0 && std::isfinite(sph[0]) && std::isfinite(sph[1]) && std::isfinite(sph[2])) {
+                    const float z = cam.forward[0] * (sph[0] - cam.eye[0] * 1024.0f)
+                                    + cam.forward[1] * (sph[1] - cam.eye[1] * 1024.0f)
+                                    + cam.forward[2] * (sph[2] - cam.eye[2] * 1024.0f);
+                    const float far = static_cast<float>(dd) * 1024.0f - z;
+                    const unsigned fade = far <= 0.0f ? 0u : std::min<unsigned>(static_cast<unsigned>(far) >> 7, 0x80u);
+                    o.fade = std::min<unsigned>((fade * b[0x23]) >> 7, 0x80u);
+                }
+            }
         }
         pose_mobys(ram, ram_size, mobys, cam);
         // The shrubs the game hides: a class it leaves out, a shrub whose draw distance it

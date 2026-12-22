@@ -6,6 +6,7 @@
 #include "xbox/gfx/world.h"
 
 #include <algorithm>
+#include <initializer_list>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -80,6 +81,14 @@ const XlvMobyClass* Level::moby_class(int class_id) const {
 static long g_dump_frame = 0;  // OPENRAC_MOBY_DUMP: every 600th read
 #endif
 
+// Mobys the game drew that the reads below left out, by reason (flags 0x32 zero, not live, matrix
+// not a number, rows of unequal length with no scale to put back), and the class of the last.
+extern "C" {
+volatile std::uint32_t g_moby_left_out[4];
+volatile std::int32_t g_moby_left_out_class[4];
+// How many reads before a drawn moby is kept (1: boot100's one; up to 6), set from a debugger.
+volatile std::uint32_t g_moby_hold = 6;
+}
 Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std::vector<MobyDraw>* mobys) {
     Camera c;
     const auto& a = game::rac1::rac1_addresses("rac1-pal", level);
@@ -101,25 +110,37 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
 #if !defined(OPENRAC_XBOX)
         ++g_dump_frame;
 #endif
-        static std::vector<std::uint32_t> drawn, last, both;
+        static std::vector<std::uint32_t> drawn, both;
+        static std::vector<std::uint32_t> older[6];
+        static unsigned turn = 0;
         game::rac1::drawn_mobys(span, a, drawn);
-        // With those the pass drew the frame before: the game draws some mobys every other frame
-        // only (Veldin's stones by the path came and went, boot47's video), so a moby seen in
-        // either of the last two stays. One gone from memory meanwhile fails the reads below.
+        // With those the pass drew in the six reads before, while still alive: the game draws
+        // some mobys every other frame only (Veldin's stones by the path, boot47's video), and the
+        // drawn marks read at times leave a moby out for several reads running (boot100-101's
+        // plants and flowers at Veldin's start, classes 500, 1781, 1782, 1905, gone for a frame
+        // now and then). The view is culled again when drawn. One gone from memory meanwhile
+        // fails the reads below.
         both = drawn;
-        for (const std::uint32_t at : last) {
-            if (ram[at + 0x20] < 0x80 && std::find(drawn.begin(), drawn.end(), at) == drawn.end()) {
-                both.push_back(at);
+        for (unsigned back = 1; back <= 6 && back <= g_moby_hold; ++back) {
+            for (const std::uint32_t at : older[(turn - back) % 6]) {
+                if (ram[at + 0x20] < 0x80 && std::find(both.begin(), both.end(), at) == both.end()) {
+                    both.push_back(at);
+                }
             }
         }
-        last = drawn;
+        older[turn++ % 6] = drawn;
         for (const std::uint32_t at : both) {
             const std::uint8_t* b = ram + at;
+            const std::int32_t class_here = static_cast<std::int16_t>(b[0xA6] | (b[0xA7] << 8));
             if ((b[0x32] | b[0x33]) == 0) {
+                ++g_moby_left_out[0];
+                g_moby_left_out_class[0] = class_here;
                 continue;
             }
             const auto live = game::rac1::read_live_moby(span, at);
             if (!live) {
+                ++g_moby_left_out[1];
+                g_moby_left_out_class[1] = class_here;
                 continue;
             }
             const auto& m = *live;
@@ -147,6 +168,8 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
             // A moby the game marks drawn whose matrix is not a number (one of Veldin's small
             // class 1060 ones): the chip draws such vertices as long streaks across the screen.
             if (!finite) {
+                ++g_moby_left_out[2];
+                g_moby_left_out_class[2] = m.class_id;
                 continue;
             }
             // Rows of unequal lengths (the wrench in Ratchet's hand keeps rows of its own, which
@@ -164,6 +187,8 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
                     float scale = 0.0f;
                     std::memcpy(&scale, b + 0x2C, 4);
                     if (!(lo > 1.0e-6f) || !(scale > 0.0f) || !(scale < 1000.0f)) {
+                        ++g_moby_left_out[3];
+                        g_moby_left_out_class[3] = m.class_id;
                         continue;
                     }
                     for (int r = 0; r < 3; ++r) {

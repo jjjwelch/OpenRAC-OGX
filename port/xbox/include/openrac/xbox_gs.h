@@ -55,6 +55,8 @@ typedef struct openrac_gs_target {
 typedef struct openrac_gs_moby {
     int32_t class_id;
     float matrix[16]; /* column-major, game units, its scale included */
+    uint32_t address;  /* its record in the game's memory (the same from frame to frame) */
+    uint32_t fade;     /* its distance fade times its alpha, 0x80 whole (MobyProc's), 0 not drawn */
 } openrac_gs_moby;
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
