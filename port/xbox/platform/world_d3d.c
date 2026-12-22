@@ -210,47 +210,74 @@ static const char kShader[] =
 
 /* Posed mobys on the chip (boot98; the processor posed them before, 6-17 ms a frame on Veldin):
  * each vertex's position moved by up to four of the palette's joints (stream 1: their numbers,
- * then their weights, a byte each, as D3DCOLORs, so .z .y .x .w in that order), then as kShader.
- * The palette from c-36, three rows a joint, places 0-39 to c83, places 40-58 from c-96 (c-38 and
+ * then their weights, a byte each, as D3DCOLORs, so .z .y .x .w in that order; the game's meshes
+ * have three at most), then as kShader, and its normal by the same joints, then lit.
+ * The palette from c-36, three rows a joint, places 0-39 to c83, places 40-56 from c-96 (c-38 and
  * c-37 are Direct3D's own, the viewport's; the device in its 192-constant mode); c84 (765, -35.75,
  * 83, -180: a joint place's first row, past place 39 moved down to c-96, a0 taking the floor);
- * c87-c89 the moby's rows, c90-c93 the camera's, c94 as c8, c95
+ * c90-c93 the camera's rows times the moby's, c94 as c8, c95
  * as c9 (the shared camera constants copied up, out of the palette's way). */
-#define SKIN_JOINTS 59
+#define SKIN_JOINTS 57
+/* A moby's light (LIGHTING.md, 4): the normal, in the model's space, in r9; the three lights'
+ * directions to them c-45 to c-43, their colours c-42 to c-40, how much of each a back face takes
+ * c-39 (its w 0.5), the ambient c86 (w the alpha), the glow colour c87 (w 1 when the moby glows).
+ * A moby's vertex has its normal where the others have their colour (make_levels.py, version 6),
+ * its alpha 0 on the glowing parts. */
+#define VSH_LIGHT \
+    "dp3 r4.w, r9, r9\n" \
+    "rsq r4.w, r4.w\n" \
+    "mul r9.xyz, r9, r4.w\n" \
+    "dp3 r6.x, r9, c-45\n" \
+    "dp3 r6.y, r9, c-44\n" \
+    "dp3 r6.z, r9, c-43\n" \
+    "mul r7.xyz, r6, c-39\n" \
+    "max r6.xyz, r6, r7\n" \
+    "mul r7.xyz, r6.x, c-42\n" \
+    "mad r7.xyz, r6.y, c-41, r7\n" \
+    "mad r7.xyz, r6.z, c-40, r7\n" \
+    "add r7.xyz, r7, c86\n" \
+    "mad r10.x, v3.w, -c87.w, c87.w\n" \
+    "add r11.xyz, c87, -r7\n" \
+    "mad oD0.xyz, r10.x, r11, r7\n" \
+    "mov oD0.w, c86.w\n"
 static const char kShaderSkin[] =
     "xvs.1.1\n"
     "mad r6, v1.zyxw, c84.x, c84.y\n"
     "sge r9, r6, c84.z\n"
     "mad r6, r9, c84.w, r6\n"
+    "add r4.xyz, v3, -c-39.w\n"
     "mov a0.x, r6.x\n"
     "dp4 r7.x, v0, c[a0.x+0]\n"
     "dp4 r7.y, v0, c[a0.x+1]\n"
     "dp4 r7.z, v0, c[a0.x+2]\n"
+    "dp3 r10.x, r4, c[a0.x+0]\n"
+    "dp3 r10.y, r4, c[a0.x+1]\n"
+    "dp3 r10.z, r4, c[a0.x+2]\n"
     "mul r8.xyz, r7.xyz, v2.z\n"
+    "mul r9.xyz, r10.xyz, v2.z\n"
     "mov a0.x, r6.y\n"
     "dp4 r7.x, v0, c[a0.x+0]\n"
     "dp4 r7.y, v0, c[a0.x+1]\n"
     "dp4 r7.z, v0, c[a0.x+2]\n"
+    "dp3 r10.x, r4, c[a0.x+0]\n"
+    "dp3 r10.y, r4, c[a0.x+1]\n"
+    "dp3 r10.z, r4, c[a0.x+2]\n"
     "mad r8.xyz, r7.xyz, v2.y, r8.xyz\n"
+    "mad r9.xyz, r10.xyz, v2.y, r9.xyz\n"
     "mov a0.x, r6.z\n"
     "dp4 r7.x, v0, c[a0.x+0]\n"
     "dp4 r7.y, v0, c[a0.x+1]\n"
     "dp4 r7.z, v0, c[a0.x+2]\n"
+    "dp3 r10.x, r4, c[a0.x+0]\n"
+    "dp3 r10.y, r4, c[a0.x+1]\n"
+    "dp3 r10.z, r4, c[a0.x+2]\n"
     "mad r8.xyz, r7.xyz, v2.x, r8.xyz\n"
-    "mov a0.x, r6.w\n"
-    "dp4 r7.x, v0, c[a0.x+0]\n"
-    "dp4 r7.y, v0, c[a0.x+1]\n"
-    "dp4 r7.z, v0, c[a0.x+2]\n"
-    "mad r8.xyz, r7.xyz, v2.w, r8.xyz\n"
+    "mad r9.xyz, r10.xyz, v2.x, r9.xyz\n"
     "mov r8.w, c94.x\n"
-    "dp4 r0.x, r8, c87\n"
-    "dp4 r0.y, r8, c88\n"
-    "dp4 r0.z, r8, c89\n"
-    "mov r0.w, c94.x\n"
-    "dp4 r1.x, r0, c90\n"
-    "dp4 r1.y, r0, c91\n"
-    "dp4 r1.z, r0, c92\n"
-    "dp4 r1.w, r0, c93\n"
+    "dp4 r1.x, r8, c90\n"
+    "dp4 r1.y, r8, c91\n"
+    "dp4 r1.z, r8, c92\n"
+    "dp4 r1.w, r8, c93\n"
     "mul r3.x, r1.z, c95.z\n"
     "mad r3.x, r1.w, c95.w, r3.x\n"
     "max r5.xy, r1.xy, -r1.xy\n"
@@ -264,8 +291,38 @@ static const char kShaderSkin[] =
     "mad r4.x, r1.w, c85.x, c85.y\n"
     "max r4.x, r4.x, c85.z\n"
     "min oFog.x, r4.x, c85.w\n"
-    "mov oD0, v3\n"
+    VSH_LIGHT
     "mov oT0, v9\n";
+/* A moby in its bind pose: kShader, lit. */
+static const char kShaderMoby[] =
+    "xvs.1.1\n"
+    "dp4 r0.x, v0, c0\n"
+    "dp4 r0.y, v0, c1\n"
+    "dp4 r0.z, v0, c2\n"
+    "mov r0.w, c8.x\n"
+    "dp4 r1.x, r0, c4\n"
+    "dp4 r1.y, r0, c5\n"
+    "dp4 r1.z, r0, c6\n"
+    "dp4 r1.w, r0, c7\n"
+    "mul r3.x, r1.z, c9.z\n"
+    "mad r3.x, r1.w, c9.w, r3.x\n"
+    "max r5.xy, r1.xy, -r1.xy\n"
+    "mul r5.xy, r5.xy, c9.y\n"
+    "max r5.x, r5.x, r5.y\n"
+    "max r5.x, r5.x, c8.y\n"
+    "slt r2.x, r1.w, r5.x\n"
+    "mad r2.y, r1.w, c8.w, -r3.x\n"
+    "mad oPos.z, r2.x, r2.y, r3.x\n"
+    "mov oPos.xyw, r1\n"
+    "mad r4.x, r1.w, c10.x, c10.y\n"
+    "max r4.x, r4.x, c10.z\n"
+    "min oFog.x, r4.x, c10.w\n"
+    "add r9.xyz, v3, -c-39.w\n"
+    VSH_LIGHT
+    "mov oT0, v9\n";
+static DWORD g_shader_moby;
+/* The camera's rows (c4-c7) as last set: the posing shader's c90-c93 are these times the moby's. */
+static float g_cam_rows[16];
 static DWORD g_shader_skin;
 static const DWORD kDeclSkin[] = {
     D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
@@ -891,9 +948,9 @@ static int load(int number) {
         log_line("world: no D:\\data\\xbox\\level_%02d.xlv (convert it with xbox/tools/make_levels.py)", number, 0, 0);
         return 0;
     }
-    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version < 2 || g_w.h.version > 5)) {
+    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version < 2 || g_w.h.version > 6)) {
         char why[160];
-        _snprintf(why, sizeof why, "world: level_%02d.xlv is not a level this build reads (starts %02x %02x %02x %02x, version %lu; 2 and 3 are read)",
+        _snprintf(why, sizeof why, "world: level_%02d.xlv is not a level this build reads (starts %02x %02x %02x %02x, version %lu; 2 to 6 are read)",
                   number, (unsigned char)g_w.h.magic[0], (unsigned char)g_w.h.magic[1], (unsigned char)g_w.h.magic[2],
                   (unsigned char)g_w.h.magic[3], (unsigned long)g_w.h.version);
         why[sizeof why - 1] = 0;
@@ -1558,6 +1615,10 @@ static void ring_end_frame(DWORD fence) {
     g_ring_fence[g_ring_slot] = fence;
 }
 
+/* The frame's slot of the ring is begun once, by the world or by a menu's own mobys, whichever
+ * draws first (openrac_xbox_own_frame, at each frame's start and end). */
+static int g_ring_open;
+
 /* `count` positions from `src` posed by the palette into `out` (12 bytes each, both). */
 static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin, uint32_t count,
                           const float (*joints)[12], uint32_t nj) {
@@ -1607,6 +1668,93 @@ static void pose_vertices(uint8_t *out, const uint8_t *src, const uint8_t *skin,
 /* Off from a debugger (0): posed on the processor, to compare. */
 volatile int g_skin_on = 1;
 volatile uint32_t g_skinned_on_chip;
+/* The light of the moby to draw next, for the shaders (VSH_LIGHT) and for its clipped triangles. */
+typedef struct MobyLight {
+    float to[3][4], colour[3][4], back[4], ambient[4], glow[4];
+} MobyLight;
+static MobyLight g_lit;
+volatile int g_light_on = 1; /* 0 from a debugger: unlit, as before boot106 */
+
+static void unit3(float *v) {
+    const float d = dot3(v, v), q = d > 0.0f ? 1.0f / sqrtf(d) : 0.0f;
+    v[0] *= q;
+    v[1] *= q;
+    v[2] *= q;
+}
+
+static void moby_light(const openrac_gs_world *w, const openrac_gs_light *l, const float *m) {
+    MobyLight *o = &g_lit;
+    const float byte = 1.0f / 255.0f, whole = 128.0f / 255.0f;
+    float axes[3][3], dir[3][3], col[3][4];
+    int i, k;
+    memset(o, 0, sizeof *o);
+    o->back[3] = 0.5f;
+    o->ambient[3] = whole;
+    if (!w->have_lights || g_w.h.version < 6 || !g_light_on) {
+        o->ambient[0] = o->ambient[1] = o->ambient[2] = whole;
+        return;
+    }
+    for (i = 0; i < 2; ++i) {
+        const float *c0 = w->light_sets[l->set0 & 15][i * 2], *d0 = w->light_sets[l->set0 & 15][i * 2 + 1];
+        const float *c1 = w->light_sets[l->set1 & 15][i * 2], *d1 = w->light_sets[l->set1 & 15][i * 2 + 1];
+        const float t = l->fade / 256.0f;
+        for (k = 0; k < 4; ++k)
+            col[i][k] = l->fade ? c0[k] + (c1[k] - c0[k]) * t : c0[k];
+        for (k = 0; k < 3; ++k)
+            dir[i][k] = l->fade ? d0[k] + (d1[k] - d0[k]) * t : d0[k];
+        if (l->fade)
+            unit3(dir[i]);
+    }
+    for (k = 0; k < 3; ++k) {
+        col[2][k] = l->point_colour[k];
+        dir[2][k] = l->point_direction[k];
+    }
+    col[2][3] = 0.0f;
+    /* The directions in the model's space, along its unit axes. */
+    for (i = 0; i < 3; ++i) {
+        for (k = 0; k < 3; ++k)
+            axes[i][k] = m[i * 4 + k];
+        unit3(axes[i]);
+    }
+    for (i = 0; i < 3; ++i) {
+        for (k = 0; k < 3; ++k) {
+            o->to[i][k] = -dot3(axes[k], dir[i]);
+            o->colour[i][k] = (l->fade && col[i][k] < 0.0f ? 0.0f : col[i][k]) * whole;
+        }
+        o->back[i] = -(col[i][3] < 0.0f ? -col[i][3] : col[i][3]);
+    }
+    for (k = 0; k < 3; ++k) {
+        o->ambient[k] = l->ambient[k] * byte;
+        o->glow[k] = l->glow[k] * byte;
+    }
+    o->glow[3] = l->glows ? 1.0f : 0.0f;
+}
+
+static void moby_light_set(void) {
+    D3DDevice_SetVertexShaderConstant(-45, g_lit.to, 7);
+    D3DDevice_SetVertexShaderConstant(86, g_lit.ambient, 2);
+}
+
+/* A vertex's colour as VSH_LIGHT makes it, from its packed normal: the clipped triangles'. */
+static DWORD moby_lit_colour(DWORD packed) {
+    float n[3] = {((packed >> 16) & 0xFF) / 255.0f - 0.5f, ((packed >> 8) & 0xFF) / 255.0f - 0.5f,
+                  (packed & 0xFF) / 255.0f - 0.5f};
+    float c[3] = {g_lit.ambient[0], g_lit.ambient[1], g_lit.ambient[2]};
+    DWORD out = 0x80000000u;
+    int i, k;
+    unit3(n);
+    for (i = 0; i < 3; ++i) {
+        const float d = dot3(n, g_lit.to[i]), f = d > d * g_lit.back[i] ? d : d * g_lit.back[i];
+        for (k = 0; k < 3; ++k)
+            c[k] += f * g_lit.colour[i][k];
+    }
+    if (g_lit.glow[3] != 0.0f && (packed >> 24) == 0)
+        memcpy(c, g_lit.glow, sizeof c);
+    for (k = 0; k < 3; ++k)
+        out |= (DWORD)(int)((c[k] < 0.0f ? 0.0f : c[k] > 1.0f ? 1.0f : c[k]) * 255.0f + 0.5f) << (16 - 8 * k);
+    return out;
+}
+
 static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
@@ -1617,14 +1765,15 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
     for (s = 0; s < mesh->submeshes; ++s)
         count += g_w.submeshes[mesh->first_submesh + s].vertices;
     if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_skin_on) {
-        /* On the chip: each submesh's joints as constants, the moby's matrix in c87-c89. */
+        /* On the chip: each submesh's joints as constants, the camera's rows times the moby's in c90-c93. */
         static float rows[SKIN_JOINTS * 12];
-        float mrow[12];
+        float mrow[16];
         int r, q;
-        for (r = 0; r < 3; ++r)
+        for (r = 0; r < 4; ++r)
             for (q = 0; q < 4; ++q)
-                mrow[r * 4 + q] = mm[q * 4 + r];
-        D3DDevice_SetVertexShaderConstant(87, mrow, 3);
+                mrow[r * 4 + q] = g_cam_rows[r * 4] * mm[q * 4] + g_cam_rows[r * 4 + 1] * mm[q * 4 + 1]
+                                  + g_cam_rows[r * 4 + 2] * mm[q * 4 + 2] + (q == 3 ? g_cam_rows[r * 4 + 3] : 0.0f);
+        D3DDevice_SetVertexShaderConstant(90, mrow, 4);
         g_posed_vertices += count;
         t1 = cycles_now();
         g_pose_cycles += t1 - t0;
@@ -1658,14 +1807,15 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
             ++g_draws;
         }
-        D3DDevice_SetVertexShader(g_shader_own);
+        D3DDevice_SetVertexShader(g_shader_moby);
         ++g_skinned_on_chip;
         g_posedraw_cycles += cycles_now() - t1;
         return 1;
     }
     bytes = (count * 12 + 15) & ~15u;
     /* No room in the ring (or no posed shader): drawn in its bind pose instead. */
-    if (!g_ring || !g_shader_posed || g_ring_at + bytes > RING_SLOT_BYTES
+    if (g_w.h.version >= 6 /* its vertices have normals, which that shader does not read */
+        || !g_ring || !g_shader_posed || g_ring_at + bytes > RING_SLOT_BYTES
         || g_ring_headers_used + mesh->submeshes > RING_HEADERS)
         return 0;
     g_posed_vertices += count;
@@ -1688,7 +1838,7 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
         D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
         ++g_draws;
     }
-    D3DDevice_SetVertexShader(g_shader_own);
+    D3DDevice_SetVertexShader(g_shader_moby);
     g_posedraw_cycles += cycles_now() - t1;
     return 1;
 }
@@ -1756,6 +1906,22 @@ static int make_shaders(void) {
                       errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
             line[sizeof line - 1] = 0;
             openrac_xbox_log_info(line);
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+        code = errors = NULL;
+        if (FAILED(XGAssembleShader("moby.vsh", kShaderMoby, sizeof kShaderMoby - 1, 0, NULL, &code, &errors, NULL,
+                                    NULL, NULL, NULL)) || !code
+            || FAILED(D3DDevice_CreateVertexShader(kDeclOwn, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                   &g_shader_moby, 0))) {
+            char line[240];
+            _snprintf(line, sizeof line, "world: the mobys' shader did not assemble (unlit): %s",
+                      errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+            g_shader_moby = g_shader_own;
         }
         if (code)
             XGBuffer_Release(code);
@@ -2704,6 +2870,7 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
 /* One triangle the shader drops, its corners in c3 (world and view space): its colours and
  * coordinates fetched from the GPU's memory (`gpu`, its submesh's vertices; `colours` the
  * instance's own from `at`, or NULL), clipped to the guard frustum and queued (clip_flush). */
+static int g_clip_lit; /* the triangles clipped are a moby's: g_lit lights them */
 static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uint8_t *gpu, const DWORD *colours,
                           uint32_t at, const XlvSubmesh *sub, int sky) {
     Corner poly[2][9];
@@ -2723,6 +2890,8 @@ static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uin
         memcpy(&c3[k].v.colour, p, 4);
         if (colours)
             c3[k].v.colour = colours[at + i];
+        else if (g_clip_lit)
+            c3[k].v.colour = moby_lit_colour(c3[k].v.colour);
         c3[k].v.u = p[1];
         c3[k].v.v = p[2];
     }
@@ -3057,6 +3226,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         cam[17] = n_plane;
         cam[18] = 0.0f;
         cam[19] = -1.0f;
+        memcpy(g_cam_rows, cam, sizeof g_cam_rows);
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
         /* The fog (c10, the posing shader's c85): the GS's F from the depth, as the game's
@@ -3493,7 +3663,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     PART(2);
     g_shrub_pass = 0;
     /* The live mobys: each class's mesh, in its bind pose, at the moby's matrix. */
-    ring_begin_frame();
+    if (!g_ring_open) {
+        ring_begin_frame();
+        g_ring_open = 1;
+    }
     tint(0xFF808000u);
     mobys_drawn = 0;
     mobys_posed = 0;
@@ -3501,7 +3674,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
     /* Through the shader when there is one (its near-plane test; the parts in front of what it
      * drops are clipped after), else the fixed pipeline. */
-    D3DDevice_SetVertexShader(shaders ? g_shader_own : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
+    D3DDevice_SetVertexShader(shaders ? g_shader_moby : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
         const openrac_gs_moby *m = &c->mobys[v];
         const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
@@ -3525,6 +3698,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             (void)d;
             if (!sphere_in_view(c, &m->matrix[12], reach))
                 continue;
+        }
+        if (shaders) {
+            moby_light(c, &m->light, m->matrix);
+            moby_light_set();
         }
         if (shaders && c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
             /* Posed: its triangles at the near plane are dropped, not clipped (the bind pose's
@@ -3567,8 +3744,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             for (k = 0; k < g_w.h.moby_classes.count; ++k)
                 if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
                     break;
+            moby_light(c, &m->light, m->matrix);
+            g_clip_lit = 1;
             clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0, 0);
         }
+        g_clip_lit = 0;
     }
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
@@ -3656,6 +3836,10 @@ static DWORD g_own_clip_was;
 int openrac_xbox_own_begin(int level, const void *place) {
     if (g_w.number != level || !g_w.moby_classes || !make_shaders())
         return 0;
+    if (!g_ring_open) {
+        ring_begin_frame();
+        g_ring_open = 1;
+    }
     D3DDevice_SetScissors(1, FALSE, (const D3DRECT *)place);
     D3DDevice_GetRenderState(D3DRS_DEPTHCLIPCONTROL, &g_own_clip_was);
     D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER, 0, 1.0f, 0);
@@ -3705,6 +3889,9 @@ void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, f
     cam[17] = n_plane;
     cam[18] = 0.0f;
     cam[19] = -1.0f;
+    memcpy(g_cam_rows, cam, sizeof g_cam_rows);
+    moby_light(w, &o->light, o->matrix);
+    moby_light_set();
     D3DDevice_SetVertexShaderConstant(4, cam, 5);
     D3DDevice_SetVertexShaderConstant(9, guard, 1);
     D3DDevice_SetVertexShaderConstant(10, no_fog, 1);
@@ -3719,11 +3906,18 @@ void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, f
     memcpy(g_shared_k[6], no_fog, sizeof no_fog);
     g_shared_lost = 0;
     g_fade = o->alpha < 0x80 ? o->alpha : 0x80;
-    D3DDevice_SetVertexShader(g_shader_own);
+    D3DDevice_SetVertexShader(g_shader_moby);
     shader_matrix(o->matrix, NULL);
     if (!(o->palette_joints && g_w.class_vertices && g_w.class_vertices[k]
           && draw_posed(k, (const float(*)[12])w->joints[o->palette_first], o->palette_joints, o->matrix)))
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
+}
+
+/* Each frame's end: what it put in the ring kept until the chip is past it. */
+void openrac_xbox_own_frame(void) {
+    if (g_ring_open)
+        ring_end_frame(D3DDevice_InsertFence());
+    g_ring_open = 0;
 }
 
 void openrac_xbox_own_end(void) {

@@ -1514,10 +1514,10 @@ struct Translator::Impl {
     std::vector<Mark> marks;
 
     // Marks in the `bytes` read from `at` on: the word each comes before.
-    void see_marks(std::uint32_t at, std::uint32_t bytes) {
+    void see_marks(std::uint32_t at, std::uint32_t bytes, std::uint32_t back = 0) {
         for (Mark& m : marks) {
             if (m.word == ~0u && m.at >= at && m.at < at + bytes) {
-                m.word = static_cast<std::uint32_t>(words.size()) + (m.at - at) / 4;
+                m.word = static_cast<std::uint32_t>(words.size()) - back + (back ? 0 : (m.at - at) / 4);
             }
         }
     }
@@ -1602,7 +1602,9 @@ struct Translator::Impl {
             }
             const std::uint32_t next = (addr + 16) & mask;
             if (!marks.empty()) {
-                see_marks(addr, 16);  // its two words are in: the mark goes before what follows
+                // Before the tag's own two words (they are in): the DIRECT there may be what turns
+                // the drawing from a small picture back to the screen.
+                see_marks(addr, 16, 2);
                 if (id != 0 && id != 3 && id != 4) {
                     see_marks(next, qwc * 16);
                 }

@@ -795,6 +795,7 @@ int openrac_xbox_gs_render(void *device) {
     D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
     D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
     D3DDevice_SetScissors(0, FALSE, NULL);
+    openrac_xbox_own_frame();
     D3DDevice_EndScene();
     D3DSurface_Release(back);
     if (depth)

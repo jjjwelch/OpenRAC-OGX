@@ -53,11 +53,20 @@ typedef struct openrac_gs_target {
 #define OPENRAC_GS_MOBYS 384
 #define OPENRAC_GS_JOINTS 1536
 #define OPENRAC_GS_SHRUBS 4096
+/* What lights a moby (docs/engine/systems/LIGHTING.md, 4): its two light sets (of the frame's
+ * light_sets) and the fade between them, its ambient colour (0x80 whole), the colour its glowing
+ * parts take instead (glows 0: none), and the light merged from the point lights that reach it. */
+typedef struct openrac_gs_light {
+    uint8_t set0, set1, fade, glows;
+    uint8_t ambient[4], glow[4];
+    float point_colour[3], point_direction[3];
+} openrac_gs_light;
 typedef struct openrac_gs_moby {
     int32_t class_id;
     float matrix[16]; /* column-major, game units, its scale included */
     uint32_t address;  /* its record in the game's memory (the same from frame to frame) */
     uint32_t fade;     /* its distance fade times its alpha, 0x80 whole (MobyProc's), 0 not drawn */
+    openrac_gs_light light;
 } openrac_gs_moby;
 /* What stays the same of a shrub through a level (game/rac1/shrub_proc.h's ShrubStatic): its
  * draw distance (0 hidden), billboard fade distance F and whether its class has a billboard, the
@@ -79,12 +88,17 @@ typedef struct openrac_gs_own {
     float eye[3], forward[3], left[3], up[3];
     float focal_x, focal_y, width, height;
     uint16_t palette_first, palette_joints;
+    openrac_gs_light light;
 } openrac_gs_own;
 
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
     float eye[3], forward[3], left[3], up[3];
     float tan_x, tan_y;
+    /* The game's 16 directional light sets, each colour A (w: its back factor), direction A, colour
+     * B, direction B; have_lights 0: not read (mobys are drawn unlit). */
+    uint32_t have_lights;
+    float light_sets[16][4][4];
     uint32_t moby_count; /* the mobys the game's moby renderer draws this frame */
     openrac_gs_moby mobys[OPENRAC_GS_MOBYS];
     /* The posed mobys' joint palettes (the game's animation, scene/moby_pose.h's moby_palette):
@@ -122,6 +136,7 @@ int openrac_xbox_own_begin(int level, const void *place); /* a D3DRECT: drawn no
 void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,
                            float frame_w, float frame_h, int on_screen, float ox, float oy);
 void openrac_xbox_own_end(void);
+void openrac_xbox_own_frame(void);
 /* The game thread: whether the loaded level's file has a skin for moby class `class_id` (worth
  * working its joint palette out for; the render thread poses only those). */
 int openrac_xbox_world_skinned(int level, int32_t class_id);

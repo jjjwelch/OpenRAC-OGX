@@ -142,6 +142,61 @@ std::vector<OwnMoby> g_own;
 // By Mark::id: its place in g_world.own plus 1, or 0 (not in this frame).
 std::vector<std::uint32_t> g_own_slot;
 
+// The game's light bank (16 sets of 0x40 bytes, then 8 point lights of 0x20): the loaded program's copy.
+std::uint32_t read_light_bank(const std::uint8_t* ram, std::uint32_t ram_size) {
+    const std::uint32_t bank = openrac_game_front_end != nullptr && openrac_game_front_end->light_bank != 0
+                                   ? openrac_relocate_data(openrac_game_front_end->light_bank) : 0;
+    if (bank == 0 || bank + 0x500 > ram_size) {
+        return 0;
+    }
+    std::memcpy(g_world.light_sets, ram + bank, sizeof g_world.light_sets);
+    g_world.have_lights = 1;
+    return bank;
+}
+
+// What MobyProc lights the moby at `m` with (LIGHTING.md, 4): its light word (+0x38), ambient
+// (+0x3C), glow colour (+0x90, with mode bit 0x10) and the point lights that reach its centre,
+// merged: each by 1 - distance / reach.
+void read_light(const std::uint8_t* ram, std::uint32_t bank, std::uint32_t m, openrac_gs_light& o) {
+    const std::uint8_t* b = ram + m;
+    o = {};
+    o.set0 = b[0x38];
+    o.set1 = b[0x39];
+    o.fade = b[0x3A];
+    o.glows = (b[0x34] & 0x10) != 0 ? 1 : 0;
+    std::memcpy(o.ambient, b + 0x3C, 3);
+    std::memcpy(o.glow, b + 0x90, 3);
+    float centre[3];
+    std::memcpy(centre, b, sizeof centre);
+    for (int i = 0; bank != 0 && i < 8; ++i) {
+        float l[8];
+        std::memcpy(l, ram + bank + 0x400 + i * 0x20, sizeof l);
+        if (!(l[7] > 0.0f)) {
+            continue;
+        }
+        float d[3], d2 = 0.0f;
+        for (int k = 0; k < 3; ++k) {
+            d[k] = centre[k] / 1024.0f - l[4 + k];
+            d2 += d[k] * d[k];
+        }
+        if (!(d2 < l[7] * l[7]) || d2 <= 0.0f) {
+            continue;
+        }
+        const float distance = std::sqrt(d2), weight = 1.0f - distance / l[7];
+        for (int k = 0; k < 3; ++k) {
+            o.point_colour[k] += l[k] * weight;
+            o.point_direction[k] += d[k] / distance * weight;
+        }
+    }
+    const float n2 = o.point_direction[0] * o.point_direction[0] + o.point_direction[1] * o.point_direction[1]
+                     + o.point_direction[2] * o.point_direction[2];
+    if (n2 > 0.0f) {
+        for (float& v : o.point_direction) {
+            v /= std::sqrt(n2);
+        }
+    }
+}
+
 void hand_over(State& s, bool submit) {
     // The textures this frame draws with that the render thread has not got in this version.
     for (std::uint32_t id : s.translator.take_evicted()) {
@@ -294,6 +349,7 @@ extern "C" void openrac_gsview_mobys(
         focal_x = view.focal_x;
         focal_y = view.focal_y;
     }
+    const std::uint32_t bank = read_light_bank(ram, ram_size);
     for (int i = 0; i < count; ++i) {
         const std::uint32_t m = list + static_cast<std::uint32_t>(i) * 0x100u;
         if (m + 0x100 > ram_size || ram[m + 0x20] >= 0x80 || (ram[m + 0x34] & 0x81) != 0) {
@@ -308,6 +364,7 @@ extern "C" void openrac_gsview_mobys(
         w.address = m;
         w.o.class_id = live->class_id;
         w.o.alpha = std::min<std::uint32_t>(ram[m + 0x23], 0x80u);
+        read_light(ram, bank, m, w.o.light);
         for (int k = 0; k < 16; ++k) {
             w.o.matrix[k] = live->matrix[static_cast<std::size_t>(k)];
         }
@@ -492,6 +549,7 @@ extern "C" void openrac_gsview_frame(
         }
         g_world.moby_count = 0;
         g_world.joint_count = 0;
+        const std::uint32_t bank = read_light_bank(ram, ram_size);
         for (const MobyDraw& m : mobys) {
             if (g_world.moby_count == OPENRAC_GS_MOBYS) {
                 break;
@@ -510,6 +568,7 @@ extern "C" void openrac_gsview_frame(
             // plants off while they still showed whole.
             o.fade = 0x80;
             if (m.address + 0x100 <= ram_size) {
+                read_light(ram, bank, m.address, o.light);
                 const std::uint8_t* b = ram + m.address;
                 const auto fade = openrac::game::rac1::moby_distance_fade(b, view_state);
                 o.fade = fade ? std::min<unsigned>((static_cast<unsigned>(*fade) * b[0x23]) >> 7, 0x80u) : 0u;

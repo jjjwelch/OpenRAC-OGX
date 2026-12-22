@@ -52,6 +52,11 @@ The file, little-endian (version 3):
            game's visibility word: byte index in the high byte, one bit in the low byte; 0x7F80
            always visible) and pvs (the game's baked camera grid, pvs.bin as it is, count = bytes;
            scene/pvs.h reads it)
+  (version 5) a shrub instance's kind word names its billboard's mesh
+  (version 6) a moby class's vertices have, in the colour's place, their normal (R, G, B: x, y, z
+           from -1 to 1) and alpha 0 where the moby glows (else 255), its lighting worked out as it
+           is drawn; and each of its submeshes uses at most SKIN_JOINTS joints, in the first three
+           places of a skin
 """
 
 import io
@@ -64,7 +69,8 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-VERSION = 5
+VERSION = 6
+SKIN_JOINTS = 57  # joints a submesh may use: what the posing shader has room for (world_d3d.c)
 ALWAYS = 0x7F80  # the visibility word every mask sets (scene/pvs.h's kAlways)
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
@@ -99,6 +105,27 @@ class Glb:
         if a.get("normalized") and dtype != np.float32:
             out = out.astype(np.float32) / float(np.iinfo(dtype).max)
         return out
+
+
+def split_by_joints(idx, skin):
+    """A skinned primitive's triangles in pieces of at most SKIN_JOINTS joints each (usually one)."""
+    tris = idx[: len(idx) // 3 * 3].reshape(-1, 3)
+    used = np.where(skin[:, 4:7] > 0, skin[:, :3], skin[:, :1])
+    if len(np.unique(used)) <= SKIN_JOINTS:
+        return [idx]
+    pieces = []  # [the joints, the triangles]
+    for t, joints in zip(tris, (set(used[t].reshape(-1).tolist()) for t in tris)):
+        best = None
+        for p in pieces:
+            grown = len(p[0] | joints)
+            if grown <= SKIN_JOINTS and (best is None or grown - len(p[0]) < best[0]):
+                best = (grown - len(p[0]), p)
+        if best is None:
+            pieces.append([set(joints), [t]])
+        else:
+            best[1][0] |= joints
+            best[1][1].append(t)
+    return [np.concatenate(p[1]) for p in pieces]
 
 
 class Writer:
@@ -142,7 +169,7 @@ class Writer:
             self.textures.append(key)
         return self.texture_index[key]
 
-    def add_mesh(self, glb, mesh, colour_of=None):
+    def add_mesh(self, glb, mesh, moby=False):
         """Adds one glTF mesh; returns its index and each submesh's light slots (or None)."""
         first_sub = len(self.submeshes)
         slots = []
@@ -176,12 +203,24 @@ class Writer:
             else:
                 rgba = np.tile(np.array([128, 128, 128, 128], np.uint32), (n, 1))
             argb = (rgba[:, 3] << 24) | (rgba[:, 0] << 16) | (rgba[:, 1] << 8) | rgba[:, 2]
+            if moby:
+                # A moby's vertex has its normal in the colour's place, a byte an axis from -1 to 1
+                # (every moby's colour is the same 0x80), and alpha 0 where it glows.
+                nrm = glb.accessor(attrs["NORMAL"]).astype(np.float32) if "NORMAL" in attrs else np.tile(np.array([0, 0, 1], np.float32), (n, 1))
+                nb = np.clip(np.rint((nrm + 1.0) * 127.5), 0, 255).astype(np.uint32)
+                glows = glb.accessor(attrs["_LIGHT_SLOT"]).reshape(-1) < -1.5 if "_LIGHT_SLOT" in attrs else np.zeros(n, bool)
+                argb = (np.where(glows, 0, 255).astype(np.uint32) << 24) | (nb[:, 0] << 16) | (nb[:, 1] << 8) | nb[:, 2]
             slot = glb.accessor(attrs["_LIGHT_SLOT"]).reshape(-1).astype(np.int32) if "_LIGHT_SLOT" in attrs else None
             idx = glb.accessor(prim["indices"]).reshape(-1).astype(np.uint32) if "indices" in prim else np.arange(n, dtype=np.uint32)
             skin = np.zeros((n, 8), np.uint8)
             if joint_numbers is not None and "JOINTS_0" in attrs and "WEIGHTS_0" in attrs:
                 joints = glb.accessor(attrs["JOINTS_0"]).astype(np.int64)
                 weights = glb.accessor(attrs["WEIGHTS_0"]).astype(np.float32)
+                order = np.argsort(-weights, axis=1, kind="stable")  # the largest first, so the used come first
+                weights = np.take_along_axis(weights, order, 1)
+                joints = np.take_along_axis(joints, order, 1)
+                if (weights[:, 3] > 0).any():
+                    raise SystemExit(f"{glb.path}: a vertex with four joints (the posing shader reads three)")
                 game = joint_numbers[np.clip(joints, 0, len(joint_numbers) - 1)]
                 total = weights.sum(1, keepdims=True)
                 w8 = np.where(total > 0, np.rint(weights / np.maximum(total, 1e-9) * 255.0), 0).astype(np.int32)
@@ -198,9 +237,11 @@ class Writer:
             mode = material.get("alphaMode", "OPAQUE")
             alpha = 1 if mode == "MASK" else 2 if mode == "BLEND" else 0
             # 16-bit indices: a primitive past 65536 vertices is cut into pieces.
-            for start in range(0, len(idx), 3 * 21000) if n > 65535 else [0]:
-                piece = idx[start : start + 3 * 21000] if n > 65535 else idx
-                if n > 65535:
+            pieces = [idx[start : start + 3 * 21000] for start in range(0, len(idx), 3 * 21000)] if n > 65535 else [idx]
+            if moby and n <= 65535:
+                pieces = split_by_joints(idx, skin)
+            for piece in pieces:
+                if len(pieces) > 1:
                     used, local = np.unique(piece, return_inverse=True)
                 else:
                     used, local = np.arange(n, dtype=np.uint32), piece
@@ -235,17 +276,17 @@ class Writer:
             self.skin_count += len(self.mesh_skins[mesh])
         return self.skin_first[mesh]
 
-    def class_mesh(self, rel):
+    def class_mesh(self, rel, moby=False):
         """A class's mesh file (all its meshes merged as one), once."""
         if rel not in self.mesh_files:
             glb = Glb(self.dir / rel)
             # A moby's chrome and glass pass (its "_metal" mesh) is a shine over the mesh, not drawn.
             meshes = [m for m in glb.json["meshes"] if not m.get("name", "").endswith("_metal")]
             if len(meshes) == 1:
-                self.mesh_files[rel] = self.add_mesh(glb, meshes[0])
+                self.mesh_files[rel] = self.add_mesh(glb, meshes[0], moby)
             else:
                 merged = {"primitives": [p for m in meshes for p in m["primitives"]]}
-                self.mesh_files[rel] = self.add_mesh(glb, merged)
+                self.mesh_files[rel] = self.add_mesh(glb, merged, moby)
         return self.mesh_files[rel]
 
     def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None, occlusion=ALWAYS, billboard=None):
@@ -437,7 +478,7 @@ def convert(level_dir, out_dir):
     for cls, info in sorted(manifest["classes"].get("moby", {}).items(), key=lambda kv: int(kv[0])):
         if not info.get("mesh") or not (level_dir / info["mesh"]).exists():
             continue
-        mesh, _ = w.class_mesh(info["mesh"])
+        mesh, _ = w.class_mesh(info["mesh"], moby=True)
         w.moby_classes.append((int(cls), mesh, float(info.get("scale", 1.0)), w.skin_of(mesh)))
 
     # The sky's shells, in drawing order.
