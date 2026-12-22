@@ -194,12 +194,11 @@ class Writer:
             if "COLOR_0" in attrs:
                 c = glb.accessor(attrs["COLOR_0"]).astype(np.float32)
                 if c.shape[1] == 3:
-                    c = np.concatenate([c, np.full((n, 1), 0.5, np.float32)], axis=1)
-                else:
-                    c = c.copy()
-                    # An opaque alpha of 1.0 is the chip's 0x80.
-                    c[:, 3] = np.where(c[:, 3] >= 0.999, 0.5, c[:, 3])
-                rgba = np.clip(np.rint(c * 255.0), 0, 255).astype(np.uint32)
+                    c = np.concatenate([c, np.ones((n, 1), np.float32)], axis=1)
+                # The export's 1.0 is the chip's 0x80 (the terrain's go up to 0xFF, 2.0), and what an
+                # untextured part of the sky shows is half of it, as the Xbox doubles every colour.
+                # Up to version 5 1.0 was written as 0xFF: terrain and sky twice too bright.
+                rgba = np.clip(np.rint(c * 128.0), 0, 255).astype(np.uint32)
             else:
                 rgba = np.tile(np.array([128, 128, 128, 128], np.uint32), (n, 1))
             argb = (rgba[:, 3] << 24) | (rgba[:, 0] << 16) | (rgba[:, 1] << 8) | rgba[:, 2]

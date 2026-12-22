@@ -634,8 +634,69 @@ struct Translator::Impl {
         }
     }
 
+    // apply_pixels for 8 and 32-bit pixels from a row's start, the menus' fonts and pictures: a row
+    // at a time, the part in each of the chip's pages through that page's table alone.
+    void apply_rows(const std::uint8_t* data, std::size_t bytes, int bits) {
+        const std::size_t step = static_cast<std::size_t>(bits / 8);
+        const Memory::PageTable& t = Memory::page_table(trx.dpsm);
+        const std::uint32_t per_row = bits == 8 ? std::max<std::uint32_t>(trx.dbw / 2, 1) : trx.dbw;
+        const int xmask = t.pw - 1;
+        std::size_t left = bytes / step;
+        std::uint32_t seen = ~0u;
+        while (left != 0 && trx.y < trx.y0 + trx.h) {
+            const std::uint32_t* row = &t.off[static_cast<std::size_t>(trx.y & (t.ph - 1)) << t.pw_shift];
+            const std::uint32_t page_row = (static_cast<std::uint32_t>(trx.y) >> t.ph_shift) * per_row;
+            const int end = trx.x0 + static_cast<int>(std::min<std::size_t>(left, static_cast<std::size_t>(trx.w)));
+            for (int x = trx.x0; x < end;) {
+                const int stop = std::min(end, (x | xmask) + 1);
+                const std::uint32_t base = (trx.dbp + (page_row + (static_cast<std::uint32_t>(x) >> t.pw_shift)) * 32) * 256;
+                for (; x < stop; ++x, data += step) {
+                    const std::uint32_t at = (base + (row[x & xmask] >> 1)) & (kMemBytes - 1);
+                    const std::uint32_t pg = at / kGenBytes;
+                    if (pg != seen) {
+                        see_page(at * 2);
+                        seen = pg;
+                    }
+                    if (bits == 8) {
+                        if (mem.bytes[at] != *data) {
+                            mem.bytes[at] = *data;
+                            mem.page_gen[pg] = mem.gen;
+                        }
+                    } else {
+                        std::uint32_t was, now;
+                        std::memcpy(&was, &mem.bytes[at], 4);
+                        std::memcpy(&now, data, 4);
+                        if (was != now) {
+                            std::memcpy(&mem.bytes[at], &now, 4);
+                            mem.page_gen[pg] = mem.gen;
+                        }
+                    }
+                }
+            }
+            left -= static_cast<std::size_t>(end - trx.x0);
+            if (end == trx.x0 + trx.w) {
+                ++trx.y;
+            } else {
+                trx.x = end;
+            }
+        }
+        if (trx.y >= trx.y0 + trx.h) {
+            trx.active = false;
+        }
+        ++mem.gen;
+    }
+
     void apply_pixels(const std::uint8_t* data, std::size_t bytes) {
+        // Newer than any texture read before it: read at the count this left, a texture passed
+        // for current after the next upload changed it (the help page's small text was drawn
+        // with the big font's picture).
+        ++mem.gen;
         const int bits = pixel_bits(trx.dpsm);
+        if (trx.carry.empty() && trx.x == trx.x0 && layout_of(trx.dpsm) == trx.dpsm
+            && ((bits == 8 && trx.dbw >= 2) || (bits == 32 && bytes % 4 == 0))) {
+            apply_rows(data, bytes, bits);
+            return;
+        }
         std::size_t i = 0;
         // A pixel split across qwords: finish it first (24-bit pixels).
         auto next_pixel = [&](std::uint32_t value) {
@@ -714,6 +775,7 @@ struct Translator::Impl {
         const auto b = gs::Bitbltbuf::decode(bitbltbuf);
         const auto p = gs::Trxpos::decode(trxpos);
         const auto r = gs::Trxreg::decode(trxreg);
+        ++mem.gen;
         for (std::uint32_t yy = 0; yy < r.rrh; ++yy) {
             for (std::uint32_t xx = 0; xx < r.rrw; ++xx) {
                 const std::uint32_t v = mem.get(
@@ -1066,6 +1128,12 @@ struct Translator::Impl {
         }
         v.u *= uscale;
         v.v *= vscale;
+        if (!prim_attr(4)) {
+            // No texture: its coordinates and Q are whatever the last textured draw left, not
+            // always numbers (the menus' box interiors, which the chip then left out).
+            v.u = v.v = 0.0f;
+            v.q = 1.0f;
+        }
         return v;
     }
 
