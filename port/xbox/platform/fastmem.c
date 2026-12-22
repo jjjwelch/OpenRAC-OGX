@@ -68,6 +68,44 @@ void *memcpy(void *dst, const void *src, size_t n) {
     void *d = dst;
     count_copy((uintptr_t)__builtin_return_address(0), n);
     const void *s = src;
+    /* Into the memory the chip reads (write-combined, from 0x80000000): the source fetched ahead
+     * and whole lines streamed out. Direct3D copies every directly drawn triangle's indices into
+     * its queue through here, 23% of the drawing thread with rep movsl (boot104's profile). Not
+     * at interrupt level (the KPCR's Irql, fs:[0x24]), where the SSE registers are not ours. */
+    if (n >= 128 && (uintptr_t)d >= 0x80000000u && (((uintptr_t)d | n) & 3) == 0) {
+        unsigned char irql;
+        __asm__ __volatile__("movb %%fs:0x24, %0" : "=q"(irql));
+        if (irql < 2) {
+            const unsigned char *f = (const unsigned char *)s;
+            unsigned char *t = (unsigned char *)d;
+            size_t blocks;
+            while ((uintptr_t)t & 15) {
+                *(uint32_t *)t = *(const uint32_t *)f;
+                t += 4;
+                f += 4;
+                n -= 4;
+            }
+            blocks = n >> 5;
+            n &= 31;
+            __asm__ __volatile__("1:\n\t"
+                                 "prefetchnta 160(%0)\n\t"
+                                 "movups (%0), %%xmm0\n\t"
+                                 "movups 16(%0), %%xmm1\n\t"
+                                 "movntps %%xmm0, (%1)\n\t"
+                                 "movntps %%xmm1, 16(%1)\n\t"
+                                 "addl $32, %0\n\t"
+                                 "addl $32, %1\n\t"
+                                 "decl %2\n\t"
+                                 "jnz 1b\n\t"
+                                 "sfence"
+                                 : "+r"(f), "+r"(t), "+r"(blocks)
+                                 :
+                                 : "xmm0", "xmm1", "memory", "cc");
+            for (; n; n -= 4, t += 4, f += 4)
+                *(uint32_t *)t = *(const uint32_t *)f;
+            return dst;
+        }
+    }
     size_t words = n >> 2, rest = n & 3;
 
     __asm__ __volatile__("cld\n\t"
