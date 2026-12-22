@@ -298,7 +298,7 @@ static void place_world(Frame& f) {
         return;
     }
     std::size_t i = 0;
-    while (i < f.draws.size() && f.draws[i].target == 0 && f.draws[i].state.texture == 0
+    while (i < f.draws.size() && f.draws[i].target == 0 && f.draws[i].own == 0 && f.draws[i].state.texture == 0
            && !f.draws[i].state.blend) {
         ++i;
     }
@@ -344,6 +344,11 @@ extern "C" void openrac_gsview_mobys(
     // small picture's camera is set with a wider field than the screen's, but the zoom does not
     // reach the moby program's scales: its mobys are drawn with the screen's focal lengths.
     static float focal_x = 406.35f, focal_y = 426.0f;
+    // The title's own scene (its Ratchet and what is about him, a list of their own too) is the
+    // world's: only what the menu's camera, at its fixed place, looks at is the menu's.
+    if (lv < 0 && !(view.camera_position[0] == 256.0f && view.camera_position[1] == 256.0f && view.camera_position[2] == 64.0f)) {
+        return;
+    }
     const float width = 2.0f * view.focal_x * view.tan_half_fov_x, height = 2.0f * view.focal_y * view.tan_half_fov_y;
     if (width > 500.0f && width < 524.0f) {
         focal_x = view.focal_x;
@@ -515,22 +520,25 @@ extern "C" void openrac_gsview_frame(
         // The title's scene: past "press start" (the New/Load menus), the boot program's camera
         // block is put back to its starting state (the eye at 256, 256, 64, the axes the world's)
         // while the game still shows the scene as the title left it: that camera, kept.
+        openrac::host::GameState view_state = openrac::game::rac1::read_game_view(
+            std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level)
+        );
         if (g_world.level == 99) {
             static Camera title;
+            static openrac::host::GameState title_view;  // the objects' distance fades are from it too
             static bool have_title = false;
             const bool reset = cam.forward[0] == 1.0f && cam.forward[1] == 0.0f && cam.forward[2] == 0.0f
                                && cam.left[1] == 1.0f && cam.up[2] == 1.0f;
             if (!reset) {
                 title = cam;
+                title_view = view_state;
                 have_title = true;
             } else if (have_title) {
                 cam = title;
+                view_state = title_view;
             }
         }
         g_world.valid = cam.valid ? 1 : 0;
-        const openrac::host::GameState view_state = openrac::game::rac1::read_game_view(
-            std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level)
-        );
         {
             // The fog (game_state.cpp read_fog): colour words at +0x230, depths at +0x218 and
             // +0x21C, F at +0x228 and +0x22C of the view context.
