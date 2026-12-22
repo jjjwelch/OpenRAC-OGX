@@ -78,6 +78,10 @@ typedef struct openrac_gs_world {
      * shrub_count 0: not known (every shrub is drawn as the level file has it). */
     uint32_t shrub_count;
     uint8_t shrub_alpha[OPENRAC_GS_SHRUBS];
+    /* The game's fog (UpdateFog, the view context's +0x218): its colour (0x00RRGGBB), the depths
+     * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
+    uint32_t fog_colour;
+    float fog_near, fog_far, fog_near_f, fog_far_f;
 } openrac_gs_world;
 
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),

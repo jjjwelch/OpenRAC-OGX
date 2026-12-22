@@ -20,6 +20,7 @@
 
 #include "common/log.h"
 #include "openrac/game_host.h"
+#include "openrac/guest.h"
 #include "xbox/gfx/gs_view.h"
 #include "xbox/gfx/world.h"
 #include "game/rac1/game_state.h"
@@ -341,6 +342,25 @@ extern "C" void openrac_gsview_frame(
             }
         }
         g_world.valid = cam.valid ? 1 : 0;
+        const openrac::host::GameState view_state = openrac::game::rac1::read_game_view(
+            std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level)
+        );
+        {
+            // The fog (game_state.cpp read_fog): colour words at +0x230, depths at +0x218 and
+            // +0x21C, F at +0x228 and +0x22C of the view context.
+            const std::uint32_t vc = openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level).view_context;
+            if (vc + 0x240 <= ram_size) {
+                std::uint32_t w[3];
+                std::memcpy(w, ram + vc + 0x230, sizeof w);
+                g_world.fog_colour = ((w[0] & 0xFF) << 16) | ((w[1] & 0xFF) << 8) | (w[2] & 0xFF);
+                std::memcpy(&g_world.fog_near, ram + vc + 0x218, 4);
+                std::memcpy(&g_world.fog_far, ram + vc + 0x21C, 4);
+                std::memcpy(&g_world.fog_near_f, ram + vc + 0x228, 4);
+                std::memcpy(&g_world.fog_far_f, ram + vc + 0x22C, 4);
+            } else {
+                g_world.fog_far_f = g_world.fog_near_f = 255.0f;
+            }
+        }
         g_world.moby_count = 0;
         g_world.joint_count = 0;
         for (const MobyDraw& m : mobys) {
@@ -353,25 +373,17 @@ extern "C" void openrac_gsview_frame(
             o.class_id = m.class_id;
             o.address = m.address;
             std::memcpy(o.matrix, m.matrix, sizeof o.matrix);
-            // MobyProc's distance fade (game/common/moby_proc.cpp, in the host's floats): 0x80
-            // nearer than 16 units inside its draw distance (+0x32), to 0 at it, along the view's
-            // depth, times its alpha (+0x23) >> 7. The PS2 brings a far moby in gradually; drawn
-            // whole the moment the game drew it, Veldin's plants and flowers popped (boot100).
+            // MobyProc's own distance test and fade (game/common/moby_proc.cpp, from the game's
+            // view block, near plane and draw-distance cap, bit for bit): 0x80 nearer than 16
+            // units inside its reach, to 0 at it, times its alpha (+0x23) >> 7; none (0) when
+            // MobyProc leaves it undrawn. The PS2 brings a far moby in gradually; boot101 faded
+            // from the moby's own draw distance only, and the game's cap, nearer, cut Veldin's
+            // plants off while they still showed whole.
             o.fade = 0x80;
             if (m.address + 0x100 <= ram_size) {
                 const std::uint8_t* b = ram + m.address;
-                float sph[4];
-                std::int16_t dd = 0;
-                std::memcpy(sph, b, sizeof sph);
-                std::memcpy(&dd, b + 0x32, sizeof dd);
-                if (dd > 0 && std::isfinite(sph[0]) && std::isfinite(sph[1]) && std::isfinite(sph[2])) {
-                    const float z = cam.forward[0] * (sph[0] - cam.eye[0] * 1024.0f)
-                                    + cam.forward[1] * (sph[1] - cam.eye[1] * 1024.0f)
-                                    + cam.forward[2] * (sph[2] - cam.eye[2] * 1024.0f);
-                    const float far = static_cast<float>(dd) * 1024.0f - z;
-                    const unsigned fade = far <= 0.0f ? 0u : std::min<unsigned>(static_cast<unsigned>(far) >> 7, 0x80u);
-                    o.fade = std::min<unsigned>((fade * b[0x23]) >> 7, 0x80u);
-                }
+                const auto fade = openrac::game::rac1::moby_distance_fade(b, view_state);
+                o.fade = fade ? std::min<unsigned>((static_cast<unsigned>(*fade) * b[0x23]) >> 7, 0x80u) : 0u;
             }
         }
         pose_mobys(ram, ram_size, mobys, cam);

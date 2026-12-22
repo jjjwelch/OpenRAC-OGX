@@ -205,6 +205,9 @@ static const char kShader[] =
     "mad r2.y, r1.w, c8.w, -r3.x\n"
     "mad oPos.z, r2.x, r2.y, r3.x\n"
     "mov oPos.xyw, r1\n"
+    "mad r4.x, r1.w, c10.x, c10.y\n"
+    "max r4.x, r4.x, c10.z\n"
+    "min oFog.x, r4.x, c10.w\n"
     "mov oD0, v3\n"
     "mov oT0, v9\n";
 
@@ -261,6 +264,9 @@ static const char kShaderSkin[] =
     "mad r2.y, r1.w, c94.w, -r3.x\n"
     "mad oPos.z, r2.x, r2.y, r3.x\n"
     "mov oPos.xyw, r1\n"
+    "mad r4.x, r1.w, c85.x, c85.y\n"
+    "max r4.x, r4.x, c85.z\n"
+    "min oFog.x, r4.x, c85.w\n"
     "mov oD0, v3\n"
     "mov oT0, v9\n";
 static DWORD g_shader_skin;
@@ -1291,6 +1297,11 @@ static const uint8_t *g_shrub_alpha;
 /* Shrubs the game drew that the camera grid's words (0) or the draw distance (1) would have left
  * out: what boot99 left out. */
 volatile uint32_t g_shrub_disagree[2];
+/* From a debugger: 1 leaves out the draw-distance test (g_no_reach) or the camera grid's words
+ * (g_no_occl) for every directly drawn instance; g_reach_cut[kind] counts those the draw distance
+ * left out a frame. */
+volatile int g_no_reach, g_no_occl;
+volatile uint32_t g_reach_cut[4];
 /* Flicker finder (boot101): per instance, drawn in each of the last frames (bit 0 the latest) and
  * the check that last left it out; g_flicker[reason][kind] counts drawn, left out, drawn again
  * (reasons: 1 camera grid, 2 the game hid the shrub, 3 out of view, 4 draw distance). */
@@ -1438,6 +1449,8 @@ static void fade_state(void) {
     }
     g_fade_set = g_fade;
 }
+
+static int g_fog_on; /* the frame fogs the world (not the sky, not the 2D picture) */
 
 static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
@@ -3044,6 +3057,32 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         cam[19] = -1.0f;
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
+        /* The fog (c10, the posing shader's c85): the GS's F from the depth, as the game's
+         * programs make it (renderer/world/fog.h: a line from F at the near depth to F at the far
+         * one, clamped to [far F, max(near F, far F)]), scaled to Direct3D's 0..1 (1: none). The
+         * PS2 draws far ties into the fog; without it, a tie past its draw distance (Veldin's
+         * plants by the crates) went out at full colour (boot101). */
+        {
+            float fog[4] = {0.0f, 1.0f, 1.0f, 1.0f};
+            const float span = c->fog_far - c->fog_near;
+            g_fog_on = shaders && span > 1.0f && c->fog_far_f < 255.0f && c->fog_far_f >= 0.0f
+                       && c->fog_near_f >= 0.0f && c->fog_near_f <= 255.0f;
+            if (g_fog_on) {
+                const float slope = (c->fog_far_f - c->fog_near_f) / span; /* F per raw unit */
+                fog[0] = slope * 1024.0f / 255.0f;                         /* per game unit */
+                fog[1] = (c->fog_near_f - c->fog_near * slope) / 255.0f;
+                fog[2] = c->fog_far_f / 255.0f;
+                fog[3] = (c->fog_near_f > c->fog_far_f ? c->fog_near_f : c->fog_far_f) / 255.0f;
+                if (fog[3] > 1.0f)
+                    fog[3] = 1.0f;
+            }
+            D3DDevice_SetVertexShaderConstant(10, fog, 1);
+            if (g_shader_skin)
+                D3DDevice_SetVertexShaderConstant(85, fog, 1);
+            D3DDevice_SetRenderState(D3DRS_FOGCOLOR, c->fog_colour | 0xFF000000u);
+            D3DDevice_SetRenderState(D3DRS_FOGTABLEMODE, D3DFOG_NONE);
+            D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+        }
         if (g_shader_skin) {
             static const float skin_k[4] = {765.0f, -35.75f, 83.0f, -180.0f};
             D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
@@ -3079,6 +3118,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             D3DDevice_SetRenderState(D3DRS_ZFUNC, zf);
         }
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
+        D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on && !sky);
         if (shaders) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
              * sky at mid depth however far its shells are. */
@@ -3156,6 +3196,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
     PART(0);
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
     if (shaders)
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -3224,7 +3265,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                             ++g_shrub_disagree[1];
                     }
                     ++g_word_why[0];
-                    if (!game_decides && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                    if (!game_decides && !g_no_occl && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
                         ++g_word_why[1];
                         skip_note(ii, 1);
                         continue;
@@ -3247,7 +3288,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                         skip_note(ii, 3);
                         continue;
                     }
-                    if (!game_decides && w->reach > 0.0f && dot3(d, d) > w->reach) {
+                    if (!game_decides && !g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach) {
+                        ++g_reach_cut[g_w.instances[ii].kind & 3];
                         ++g_word_why[4];
                         skip_note(ii, 4);
                         continue;
@@ -3520,7 +3562,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         frames = spent = 0;
     }
 
-    /* What the 2D path expects: its own vertex format, no texture, its reversed depth. */
+    /* What the 2D path expects: its own vertex format, no texture, its reversed depth, no fog. */
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, FALSE);
     D3DDevice_SetStreamSource(0, NULL, 0);
     D3DDevice_SetStreamSource(1, NULL, 0);
     D3DDevice_SetIndices(NULL, 0);
