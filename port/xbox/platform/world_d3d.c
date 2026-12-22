@@ -894,7 +894,7 @@ static int load(int number) {
         log_line("world: no D:\\data\\xbox\\level_%02d.xlv (convert it with xbox/tools/make_levels.py)", number, 0, 0);
         return 0;
     }
-    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version < 2 || g_w.h.version > 4)) {
+    if (!read_at(f, 0, &g_w.h, sizeof g_w.h) || memcmp(g_w.h.magic, "OXLV", 4) != 0 || (g_w.h.version < 2 || g_w.h.version > 5)) {
         char why[160];
         _snprintf(why, sizeof why, "world: level_%02d.xlv is not a level this build reads (starts %02x %02x %02x %02x, version %lu; 2 and 3 are read)",
                   number, (unsigned char)g_w.h.magic[0], (unsigned char)g_w.h.magic[1], (unsigned char)g_w.h.magic[2],
@@ -1297,6 +1297,20 @@ static const uint8_t *g_shrub_alpha;
 /* Shrubs the game drew that the camera grid's words (0) or the draw distance (1) would have left
  * out: what boot99 left out. */
 volatile uint32_t g_shrub_disagree[2];
+/* The level's shrubs as the game keeps them (openrac_gs_world's shrub_static), from which
+ * ShrubProc's fades and billboards are worked out each frame from this renderer's own view, or
+ * NULL. */
+static const openrac_gs_shrub_static *g_shrub_static;
+/* A shrub's billboard this frame: the sprite's matrix (column-major), its mesh and its alpha. */
+struct Billboard {
+    float m[16];
+    uint32_t mesh, alpha;
+};
+static struct Billboard *g_bb;
+static uint32_t g_bb_count, g_bb_cap;
+/* Each frame, summed for the log: shrubs past their draw distance, meshes drawn fading, meshes
+ * drawn whole, billboards drawn (alone or crossing over), billboards that found no mesh. */
+static uint32_t g_shrub_fades[5];
 /* From a debugger: 1 leaves out the draw-distance test (g_no_reach) or the camera grid's words
  * (g_no_occl) for every directly drawn instance; g_reach_cut[kind] counts those the draw distance
  * left out a frame. */
@@ -1433,11 +1447,15 @@ static uint32_t g_draws; /* draw calls this frame */
 /* The moby being drawn's fade (0x80 whole): below, its alpha scaled in texture stage 1 by the
  * texture factor's and blended, its alpha test's reference scaled with it. */
 static uint32_t g_fade = 0x80, g_fade_set = 0x80;
+/* The texture factor holds a fade's alpha: a recorded buffer, which multiplies by it in stage 1
+ * if that is still on, needs it whole again first (fade_unset). */
+static int g_tf_faded;
 static void fade_state(void) {
     if (g_fade == g_fade_set)
         return;
     if (g_fade < 0x80) {
         D3DDevice_SetRenderState(D3DRS_TEXTUREFACTOR, (DWORD)(((g_fade * 255u) / 0x80u) << 24) | 0x00FFFFFFu);
+        g_tf_faded = 1;
         D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
         D3DDevice_SetTextureStageState(1, D3DTSS_COLORARG1, D3DTA_CURRENT);
         D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_MODULATE);
@@ -1450,7 +1468,24 @@ static void fade_state(void) {
     g_fade_set = g_fade;
 }
 
+/* Before a recorded buffer runs: the texture factor whole (the buffers do not set it, and a
+ * fade's stage 1, still on, would fade them). */
+static void fade_unset(void) {
+    g_fade = 0x80;
+    if (g_tf_faded) {
+        D3DDevice_SetRenderState(D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu);
+        g_tf_faded = 0;
+        g_fade_set = 0x7FFFFFFFu;
+    }
+}
+
 static int g_fog_on; /* the frame fogs the world (not the sky, not the 2D picture) */
+/* The fog's line in the shader (c10), and the sky's: F 1, no fog. Fog stays switched on for the
+ * whole world, the sky kept out by its constants: FOGENABLE is among the states Direct3D sends
+ * only with a draw, so switched on after the sky's draws it did not reach the chip before the
+ * level's recorded buffers ran, and most of the level went unfogged (boot102). */
+static float g_fog_k[4] = {0.0f, 1.0f, 1.0f, 1.0f};
+static const float g_fog_none[4] = {0.0f, 1.0f, 1.0f, 1.0f};
 
 static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
@@ -1828,6 +1863,9 @@ static void record_start(void) {
     }
     D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
     D3DDevice_SetVertexShader(g_shader_own);
+    /* The texture factor was set whole above, behind fade_state's back. */
+    g_tf_faded = 0;
+    g_fade_set = 0x7FFFFFFFu;
     D3DDevice_SetStreamSource(0, NULL, 0);
     D3DDevice_SetStreamSource(1, NULL, 0);
     D3DDevice_SetTexture(0, NULL);
@@ -2943,6 +2981,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         D3DVSD_END()};
     D3DMATRIX view, proj, world;
     DWORD depth_clip_was = 0;
+    int fog_sky = 0; /* c10 holds the sky's no-fog line */
     D3DVIEWPORT8 vp = {0, 0, 640, 480, 0.0f, 1.0f};
     /* The near plane half a unit out: what comes nearer (a ledge the camera brushes past) is cut
      * away, not drawn across the whole screen. */
@@ -3031,6 +3070,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     g_shrubs_hidden = 0;
     /* The game's verdict on each shrub, when it is for this level's shrubs. */
     g_shrub_alpha = (c->shrub_count != 0 && c->shrub_count == g_w.shrub_total) ? c->shrub_alpha : NULL;
+    g_shrub_static = (g_shrub_alpha && c->shrub_static && c->shrub_static_count == g_w.shrub_total) ? c->shrub_static : NULL;
+    g_bb_count = 0;
     /* The chip does not clip a triangle at the near plane: one with a corner behind the camera
      * is drawn smeared across the screen (long streaks from buildings near the camera). Such
      * triangles are dropped instead (D3DDCC_CULLPRIMITIVE: any corner outside the depth range),
@@ -3063,10 +3104,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
          * PS2 draws far ties into the fog; without it, a tie past its draw distance (Veldin's
          * plants by the crates) went out at full colour (boot101). */
         {
-            float fog[4] = {0.0f, 1.0f, 1.0f, 1.0f};
+            float *fog = g_fog_k;
             const float span = c->fog_far - c->fog_near;
             g_fog_on = shaders && span > 1.0f && c->fog_far_f < 255.0f && c->fog_far_f >= 0.0f
                        && c->fog_near_f >= 0.0f && c->fog_near_f <= 255.0f;
+            fog[0] = 0.0f;
+            fog[1] = fog[2] = fog[3] = 1.0f;
             if (g_fog_on) {
                 const float slope = (c->fog_far_f - c->fog_near_f) / span; /* F per raw unit */
                 fog[0] = slope * 1024.0f / 255.0f;                         /* per game unit */
@@ -3118,7 +3161,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             D3DDevice_SetRenderState(D3DRS_ZFUNC, zf);
         }
         D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
-        D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on && !sky);
+        if (shaders && sky != fog_sky) {
+            D3DDevice_SetVertexShaderConstant(10, sky ? g_fog_none : g_fog_k, 1);
+            fog_sky = sky;
+        }
         if (shaders) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
              * sky at mid depth however far its shells are. */
@@ -3196,7 +3242,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
     PART(0);
-    D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+    if (shaders && fog_sky)
+        D3DDevice_SetVertexShaderConstant(10, g_fog_k, 1);
     if (shaders)
         D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -3249,6 +3296,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 const uint32_t ii = g_w.word_list[v];
                 const XlvInstance *in;
                 int own_colours;
+                uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */
                 if (g_w.wcull) {
                     const struct WordCull *w = &g_w.wcull[v];
                     float d[3], z, x, y;
@@ -3295,6 +3343,81 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                         continue;
                     }
                     in = &g_w.instances[ii];
+                    /* ShrubProc's fades (game/rac1/shrub_proc.cpp's judge and fade), from this
+                     * view's depth: past its draw distance a shrub is gone; its mesh fades out over
+                     * the last 8 units (16 alpha a unit); a class with a billboard draws its mesh
+                     * whole nearer than F, crosses over to the billboard from F to F + 8, then
+                     * draws the billboard alone, fading at half the rate towards the draw
+                     * distance. Across the guard band the mesh is drawn whole. boot99-102 drew
+                     * every mesh whole and no billboards. */
+                    if (game_decides && g_shrub_static) {
+                        const openrac_gs_shrub_static *ss = &g_shrub_static[g_w.shrub_of[ii]];
+                        const float dd = ss->draw_distance;
+                        if (z > dd) {
+                            ++g_shrub_fades[0];
+                            skip_note(ii, 4);
+                            continue;
+                        }
+                        if (!leaves_guard(w->centre, w->radius)) {
+                            const float far_fade = (dd - z) * 16.0f;
+                            float mesh = far_fade, bb = -1.0f;
+                            const uint32_t bbm = (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
+                            const int sprite = bbm != 0 && bbm - 1 < g_w.h.meshes.count;
+                            /* A level file with no sprite for it (before version 5): the mesh's
+                             * own fade, as a class with no billboard. */
+                            if (ss->billboard && !sprite)
+                                ++g_shrub_fades[4];
+                            if (ss->billboard && sprite) {
+                                const float f = (float)ss->fade, zz = z > 0.0f ? z : 0.0f;
+                                bb = 128.0f;
+                                if (ss->fade != 0) {
+                                    if (zz < f) {
+                                        mesh = 128.0f;
+                                        bb = -1.0f;
+                                    } else {
+                                        mesh = 128.0f - (zz - f) * 16.0f;
+                                        bb = (zz - f) * 16.0f;
+                                    }
+                                }
+                                if (bb >= 128.0f) {
+                                    mesh = 0.0f;
+                                    bb = far_fade * 0.5f;
+                                }
+                            }
+                            mesh_alpha = mesh >= 128.0f ? 0x80u : mesh <= 0.0f ? 0u : (uint32_t)mesh;
+                            if (bb >= 1.0f) {
+                                {
+                                    if (g_bb_count == g_bb_cap) {
+                                        const uint32_t cap = g_bb_cap ? g_bb_cap * 2 : 256;
+                                        struct Billboard *grown = (struct Billboard *)realloc(g_bb, cap * sizeof *g_bb);
+                                        if (grown) {
+                                            g_bb = grown;
+                                            g_bb_cap = cap;
+                                        }
+                                    }
+                                    if (g_bb_count < g_bb_cap) {
+                                        /* billboard_matrix: turned about Z towards the eye (the
+                                         * direction normalised in 3D, its x and y kept). */
+                                        struct Billboard *b = &g_bb[g_bb_count++];
+                                        const float rx = ss->x - c->eye[0], ry = ss->y - c->eye[1], rz = ss->z - c->eye[2];
+                                        const float l2 = rx * rx + ry * ry + rz * rz;
+                                        const float q = l2 > 1e-12f ? 1.0f / sqrtf(l2) : 0.0f;
+                                        const float dx = rx * q, dy = ry * q;
+                                        b->m[0] = dx; b->m[1] = dy; b->m[2] = 0.0f; b->m[3] = 0.0f;
+                                        b->m[4] = ss->width * dy; b->m[5] = -ss->width * dx; b->m[6] = 0.0f; b->m[7] = 0.0f;
+                                        b->m[8] = 0.0f; b->m[9] = 0.0f; b->m[10] = ss->height; b->m[11] = 0.0f;
+                                        b->m[12] = ss->x; b->m[13] = ss->y; b->m[14] = ss->z + ss->offset; b->m[15] = 1.0f;
+                                        b->mesh = bbm - 1;
+                                        b->alpha = bb >= 128.0f ? 0x80u : (uint32_t)bb;
+                                        ++g_shrub_fades[3];
+                                    }
+                                }
+                            }
+                            if (mesh_alpha == 0)
+                                continue;
+                        }
+                        ++g_shrub_fades[mesh_alpha < 0x80 ? 1 : 2];
+                    }
                 } else {
                     in = &g_w.instances[ii];
                     if ((in->kind == 2) != phase)
@@ -3329,7 +3452,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 ++g_word_why[5];
                 drawn_note(ii, in->kind);
                 /* Its own command buffer, when it has one and stays inside the guard frustum. */
-                run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu
+                run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80
                       && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
                 if (!run && g_debug == 0)
                     ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
@@ -3350,6 +3473,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 if (run) {
                     if (g_w.inst_own[ii])
                         shader_matrix(in->matrix, NULL);
+                    fade_unset();
                     D3DDevice_RunPushBuffer(g_w.inst_pb[ii], NULL);
                     ran = 1;
                     ++words_run;
@@ -3357,6 +3481,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     continue;
                 }
                 shader_matrix(in->matrix, NULL);
+                g_fade = mesh_alpha;
                 if (leaves_guard(in->centre, in->radius)) {
                     /* Its dropped triangles are kept for the clipping after the pass. */
                     const uint32_t from = g_drop_count;
@@ -3382,6 +3507,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 } else {
                     draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
                 }
+                g_fade = 0x80;
                 ++words_drawn;
             }
             if (ran) {
@@ -3392,6 +3518,20 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 ran = 0;
             }
             current_decl = -1;
+
+            /* The shrubs' billboards (the far shrubs' sprites), blended like the shrubs, each at
+             * its alpha, their own colours. */
+            if (phase && g_bb_count && shaders) {
+                uint32_t b;
+                D3DDevice_SetVertexShader(g_shader_own);
+                for (b = 0; b < g_bb_count; ++b) {
+                    shader_matrix(g_bb[b].m, NULL);
+                    g_fade = g_bb[b].alpha;
+                    draw_mesh(&g_w.meshes[g_bb[b].mesh], ~0u, 0);
+                }
+                g_fade = 0x80;
+                g_bb_count = 0;
+            }
 
             /* The triangles the shader dropped, clipped: of the instances drawn above that reach
              * past the guard frustum, as draw_mesh_guarded found them. */
@@ -3552,6 +3692,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)(g_run_miss[0] / frames), (unsigned long)(g_run_miss[1] / frames));
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        _snprintf(line, sizeof line,
+                  "world: shrubs a frame as the game fades them: %lu past their draw distance, %lu meshes fading, %lu whole, %lu billboards (%lu with no sprite in the level file)%s",
+                  (unsigned long)(g_shrub_fades[0] / frames), (unsigned long)(g_shrub_fades[1] / frames),
+                  (unsigned long)(g_shrub_fades[2] / frames), (unsigned long)(g_shrub_fades[3] / frames),
+                  (unsigned long)(g_shrub_fades[4] / frames), g_shrub_static ? "" : "; the game's shrub data not here");
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        memset(g_shrub_fades, 0, sizeof g_shrub_fades);
         g_run_miss[0] = g_run_miss[1] = 0;
         g_pose_cycles = g_posedraw_cycles = 0;
         g_clip_rough = g_clip_exact = 0;

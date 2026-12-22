@@ -64,7 +64,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
-VERSION = 4
+VERSION = 5
 ALWAYS = 0x7F80  # the visibility word every mask sets (scene/pvs.h's kAlways)
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
@@ -248,7 +248,7 @@ class Writer:
                 self.mesh_files[rel] = self.add_mesh(glb, merged)
         return self.mesh_files[rel]
 
-    def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None, occlusion=ALWAYS):
+    def instance(self, mesh, kind, matrix, draw_distance=0.0, colours=None, occlusion=ALWAYS, billboard=None):
         m = np.array(matrix, np.float32).reshape(4, 4).T  # column-major to a row-major array
         _, _, cx, cy, cz, r = self.meshes[mesh]
         world = m @ np.array([cx, cy, cz, 1.0], np.float32)
@@ -258,7 +258,8 @@ class Writer:
             first = self.colour_count
             self.colours.append(colours)
             self.colour_count += len(colours)
-        self.instances.append((mesh, KINDS[kind], list(np.array(matrix, np.float32)), *world[:3].tolist(), r * scale, draw_distance, first))
+        kind_word = KINDS[kind] | ((billboard + 1) << 8 if billboard is not None else 0)
+        self.instances.append((mesh, kind_word, list(np.array(matrix, np.float32)), *world[:3].tolist(), r * scale, draw_distance, first))
         self.occlusion.append(int(occlusion) & 0xFFFF)
 
     def write(self, out, level, background):
@@ -346,7 +347,7 @@ class Writer:
             struct.pack_into("<IIIIhBB", buf, s_off + 20 * k, *s[:4], s[4], s[5], 0)
         for k, n in enumerate(self.instances):
             mesh, kind, matrix, cx, cy, cz, r, dd, first = n
-            struct.pack_into("<IB3x16f4ffI", buf, n_off + 96 * k, mesh, kind, *matrix, cx, cy, cz, r, dd, first)
+            struct.pack_into("<II16f4ffI", buf, n_off + 96 * k, mesh, kind, *matrix, cx, cy, cz, r, dd, first)
         buf[c_off : c_off + len(colours)] = colours
         for k, (cls, mesh, scale, first_skin) in enumerate(self.moby_classes):
             struct.pack_into("<IIfI", buf, k_off + 16 * k, cls, mesh, scale, first_skin)
@@ -426,8 +427,11 @@ def convert(level_dir, out_dir):
                 continue
             mesh, slots = w.class_mesh(cls["mesh"])
             colours = palette_colours(slots, inst["colours"]) if inst.get("colours") else None
+            billboard = None
+            if kind == "shrub" and (cls.get("billboard") or {}).get("mesh"):
+                billboard, _ = w.class_mesh(cls["billboard"]["mesh"])
             w.instance(mesh, kind, inst["matrix"], float(inst.get("draw_distance", 0) or 0), colours,
-                       occlusion=tie_word(inst) if kind == "tie" else ALWAYS)
+                       occlusion=tie_word(inst) if kind == "tie" else ALWAYS, billboard=billboard)
 
     # The moby classes: their meshes in the bind pose, drawn where the running game puts them.
     for cls, info in sorted(manifest["classes"].get("moby", {}).items(), key=lambda kv: int(kv[0])):

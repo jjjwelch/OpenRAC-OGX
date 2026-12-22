@@ -50,4 +50,25 @@ void shrub_hidden_flags(
     std::vector<std::uint8_t>& out
 );
 
+// What stays the same of each shrub through a level, for a renderer that works ShrubProc's fades
+// out itself (the Xbox's, xbox/platform/world_d3d.c): its draw distance as ShrubProc takes it
+// (min with the cap; 0 hidden), its class's billboard fade distance F (trunc & 0xFF; 0 the
+// billboard alone) and whether the class has a billboard, and the billboard's place and size in
+// game units (billboard_matrix's: the sprite's foot, its width and height and its foot's height
+// above the instance's origin).
+struct ShrubStatic {
+    float draw_distance = 0.0f;
+    float x = 0.0f, y = 0.0f, z = 0.0f;
+    float width = 0.0f, height = 0.0f, offset = 0.0f;
+    std::uint8_t fade = 0;
+    std::uint8_t billboard = 0;
+};
+
+// One entry per shrub instance, in the game's order; empty when the shrub globals or
+// `class_table` are not usable.
+void shrub_statics(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table,
+    std::vector<ShrubStatic>& out
+);
+
 }  // namespace openrac::game::rac1

@@ -58,6 +58,14 @@ typedef struct openrac_gs_moby {
     uint32_t address;  /* its record in the game's memory (the same from frame to frame) */
     uint32_t fade;     /* its distance fade times its alpha, 0x80 whole (MobyProc's), 0 not drawn */
 } openrac_gs_moby;
+/* What stays the same of a shrub through a level (game/rac1/shrub_proc.h's ShrubStatic): its
+ * draw distance (0 hidden), billboard fade distance F and whether its class has a billboard, the
+ * billboard's foot (game units) and its width, height and foot height. */
+typedef struct openrac_gs_shrub_static {
+    float draw_distance, x, y, z, width, height, offset;
+    uint8_t fade, billboard, pad[2];
+} openrac_gs_shrub_static;
+
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
     float eye[3], forward[3], left[3], up[3];
@@ -78,6 +86,11 @@ typedef struct openrac_gs_world {
      * shrub_count 0: not known (every shrub is drawn as the level file has it). */
     uint32_t shrub_count;
     uint8_t shrub_alpha[OPENRAC_GS_SHRUBS];
+    /* The level's shrubs as ShrubStatic has them, written once a level by the game thread and
+     * only read after: shrub_static_count entries (0: not known), in the same order. The render
+     * thread works ShrubProc's fades and billboards out from them and its own view. */
+    const openrac_gs_shrub_static *shrub_static;
+    uint32_t shrub_static_count;
     /* The game's fog (UpdateFog, the view context's +0x218): its colour (0x00RRGGBB), the depths
      * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
     uint32_t fog_colour;

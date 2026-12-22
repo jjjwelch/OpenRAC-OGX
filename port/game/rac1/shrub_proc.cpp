@@ -542,4 +542,65 @@ void shrub_hidden_flags(
     }
 }
 
+void shrub_statics(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, std::uint32_t class_table,
+    std::vector<ShrubStatic>& out
+) {
+    out.clear();
+    const s32 classes = at<s32>(ram, a.moby_end + kClassCount);
+    const s32 count = at<s32>(ram, a.moby_end + kClassCount + 4);
+    const std::uint32_t matrices = at<std::uint32_t>(ram, a.moby_end + kMatrices);
+
+    // No class table, or shrub globals not set up: nothing known.
+    if (class_table == 0 || classes <= 0 || classes > 0x100 || count <= 0 || count > 0x10000) {
+        return;
+    }
+
+    out.assign(static_cast<std::size_t>(count), ShrubStatic{});
+    const s32 cap = at<s32>(ram, a.moby_end + kDrawCap);
+
+    // Each class's instances, by their indices.
+    for (s32 c = 0; c < classes; ++c) {
+        const auto cls = at<std::uint32_t>(ram, class_table + 4 * static_cast<std::uint32_t>(c));
+        const bool left_out = (at<std::uint16_t>(ram, cls + 0x14) & 1) != 0;
+        const std::uint16_t instances = at<std::uint16_t>(ram, cls + 0x16);
+        const auto first = at<std::uint32_t>(ram, cls + 0x18);
+        const auto record = at<std::uint32_t>(ram, cls + 0x1C);
+
+        // One instance record (0x20 bytes) at a time.
+        for (std::uint32_t n = 0; n < instances; ++n) {
+            const std::uint32_t inst = first + 0x20 * n;
+            const auto index = at<std::uint16_t>(ram, inst + 0x18);
+
+            // An index past the instance count has no entry.
+            if (index >= out.size()) {
+                continue;
+            }
+
+            ShrubStatic& s = out[index];
+            const s32 d = left_out ? 0 : std::min(at<s32>(ram, inst + 0x10), cap);
+            float df = 0.0f;
+            std::memcpy(&df, &d, sizeof df);
+            s.draw_distance = d > 0 ? df : 0.0f;
+            s.fade = at<std::uint8_t>(ram, inst + 0x17);
+            s.billboard = record != 0 ? 1 : 0;
+
+            // The billboard's foot and size (billboard_matrix's, in the host's floats).
+            const std::uint32_t block = matrices + 0x40u * index;
+            const u32 lengths = at<u32>(ram, block + 0x2C);
+            const float across = static_cast<float>(static_cast<s32>(lengths & 0xFFFF)) / 4096.0f;
+            const float up = static_cast<float>(static_cast<s32>(lengths >> 16)) / 4096.0f;
+            const float scale = at<float>(ram, block + 0x3C);
+            s.x = at<float>(ram, block + 0x30);
+            s.y = at<float>(ram, block + 0x34);
+            s.z = at<float>(ram, block + 0x38);
+            if (record != 0) {
+                s.width = at<float>(ram, record + 4) * across * scale / 1024.0f;
+                s.height = at<float>(ram, record + 8) * up * scale / 1024.0f;
+                s.offset = at<float>(ram, record + 12) * up * scale / 1024.0f;
+            }
+        }
+    }
+}
+
 }  // namespace openrac::game::rac1

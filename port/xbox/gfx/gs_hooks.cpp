@@ -322,6 +322,8 @@ extern "C" void openrac_gsview_frame(
     g_world.valid = 0;
     g_world.moby_count = 0;
     g_world.shrub_count = 0;
+    g_world.shrub_static = nullptr;
+    g_world.shrub_static_count = 0;
     }
     if (!behind && g_world.level >= 0 && s.frame.world_at >= 0) {
         static std::vector<MobyDraw> mobys;
@@ -410,6 +412,34 @@ extern "C" void openrac_gsview_frame(
                 g_shrubs_held += n;
                 ++g_shrub_frames;
             }
+            // Once a level: what ShrubProc's fades and billboards are worked out from (the render
+            // thread's own view and these). Two buffers, so the one a frame in flight reads is
+            // never the one being filled.
+            static std::vector<openrac::game::rac1::ShrubStatic> statics;
+            static std::vector<openrac_gs_shrub_static> posted[2];
+            static int posted_level = -1000, posted_slot = 0;
+            static std::size_t posted_count = 0;
+            if (n != 0 && (posted_level != g_world.level || posted_count != n)) {
+                openrac::game::rac1::shrub_statics(
+                    std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level),
+                    openrac::game::rac1::shrub_class_table(false, g_world.level), statics
+                );
+                if (statics.size() == n) {
+                    posted_slot ^= 1;
+                    auto& out = posted[posted_slot];
+                    out.resize(n);
+                    for (std::size_t i = 0; i < n; ++i) {
+                        const auto& in = statics[i];
+                        out[i] = openrac_gs_shrub_static{in.draw_distance, in.x, in.y, in.z, in.width, in.height,
+                                                         in.offset, in.fade, in.billboard, {0, 0}};
+                    }
+                    posted_level = g_world.level;
+                    posted_count = n;
+                }
+            }
+            const bool posted_ok = posted_level == g_world.level && posted_count == n && n <= OPENRAC_GS_SHRUBS;
+            g_world.shrub_static = posted_ok ? posted[posted_slot].data() : nullptr;
+            g_world.shrub_static_count = posted_ok ? static_cast<std::uint32_t>(n) : 0;
             g_spent_shrubs += cycles() - s0;
         }
         for (int i = 0; i < 3; ++i) {
