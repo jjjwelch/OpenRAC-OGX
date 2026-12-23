@@ -9,9 +9,11 @@
 // Every 600 frames a line of the frame's figures goes to the log.
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <span>
+#include <thread>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -595,7 +597,30 @@ extern "C" void openrac_gsview_frame(
     static bool played;
     // The picture has not taken the last frame yet (it is behind): reading the world, posing and
     // handing a new frame over would only replace that one. The time goes to the picture instead.
-    const bool behind = openrac_xbox_gs_waiting() != 0;
+    bool behind = openrac_xbox_gs_waiting() != 0;
+    // The drawing thread is below the game's: where the game alone takes the whole processor (a
+    // crowd of enemies: 19 ms of each 17 ms tick) it got a fifteenth of it, and the screen moved
+    // once a second (boot106). A frame that has waited 80 ms is given up to 40 ms: the game runs
+    // slower for it, as the PS2's does, and the picture keeps coming.
+    {
+        static std::chrono::steady_clock::time_point since;
+        static bool waiting = false;
+        const auto now = std::chrono::steady_clock::now();
+        if (!behind) {
+            waiting = false;
+        } else if (!waiting) {
+            waiting = true;
+            since = now;
+        } else if (now - since > std::chrono::milliseconds(80)) {
+            while (behind && std::chrono::steady_clock::now() - now < std::chrono::milliseconds(40)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                behind = openrac_xbox_gs_waiting() != 0;
+            }
+            if (!behind) {
+                waiting = false;
+            }
+        }
+    }
     g_world.level = openrac_game_loaded_overlay();
     if (g_world.level >= 0) {
         played = true;
