@@ -385,7 +385,8 @@ struct Translator::Impl {
         for (std::size_t i = 0; i < ids.size(); ++i) {
             CachedTexture& c = store[ids[i]];
             if (c.made_at != 0 && c.hash == h && c.tex.width == w && c.tex.height == hgt
-                && c.tex.rgba == texels) {
+                && (c.tex.rgba.empty() || c.tex.rgba == texels)) {  // let go once sent: the hash's word
+
                 // Current again.
                 const std::uint32_t id = ids[i];
                 ids.erase(ids.begin() + static_cast<std::ptrdiff_t>(i));
@@ -1875,6 +1876,13 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
 const Texture* Translator::texture(std::uint32_t id) const {
     auto it = m->store.find(id);
     return it == m->store.end() ? nullptr : &it->second.tex;
+}
+
+void Translator::forget_texels(std::uint32_t id) {
+    auto it = m->store.find(id);
+    if (it != m->store.end()) {
+        std::vector<std::uint32_t>().swap(it->second.tex.rgba);
+    }
 }
 
 std::string Translator::texture_key(std::uint32_t id) const {

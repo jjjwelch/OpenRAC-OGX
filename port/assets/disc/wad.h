@@ -48,7 +48,8 @@ std::vector<u8> wad_decompress(ByteView bytes);
 
 // wad_decompress straight into the `capacity` bytes at `out`, with no buffer of its own; returns
 // the output's size. Throws AssetError on a damaged stream or an output that does not fit, which
-// may leave `out` partly written. `out` must not overlap the stream.
+// may leave `out` partly written. `out` may overlap the stream only from at or before its start (a
+// level decompressed over itself): what the output would run over is set aside before it does.
 std::size_t wad_decompress_into(ByteView bytes, u8* out, std::size_t capacity);
 
 // What wad_decompress_as_game gives.

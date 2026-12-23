@@ -30,10 +30,11 @@ extern "C" uint32_t openrac_lib_wad_decompress(
     try {
         const ByteView stream(src, disc::wad_compressed_size(header));
 
-        // Output that cannot reach the stream is written straight to the game's buffer: no copy
-        // of a level's data (up to some 20 MB) on the side, which a console with 64 or 128 MB
-        // has no room for. A stream decompressed over itself goes the careful way below.
-        if (dst + capacity <= src || src + stream.size() <= dst) {
+        // The output is written straight to the game's buffer: no copy of a level's data (up to
+        // some 20 MB) on the side, which a console with 64 or 128 MB has no room for. A stream
+        // ahead of it in the same memory (a level decompressed over itself) is read before it is
+        // written over; one the output starts inside of goes the careful way below.
+        if (dst <= src || src + stream.size() <= dst) {
             return static_cast<uint32_t>(disc::wad_decompress_into(stream, dst, capacity));
         }
 

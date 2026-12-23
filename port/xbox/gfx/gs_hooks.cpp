@@ -281,6 +281,7 @@ void hand_over(State& s, bool submit) {
         if (it == s.sent.end() || it->second != t->version) {
             openrac_xbox_gs_upload(id, t->width, t->height, t->rgba.data());
             s.sent[id] = t->version;
+            s.translator.forget_texels(id);  // the picture has its own copy: 256 KB each for a font
         }
     }
     g_draws.resize(s.frame.draws.size());

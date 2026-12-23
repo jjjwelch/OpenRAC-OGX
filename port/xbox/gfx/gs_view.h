@@ -167,6 +167,8 @@ public:
     // A texture a draw names, or null.
     const Texture* texture(std::uint32_t id) const;
     // What decides a texture's texels (TEX0's bits and TEXA's, as text), for traces.
+    // Lets the texels of `id` go once they are sent: its hash still finds it again.
+    void forget_texels(std::uint32_t id);
     std::string texture_key(std::uint32_t id) const;
 
     // How many textures are cached.

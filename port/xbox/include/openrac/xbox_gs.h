@@ -142,6 +142,11 @@ void openrac_xbox_own_frame(void);
 int openrac_xbox_world_skinned(int level, int32_t class_id);
 /* Render thread: lets the loaded level go (frames have stopped drawing a world for a while). */
 void openrac_xbox_world_idle(void);
+/* Render thread: lets the loaded level go. */
+void openrac_xbox_world_release(void);
+/* The game thread, before it loads another level: has the render thread let the drawn one go, and
+ * waits for it. */
+void openrac_xbox_gs_release_world(void);
 /* Switches the world between its recorded cells and drawing each instance directly. */
 void openrac_xbox_world_toggle(void);
 

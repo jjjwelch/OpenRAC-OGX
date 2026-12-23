@@ -84,7 +84,10 @@ static struct {
     XlvHeader h;
     D3DTexture **textures; /* per texture, NULL when it failed */
     uint8_t *tex_flags;
-    void *vertex_mem, *colour_mem;
+    uint8_t **sub_v;                /* per submesh: its vertices (24 bytes each), where the chip reads them */
+    uint8_t **inst_c;               /* per instance: its colours (4 bytes a vertex), or NULL */
+    void **chunks;                  /* the blocks both are in (chunks_load) */
+    uint32_t chunk_count;
     uint16_t *indices;
     XlvMesh *meshes;
     XlvSubmesh *submeshes;
@@ -367,10 +370,11 @@ static void unload(void) {
     }
     free(g_w.textures);
     free(g_w.tex_flags);
-    if (g_w.vertex_mem)
-        XPhysicalFree(g_w.vertex_mem);
-    if (g_w.colour_mem)
-        XPhysicalFree(g_w.colour_mem);
+    for (i = 0; i < g_w.chunk_count; ++i)
+        XPhysicalFree(g_w.chunks[i]);
+    free(g_w.chunks);
+    free(g_w.sub_v);
+    free(g_w.inst_c);
     free(g_w.indices);
     free(g_w.meshes);
     free(g_w.submeshes);
@@ -450,6 +454,21 @@ void openrac_xbox_world_idle(void) {
     g_w.failed = 0;
 }
 
+/* Lets the loaded level go: the game is loading another. Render thread only. */
+void openrac_xbox_world_release(void) {
+    MEMORYSTATUS before, after;
+    const int number = g_w.number;
+    if (number < 0)
+        return;
+    GlobalMemoryStatus(&before);
+    unload();
+    g_w.failed = 0;
+    GlobalMemoryStatus(&after);
+    log_line("world: level %d let go for the next, memory free %d KB before, %d KB after", number,
+             (int)(before.dwAvailPhys / 1024), (int)(after.dwAvailPhys / 1024));
+}
+
+static uint32_t free_memory(void);
 static int read_at(HANDLE f, uint32_t offset, void *to, uint32_t bytes) {
     DWORD got = 0;
     if (SetFilePointer(f, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
@@ -483,7 +502,7 @@ static void pvs_update(const float *eye);
 
 static float dot3(const float *a, const float *b);
 
-static void quantise(const uint8_t *vertices) {
+static void quantise(void) {
     uint32_t m, s, v, ngroups = 0;
     /* The groups: per submesh, a sphere round each GROUP triangles (centre of their box, and
      * the furthest corner), so the clipping skips most of a big mesh at once. */
@@ -496,6 +515,7 @@ static void quantise(const uint8_t *vertices) {
         for (s = 0; s < g_w.h.submeshes.count; ++s) {
             const XlvSubmesh *sub = &g_w.submeshes[s];
             const uint16_t *idx = g_w.indices + sub->first_index;
+            const uint8_t *vertices = g_w.sub_v[s];
             uint32_t t;
             g_w.sub_groups[s] = at;
             for (t = 0; t + 2 < sub->indices; t += 3 * GROUP, ++at) {
@@ -504,7 +524,7 @@ static void quantise(const uint8_t *vertices) {
                 uint32_t k;
                 int j;
                 for (k = t; k < end; ++k) {
-                    const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + idx[k]) * 24);
+                    const float *p = (const float *)(vertices + (size_t)idx[k] * 24);
                     for (j = 0; j < 3; ++j) {
                         if (p[j] < lo[j]) lo[j] = p[j];
                         if (p[j] > hi[j]) hi[j] = p[j];
@@ -513,7 +533,7 @@ static void quantise(const uint8_t *vertices) {
                 for (j = 0; j < 3; ++j)
                     g[j] = (lo[j] + hi[j]) * 0.5f;
                 for (k = t; k < end; ++k) {
-                    const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + idx[k]) * 24);
+                    const float *p = (const float *)(vertices + (size_t)idx[k] * 24);
                     const float d[3] = {p[0] - g[0], p[1] - g[1], p[2] - g[2]};
                     const float dd = dot3(d, d);
                     if (dd > r2) r2 = dd;
@@ -533,8 +553,9 @@ static void quantise(const uint8_t *vertices) {
         int k;
         for (s = 0; s < mesh->submeshes; ++s) {
             const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+            const uint8_t *vertices = g_w.sub_v[mesh->first_submesh + s];
             for (v = 0; v < sub->vertices; ++v) {
-                const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + v) * 24);
+                const float *p = (const float *)(vertices + (size_t)v * 24);
                 for (k = 0; k < 3; ++k) {
                     if (p[k] < lo[k]) lo[k] = p[k];
                     if (p[k] > hi[k]) hi[k] = p[k];
@@ -549,8 +570,9 @@ static void quantise(const uint8_t *vertices) {
         box[3] = (half > 1e-6f ? half : 1e-6f) / 32000.0f;
         for (s = 0; s < mesh->submeshes; ++s) {
             const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
+            const uint8_t *vertices = g_w.sub_v[mesh->first_submesh + s];
             for (v = 0; v < sub->vertices; ++v) {
-                const float *p = (const float *)(vertices + (size_t)(sub->first_vertex + v) * 24);
+                const float *p = (const float *)(vertices + (size_t)v * 24);
                 float *q = g_w.cpos + (size_t)(sub->first_vertex + v) * 3;
                 for (k = 0; k < 3; ++k)
                     q[k] = p[k];
@@ -837,7 +859,7 @@ static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out
 
 /* The sky's instances cut finer (sky_tessellate), from the vertices in cached memory. An instance
  * that does not fit keeps the old way (drawn whole, its dropped triangles clipped). */
-static void sky_build(const uint8_t *staged) {
+static void sky_build(void) {
     uint32_t i, s, pieces = 0, bytes = 0, at, tris_in = 0, tris_out = 0;
     SkyBuild *built;
     g_w.sky_first = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
@@ -862,7 +884,7 @@ static void sky_build(const uint8_t *staged) {
         const XlvInstance *in = &g_w.instances[i];
         const XlvMesh *mesh;
         float rows[12];
-        uint32_t first = g_w.sky_count, colour_at = in->first_colour;
+        uint32_t first = g_w.sky_count, colour_at = 0; /* of the instance's colours */
         int r, k, ok = 1;
         if (in->kind != 3 || in->mesh >= g_w.h.meshes.count)
             continue;
@@ -874,14 +896,14 @@ static void sky_build(const uint8_t *staged) {
             const uint32_t si = mesh->first_submesh + s;
             const XlvSubmesh *sub = &g_w.submeshes[si];
             const uint32_t *colours = NULL;
-            if (in->first_colour != 0xFFFFFFFFu) {
-                if (colour_at + sub->vertices <= g_w.h.colours.count)
-                    colours = (const uint32_t *)g_w.colour_mem + colour_at;
+            if (g_w.inst_c[i]) {
+                if (in->first_colour + colour_at + sub->vertices <= g_w.h.colours.count)
+                    colours = (const uint32_t *)g_w.inst_c[i] + colour_at;
                 colour_at += sub->vertices;
             }
             ok = sub->first_vertex + sub->vertices <= g_w.h.vertices.count
                  && sub->first_index + sub->indices <= g_w.h.indices.count
-                 && sky_tessellate(staged + (size_t)sub->first_vertex * 24, sub->vertices,
+                 && sky_tessellate(g_w.sub_v[si], sub->vertices,
                                    g_w.indices + sub->first_index, sub->indices, colours, rows,
                                    &built[g_w.sky_count]);
             if (ok) {
@@ -932,12 +954,82 @@ static void sky_build(const uint8_t *staged) {
     log_line("world: the sky's %d triangles cut into %d (%d KB)", (int)tris_in, (int)tris_out, (int)(bytes / 1024));
 }
 
+/* The vertices and the instances' colours, in blocks of this size, a submesh's or an instance's
+ * whole in one (at most 140 KB in the disc's levels): memory the chip reads must be in one piece,
+ * and Novalis's 5 MB of colours found none with 17 MB free. */
+#define CHUNK (256u * 1024u)
+
+/* The next items of the file from `offset`, in the order they come, given places in new blocks and
+ * read. `bytes` of item k: size_of(k), 0 for one with none (its place NULL). */
+static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].vertices * 24; }
+static uint32_t colours_of(uint32_t k) {
+    const XlvInstance *in = &g_w.instances[k];
+    uint32_t s, n = 0;
+    if (in->first_colour == 0xFFFFFFFFu || in->mesh >= g_w.h.meshes.count)
+        return 0;
+    for (s = 0; s < g_w.meshes[in->mesh].submeshes; ++s)
+        n += g_w.submeshes[g_w.meshes[in->mesh].first_submesh + s].vertices;
+    return n * 4;
+}
+static uint32_t vertices_at(uint32_t k) { return g_w.submeshes[k].first_vertex * 24; }
+static uint32_t colours_at(uint32_t k) { return g_w.instances[k].first_colour * 4; }
+
+static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t count, uint32_t cap,
+                       uint32_t (*size_of)(uint32_t), uint32_t (*at_of)(uint32_t)) {
+    uint32_t k = 0;
+    while (k < count) {
+        uint8_t *mem;
+        uint32_t from = 0, used = 0;
+        /* As many as fit, as long as each follows the last in the file. */
+        const uint32_t start = k;
+        uint32_t end;
+        for (; k < count; ++k) {
+            const uint32_t n = size_of(k);
+            if (!n)
+                continue;
+            if (n > CHUNK)
+                return 0;
+            if (used == 0)
+                from = at_of(k);
+            else if (at_of(k) != from + used || used + n > CHUNK)
+                break;
+            used += n;
+        }
+        end = k;
+        if (!used)
+            break;
+        if (g_w.chunk_count == cap)
+            return 0;
+        mem = (uint8_t *)XPhysicalAlloc(CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE);
+        if (!mem)
+            return 0;
+        g_w.chunks[g_w.chunk_count++] = mem;
+        if (!read_at(f, offset + from, mem, used))
+            return 0;
+        for (k = start; k < end; ++k)
+            if (size_of(k))
+                places[k] = mem + (at_of(k) - from);
+    }
+    return 1;
+}
+
+static int chunks_load(HANDLE f) {
+    /* Room for each block's end left empty by an item that did not fit. */
+    const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4) / (CHUNK / 4) + 64;
+    g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
+    g_w.inst_c = (uint8_t **)calloc(g_w.h.instances.count + 1, sizeof *g_w.inst_c);
+    g_w.chunks = (void **)calloc(cap, sizeof *g_w.chunks);
+    if (!g_w.sub_v || !g_w.inst_c || !g_w.chunks)
+        return 0;
+    return chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
+           && chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at);
+}
+
 static int load(int number) {
     char path[64];
     HANDLE f;
     uint32_t i, n, colour_streams = 0;
     uint16_t *texels = NULL;
-    uint8_t *staged = NULL;
     DWORD start = GetTickCount();
 
     unload();
@@ -964,6 +1056,13 @@ static int load(int number) {
         g_w.h.pvs.count = g_w.h.pvs.offset = 0;
     }
 
+    {
+        char line[120];
+        _snprintf(line, sizeof line, "world: level %d, %lu KB of file, with %lu KB free", number,
+                  (unsigned long)(GetFileSize(f, NULL) / 1024), (unsigned long)(free_memory() / 1024));
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+    }
     /* Textures: each read into a texture of its own - the 16-bit formats swizzled, DXT copied in
      * as the chip reads it (compressed, not swizzled), or decoded to 16 bits when the chip's DXT
      * can't be had or D:\data\xbox\no_dxt is there. */
@@ -1064,14 +1163,6 @@ static int load(int number) {
         free(texels);
     }
 
-    /* Vertices and the instances' colours: contiguous memory the GPU reads, write-combined as
-     * Direct3D's own vertex buffers are. In cached memory every read of the GPU's is snooped in
-     * the CPU's cache, which stalled the game's thread (boot20: a level tick went from 16 ms to
-     * 40-58 ms once the world was drawn). */
-    g_w.vertex_mem = XPhysicalAlloc(g_w.h.vertices.count * 24 + 16, MAXULONG_PTR, 0,
-                                    PAGE_READWRITE | PAGE_WRITECOMBINE);
-    g_w.colour_mem = XPhysicalAlloc(g_w.h.colours.count * 4 + 16, MAXULONG_PTR, 0,
-                                    PAGE_READWRITE | PAGE_WRITECOMBINE);
     g_w.indices = (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
@@ -1094,23 +1185,27 @@ static int load(int number) {
         g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                       g_w.h.moby_classes.count * sizeof(XlvMobyClass));
     }
-    /* The vertices are read into cached memory first, to make the small copy of their positions
-     * the clipping looks through (write-combined memory is slow to read), then handed over. */
-    staged = (uint8_t *)alloc_read(f, g_w.h.vertices.offset, g_w.h.vertices.count * 24);
     g_w.cpos = (float *)malloc((size_t)g_w.h.vertices.count * 12 + 12);
     g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
-    if (!g_w.vertex_mem || !g_w.colour_mem || !g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !staged || !g_w.cpos || !g_w.qbox
-        || !read_at(f, g_w.h.colours.offset, g_w.colour_mem, g_w.h.colours.count * 4)) {
-        free(staged);
+    /* The vertices are read where they stay, cached for now: the copy of their positions the
+     * clipping looks through is made from them (write-combined memory is slow to read), and what
+     * else the load needs of them. A copy of them on the side was 8 MB for Novalis. */
+    if (!g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
+        || !g_w.cpos || !g_w.qbox || !chunks_load(f)) {
+        /* Which piece: the memory it was in, or the file. */
+        char why[200];
+        _snprintf(why, sizeof why, "world: not had: vertices and colours %d (%lu blocks of them), indices %d, meshes %d/%d, instances %d, classes %d, positions %d (%lu KB), last error %lu",
+                  !g_w.chunks, (unsigned long)g_w.chunk_count, !g_w.indices, !g_w.meshes, !g_w.submeshes, !g_w.instances, !g_w.moby_classes,
+                  !g_w.cpos, (unsigned long)(g_w.h.vertices.count * 12 / 1024), (unsigned long)GetLastError());
+        why[sizeof why - 1] = 0;
+        openrac_xbox_log_info(why);
         CloseHandle(f);
-        log_line("world: level %d did not fit or could not be read", number, 0, 0);
+        log_line("world: level %d did not fit or could not be read, %d KB free now", number, (int)(free_memory() / 1024), 0);
         unload();
         return 0;
     }
     CloseHandle(f);
-    memcpy(g_w.vertex_mem, staged, g_w.h.vertices.count * 24);
-    quantise(staged);
+    quantise();
     /* The skinned classes: their joints and weights, and their meshes' vertices kept where the
      * processor reads them fast, to pose each frame. */
     g_w.class_vertices = (uint8_t **)calloc(g_w.h.moby_classes.count + 1, sizeof(uint8_t *));
@@ -1155,22 +1250,27 @@ static int load(int number) {
             count += g_w.submeshes[mesh->first_submesh + s2].vertices;
         if (k->first_skin + count > g_w.h.skins.count)
             continue;
-        g_w.class_vertices[i] = (uint8_t *)malloc((size_t)count * 12);
-        if (g_w.class_vertices[i]) {
+        /* From version 6 on only the chip poses (draw_posed): a mark that the class has a skin, no
+         * copy of its positions (1.7 MB for Novalis). */
+        g_w.class_vertices[i] = (uint8_t *)malloc(g_w.h.version >= 6 ? 1 : (size_t)count * 12);
+        if (g_w.class_vertices[i] && g_w.h.version < 6) {
             uint32_t v2;
             for (v2 = 0; v2 < count; ++v2)
-                memcpy(g_w.class_vertices[i] + (size_t)v2 * 12, staged + (size_t)(first + v2) * 24, 12);
+                memcpy(g_w.class_vertices[i] + (size_t)v2 * 12, g_w.sub_v[mesh->first_submesh] + (size_t)v2 * 24, 12);
         }
     }
-    sky_build(staged);
-    free(staged);
+    sky_build();
+    /* Read through: the chip's from here on. What the cache still holds of them is written back
+     * first. */
+    __asm__ __volatile__("wbinvd");
+    for (i = 0; i < g_w.chunk_count; ++i)
+        XPhysicalProtect(g_w.chunks[i], CHUNK, PAGE_READWRITE | PAGE_WRITECOMBINE);
 
     /* A stream per submesh: its vertices. */
     g_w.sub_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
     for (i = 0; i < g_w.h.submeshes.count; ++i) {
-        XGSetVertexBufferHeader(g_w.submeshes[i].vertices * 24, 0, 0, 0, &g_w.sub_streams[i],
-                                g_w.submeshes[i].first_vertex * 24);
-        D3DResource_Register((D3DResource *)&g_w.sub_streams[i], g_w.vertex_mem);
+        XGSetVertexBufferHeader(g_w.submeshes[i].vertices * 24, 0, 0, 0, &g_w.sub_streams[i], 0);
+        D3DResource_Register((D3DResource *)&g_w.sub_streams[i], g_w.sub_v[i]);
     }
     /* The skinned classes' joints and weights where the chip reads them, a stream per submesh,
      * and each class's joint count (posed on the chip when its palette fits the constants). */
@@ -1261,6 +1361,11 @@ static int load(int number) {
             }
         }
     }
+    /* The chip's copy of the joints and weights is the one used from version 6 on. */
+    if (g_w.h.version >= 6 && g_w.skin_gpu) {
+        free(g_w.skins);
+        g_w.skins = NULL;
+    }
     /* A colour stream per submesh of each instance that has its own colours. */
     g_w.colour_stream_first = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
     for (i = 0; i < g_w.h.instances.count; ++i) {
@@ -1277,12 +1382,12 @@ static int load(int number) {
         uint32_t s, at;
         if (g_w.colour_stream_first[i] == ~0u)
             continue;
-        at = in->first_colour;
+        at = 0;
         for (s = 0; s < g_w.meshes[in->mesh].submeshes; ++s) {
             const XlvSubmesh *sub = &g_w.submeshes[g_w.meshes[in->mesh].first_submesh + s];
             D3DVertexBuffer *vb = &g_w.colour_streams[g_w.colour_stream_first[i] + s];
             XGSetVertexBufferHeader(sub->vertices * 4, 0, 0, 0, vb, at * 4);
-            D3DResource_Register((D3DResource *)vb, g_w.colour_mem);
+            D3DResource_Register((D3DResource *)vb, g_w.inst_c[i]);
             at += sub->vertices;
         }
     }
@@ -1595,7 +1700,8 @@ static uint64_t g_pose_cycles, g_posedraw_cycles;
 static uint64_t cycles_now(void);
 
 static void ring_begin_frame(void) {
-    if (!g_ring && !g_ring_tried) {
+    /* Level files from version 6 on are posed by the chip only: no ring for them (1.5 MB). */
+    if (!g_ring && !g_ring_tried && g_w.number >= 0 && g_w.h.version < 6) {
         g_ring_tried = 1;
         g_ring = (uint8_t *)XPhysicalAlloc(RING_SLOTS * RING_SLOT_BYTES, MAXULONG_PTR, 0,
                                            PAGE_READWRITE | PAGE_WRITECOMBINE);
@@ -2973,7 +3079,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
         const uint16_t *idx = g_w.indices + sub->first_index;
         const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
         const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[mesh->first_submesh + s] * 4 : NULL;
-        const uint8_t *gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
+        const uint8_t *gpu = g_w.sub_v[mesh->first_submesh + s];
         uint32_t t;
         for (t = 0; t + 2 < sub->indices; t += 3) {
             Corner c3[3];
@@ -3056,7 +3162,7 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
             sub = &g_w.submeshes[mesh->first_submesh + s];
             idx = g_w.indices + sub->first_index;
             q = g_w.cpos + (size_t)sub->first_vertex * 3;
-            gpu = (const uint8_t *)g_w.vertex_mem + (size_t)sub->first_vertex * 24;
+            gpu = g_w.sub_v[mesh->first_submesh + s];
         }
         ++g_clip_exact;
         for (k = 0; k < 3; ++k) {
@@ -3346,7 +3452,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             /* Its dropped triangles, clipped, at once: the sky's must go under the level. Those
              * draw_mesh_guarded found are clipped without being tested again. */
             if ((sky || leaves_guard(in->centre, in->radius) || (g_debug_shrub_cpu && in->kind == 2)) && !(g_debug == 3 && !sky)) {
-                const DWORD *own = in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL;
+                const DWORD *own = (const DWORD *)g_w.inst_c[in - g_w.instances];
                 if (!sky)
                     tint(0xFF800080u);
                 clip_shader();
@@ -3648,7 +3754,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             for (v = 0; v < g_jobs_count; ++v) {
                 const ClipJob *job = &g_jobs[v];
                 const XlvInstance *in = &g_w.instances[job->ii];
-                const DWORD *own = in->first_colour != 0xFFFFFFFFu ? (const DWORD *)g_w.colour_mem + in->first_colour : NULL;
+                const DWORD *own = (const DWORD *)g_w.inst_c[in - g_w.instances];
                 if (job->again)
                     clip_mesh(in->matrix, NULL, in->mesh, own, 0, 0);
                 else if (job->count)
@@ -3820,6 +3926,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, depth_clip_was);
+    /* A moby's fade: nothing of it for the 2D picture, whatever the last one drawn left. */
+    D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+    D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+    D3DDevice_SetRenderState(D3DRS_TEXTUREFACTOR, 0xFFFFFFFFu);
+    g_tf_faded = 0;
+    g_fade = g_fade_set = 0x80;
     D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
     D3DDevice_SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE | D3DFVF_TEX1);
 }

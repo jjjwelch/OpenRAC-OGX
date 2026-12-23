@@ -16,6 +16,7 @@
 
 #include <xtl.h>
 #include <xgraphics.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -183,6 +184,18 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
     LeaveCriticalSection(&g_box);
 }
 
+/* The game is loading another level: the one drawn is let go, its memory back before the next
+ * one's data and program ask for it (Novalis after Veldin ran out: boot107). The render thread does
+ * it, at the start of its next picture; waited for, at most 3 s. No frame here still shows it. */
+static volatile LONG g_release_wanted;
+void openrac_xbox_gs_release_world(void) {
+    const DWORD t0 = GetTickCount();
+    box_init();
+    InterlockedExchange(&g_release_wanted, 1);
+    while (g_release_wanted && GetTickCount() - t0 < 3000)
+        Sleep(1);
+}
+
 /* ---- Textures, by id ---- */
 
 typedef struct Tex {
@@ -248,7 +261,10 @@ static void tex_remove(uint32_t id) {
 static uint32_t *g_swz;
 static uint32_t g_swz_cap;
 
-static void tex_upload(const Upload *u) {
+static int picture_upload(const Upload *u);
+
+/* 0: no memory for the texture now (tried again with the next picture). */
+static int tex_upload(const Upload *u) {
     Tex *t;
     D3DLOCKED_RECT lr;
     uint32_t n = (uint32_t)u->w * (uint32_t)u->h, i;
@@ -256,7 +272,9 @@ static void tex_upload(const Upload *u) {
     /* Swizzled textures are powers of two; gs_view makes no other (a picture of another size
      * would be: no game this builds sends one). */
     if (u->w <= 0 || u->h <= 0 || (u->w & (u->w - 1)) || (u->h & (u->h - 1)))
-        return;
+        return 1;
+    if (u->argb && picture_upload(u))
+        return 1;
     t = tex_find(u->id, 1);
 
     if (t->tex && (t->w != u->w || t->h != u->h)) {
@@ -266,7 +284,7 @@ static void tex_upload(const Upload *u) {
     if (!t->tex) {
         if (FAILED(D3DDevice_CreateTexture(u->w, u->h, 1, 0, D3DFMT_A8R8G8B8, 0, &t->tex))) {
             t->tex = NULL;
-            return;
+            return 0;
         }
         t->w = u->w;
         t->h = u->h;
@@ -274,7 +292,7 @@ static void tex_upload(const Upload *u) {
     const uint32_t *from = u->rgba;
     if (!u->argb) {
         if (!grow((void **)&g_swz, &g_swz_cap, n, 4))
-            return;
+            return 0;
         /* RGBA (R low) to ARGB (B low). */
         for (i = 0; i < n; ++i) {
             uint32_t c = u->rgba[i];
@@ -285,6 +303,7 @@ static void tex_upload(const Upload *u) {
     D3DTexture_LockRect(t->tex, 0, &lr, NULL, 0);
     XGSwizzleRect(from, 0, NULL, lr.pBits, u->w, u->h, NULL, 4);
     D3DTexture_UnlockRect(t->tex, 0);
+    return 1;
 }
 
 /* ---- Off-screen targets ---- */
@@ -304,6 +323,28 @@ typedef struct Target {
 } Target;
 static D3DTexture *g_sheet[SHEETS];
 static D3DSurface *g_sheet_surf[SHEETS];
+
+/* The whole-screen picture (a movie's frame, the boot screens) the last sheet holds, by its
+ * texture id; 0: none. A texture of its own is 1 MB in one piece, which a level leaves the console
+ * without: the movies after Veldin were black (boot107). The sheet is there from the start, and
+ * linear: the picture goes in as it is, not swizzled. The small pictures take it back. */
+static uint32_t g_picture_id;
+static int picture_upload(const Upload *u) {
+    D3DTexture *sheet = g_sheet[SHEETS - 1];
+    D3DLOCKED_RECT lr;
+    int y;
+    if (!sheet || u->w > SHEET || u->h > SHEET)
+        return 0;
+    lr.pBits = NULL;
+    D3DTexture_LockRect(sheet, 0, &lr, NULL, 0);
+    if (!lr.pBits)
+        return 0;
+    for (y = 0; y < u->h; ++y)
+        memcpy((uint8_t *)lr.pBits + (size_t)y * lr.Pitch, u->rgba + (size_t)y * u->w, (size_t)u->w * 4);
+    D3DTexture_UnlockRect(sheet, 0);
+    g_picture_id = u->id;
+    return 1;
+}
 
 static Target g_targets[16];
 static DWORD g_frame_no;
@@ -425,6 +466,8 @@ static void targets_place(const openrac_gs_target *t, uint32_t nt, const openrac
             if (y[s] + tg->h > SHEET)
                 continue;
             tg->sheet = s;
+            if (s == SHEETS - 1)
+                g_picture_id = 0;
             tg->x = x[s];
             tg->y = y[s];
             x[s] += tg->w;
@@ -509,7 +552,7 @@ static const DWORD kAlphaFunc[8] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_LESS, D3
                                     D3DCMP_EQUAL, D3DCMP_GREATEREQUAL, D3DCMP_GREATER, D3DCMP_NOTEQUAL};
 static const DWORD kDepthFunc[4] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_GREATEREQUAL, D3DCMP_GREATER};
 
-static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float sy, int ox, int oy) {
+static void set_state(const openrac_gs_draw *d, int depth_wanted, float sx, float sy, int ox, int oy) {
     D3DRECT sc;
     DWORD write = 0;
 
@@ -526,6 +569,9 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
                 bt = (D3DBaseTexture *)g_sheet[tg->sheet];
                 linear_tex = 1;
             }
+        } else if (d->texture == g_picture_id) {
+            bt = (D3DBaseTexture *)g_sheet[SHEETS - 1];
+            linear_tex = 1;
         } else {
             Tex *t = tex_find(d->texture, 0);
             if (t)
@@ -566,7 +612,7 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
         D3DDevice_SetRenderState(D3DRS_ALPHAREF, ref);
     }
 
-    if (on_screen && (d->depth_test || d->depth_write)) {
+    if (depth_wanted && (d->depth_test || d->depth_write)) {
         D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
         D3DDevice_SetRenderState(D3DRS_ZFUNC, d->depth_test ? kDepthFunc[d->ztst & 3] : D3DCMP_ALWAYS);
         D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, d->depth_write);
@@ -588,6 +634,25 @@ static void set_state(const openrac_gs_draw *d, int on_screen, float sx, float s
     D3DDevice_SetScissors(1, FALSE, &sc);
 }
 
+/* An upload there was no memory for, back in the queue for the next picture, unless the texture has
+ * been sent anew or let go since. */
+static void upload_again(Upload *u) {
+    uint32_t i;
+    int gone = 0;
+    EnterCriticalSection(&g_box);
+    for (i = 0; i < g_nup && !gone; ++i)
+        gone = g_uploads[i].id == u->id;
+    for (i = 0; i < g_nev && !gone; ++i)
+        gone = g_evicts[i] == u->id;
+    if (!gone && grow((void **)&g_uploads, &g_capup, g_nup + 1, sizeof(Upload))) {
+        g_uploads[g_nup++] = *u;
+        u->rgba = NULL;
+    }
+    LeaveCriticalSection(&g_box);
+    free(u->rgba);
+    u->rgba = NULL;
+}
+
 int openrac_xbox_gs_render(void *device) {
     uint32_t nup = 0, nev = 0, i;
     Upload *ups = NULL;
@@ -598,6 +663,14 @@ int openrac_xbox_gs_render(void *device) {
     (void)device;
 
     box_init();
+    if (g_release_wanted) {
+        EnterCriticalSection(&g_box);
+        g_frame_a.world.world_at = g_frame_b.world.world_at = -1;
+        g_frame_a.world.valid = g_frame_b.world.valid = 0;
+        LeaveCriticalSection(&g_box);
+        openrac_xbox_world_release();
+        InterlockedExchange(&g_release_wanted, 0);
+    }
     /* The game read its frame buffer back since the last frame: the last frame's world drawn again
      * on its own and kept, as the PS2's buffer held it before the counters and the health went over
      * it (boot105 and before kept what the screen showed, those with it). No world: the screen. */
@@ -653,11 +726,27 @@ int openrac_xbox_gs_render(void *device) {
     g_nev = g_capev = 0;
     LeaveCriticalSection(&g_box);
 
-    for (i = 0; i < nev; ++i)
-        tex_remove(evs[i]);
+    snapshot_make();
+    for (i = 0; i < nev; ++i) {
+        if (evs[i] == g_picture_id)
+            g_picture_id = 0;
+        else if (g_tex_cap)
+            tex_remove(evs[i]);
+    }
     free(evs);
     for (i = 0; i < nup; ++i) {
-        tex_upload(&ups[i]);
+        if (!tex_upload(&ups[i])) {
+            static uint32_t told;
+            if (told++ % 100 == 0) {
+                char line[120];
+                _snprintf(line, sizeof line, "picture: no memory for a %dx%d texture (%lu so far); tried again next frame",
+                          ups[i].w, ups[i].h, (unsigned long)told);
+                line[sizeof line - 1] = 0;
+                openrac_xbox_log_info(line);
+            }
+            upload_again(&ups[i]);
+            continue;
+        }
         free(ups[i].rgba);
     }
     free(ups);
@@ -678,7 +767,6 @@ int openrac_xbox_gs_render(void *device) {
         return 1;
     }
 
-    snapshot_make();
     targets_place(g_now.t, g_now.nt, g_now.d, g_now.nd);
     D3DDevice_SetRenderTarget(back, depth);
     D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
@@ -753,12 +841,15 @@ int openrac_xbox_gs_render(void *device) {
             tu = tv = (float)SHEET;
             uo = (float)from->x;
             vo = (float)from->y;
+        } else if (d->texture && d->texture == g_picture_id) {
+            tu = tv = (float)SHEET;
         }
 
         /* A texture that has gone (a movie's, let go while its last frame still shows) or was never
          * made: nothing drawn. The chip went on reading the memory it had, which by then held the
          * next level's textures: the coloured noise between the intro and the title. */
-        if (!d->own && d->texture && d->texture != OPENRAC_GS_SNAPSHOT && !(d->texture & 0x80000000u)) {
+        if (!d->own && d->texture && d->texture != g_picture_id && d->texture != OPENRAC_GS_SNAPSHOT
+            && !(d->texture & 0x80000000u)) {
             const Tex *t = g_tex_cap ? tex_find(d->texture, 0) : NULL;
             if (!t || !t->tex)
                 continue;
@@ -792,7 +883,7 @@ int openrac_xbox_gs_render(void *device) {
             continue;
         }
 
-        set_state(d, on_screen, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
+        float farthest = 1.0f;
         for (k = 0; k < d->count; ++k) {
             const openrac_gs_vertex *s = &g_now.v[d->first + k];
             BVertex *b = &g_bv[d->first + k];
@@ -800,11 +891,19 @@ int openrac_xbox_gs_render(void *device) {
             b->x = s->x * vx + (tg ? (float)tg->x : 0.0f);
             b->y = s->y * vy + (tg ? (float)tg->y : 0.0f);
             b->z = s->z;
+            if (s->z < farthest)
+                farthest = s->z;
             b->rhw = s->q != 0.0f ? s->q : 1.0f;
             b->colour = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
             b->u = s->u * tu + uo;
             b->v = s->v * tv + vo;
         }
+        /* The messages over the play (the help desk's, a pickup's) are drawn with the depth test, their
+         * box and their words all at the one nearest depth, in order: the words show only where the
+         * chip finds that depth equal to the box's. Nothing can be in front of them, so they go
+         * without it: the words came and went over their box as the camera moved (boot107), which
+         * the emulator, exact about equal depths, does not show. */
+        set_state(d, on_screen && farthest < 0.99999f, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
         D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, d->count,
                                  &g_bv[d->first], sizeof(BVertex));
     }

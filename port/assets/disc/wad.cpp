@@ -155,7 +155,8 @@ public:
         : m_stream(stream),
           m_end(end),
           m_fixed(out),
-          m_fixed_capacity(capacity) {}
+          m_fixed_capacity(capacity),
+          m_ahead(out <= stream && stream < out + capacity) {}
 
     // Decodes every packet and returns the output. Throws AssetError on a damaged stream.
     std::vector<u8> run() {
@@ -186,7 +187,7 @@ public:
             fail("WAD: read past the end of the stream");
         }
 
-        return m_stream[m_ptr++];
+        return m_stream[m_ptr++ - m_base];
     }
 
     // Copies the next `n` bytes of the stream to the output.
@@ -198,7 +199,8 @@ public:
 
         if (m_fixed != nullptr) {
             room(n);
-            std::memcpy(m_fixed + m_fixed_size, m_stream + m_ptr, n);
+            keep_ahead(n);
+            std::memcpy(m_fixed + m_fixed_size, m_stream + (m_ptr - m_base), n);
             m_fixed_size += n;
         } else {
             m_out.insert(m_out.end(), m_stream + m_ptr, m_stream + m_ptr + n);
@@ -214,6 +216,7 @@ public:
                 fail("WAD: a match starts before the output");
             }
             room(length);
+            keep_ahead(length);
             // Byte by byte: a match that overlaps its own output repeats it.
             for (std::size_t i = 0; i < length; ++i, ++m_fixed_size) {
                 m_fixed[m_fixed_size] = m_fixed[m_fixed_size - displacement];
@@ -243,7 +246,7 @@ public:
 
         // The format never puts two literal runs in a row, so a second one means a damaged
         // stream.
-        if (m_ptr < m_end && m_stream[m_ptr] < 0x10) {
+        if (m_ptr < m_end && m_stream[m_ptr - m_base] < 0x10) {
             fail("WAD: two literal packets in a row");
         }
     }
@@ -280,8 +283,26 @@ private:
         }
     }
 
+    // Before `n` more bytes are written: when the stream lies ahead of the output in the same
+    // memory (a level decompressed over itself) and they would run into bytes not read yet, those
+    // still to read are set aside, and read from there on. A stream packed at its buffer's end is
+    // caught up with only near its own end, so that is little (the whole of it set aside first
+    // was 14 MB for Novalis, which the Xbox did not have).
+    void keep_ahead(std::size_t n) {
+        if (!m_ahead || m_fixed + m_fixed_size + n <= m_stream + m_ptr) {
+            return;
+        }
+        m_kept.assign(m_stream + m_ptr, m_stream + m_end);
+        m_base = m_ptr;
+        m_stream = m_kept.data();
+        m_ahead = false;
+    }
+
     u8* m_fixed = nullptr;
     std::size_t m_fixed_capacity = 0;
+    bool m_ahead = false;
+    std::vector<u8> m_kept;  // the stream's bytes from `m_base` on, once set aside
+    std::size_t m_base = 0;  // the stream's byte `m_stream` points at
     std::size_t m_fixed_size = 0;
     std::vector<u8> m_out;  // the bytes decoded so far
 };
