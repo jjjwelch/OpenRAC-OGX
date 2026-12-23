@@ -197,7 +197,70 @@ void read_light(const std::uint8_t* ram, std::uint32_t bank, std::uint32_t m, op
     }
 }
 
+// The boot picture (the copyright lines, the memory card's warning, a loading picture) this frame
+// puts in the screen's memory: its rows, 0 when it puts none.
+constexpr std::uint32_t kBootPicture = 0x7FFFFF02u;
+int g_boot_rows = 0;
+std::uint32_t g_boot_sent = 0;  // what the backend has of it (a hash), 0 nothing
+
+// Pictures put in the screen's memory are drawn as the kept picture (a paused game puts back the
+// one it read): in a frame with a boot picture they are that picture, 512 texels wide of 512 rows.
+void place_boot_picture(Frame& f) {
+    const int rows = std::exchange(g_boot_rows, 0);
+    if (rows == 0) {
+        // A world is up: the picture's megabyte goes back (the level's own memory is short).
+        if (g_boot_sent != 0 && f.world_at >= 0) {
+            g_boot_sent = 0;
+            openrac_xbox_gs_evict(kBootPicture);
+        }
+        return;
+    }
+    bool placed = false;
+    for (Draw& d : f.draws) {
+        if (d.state.texture != kSnapshotTexture) {
+            continue;
+        }
+        placed = true;
+        d.state.texture = kBootPicture;
+        for (std::uint32_t k = 0; k < d.count; ++k) {
+            f.vertices[d.first + k].v *= static_cast<float>(rows) / 512.0f;
+        }
+    }
+    if (placed) {
+        return;
+    }
+    // Not seen among the frame's uploads (before the translator has learnt where the screens are):
+    // over the fills the frame starts with.
+    std::size_t at = 0;
+    while (at < f.draws.size() && f.draws[at].target == 0 && f.draws[at].own == 0
+           && f.draws[at].state.texture == 0 && !f.draws[at].state.blend) {
+        ++at;
+    }
+    Draw d;
+    d.state.texture = kBootPicture;
+    d.state.tfx = 1;
+    d.state.tcc = false;
+    d.state.clamp_u = d.state.clamp_v = true;
+    d.state.sx1 = static_cast<std::uint16_t>(f.width - 1);
+    d.state.sy1 = static_cast<std::uint16_t>(f.height - 1);
+    d.first = static_cast<std::uint32_t>(f.vertices.size());
+    d.count = 6;
+    const auto x1 = static_cast<float>(f.width), y1 = static_cast<float>(f.height);
+    for (const auto& [x, y] : {std::pair{0, 0}, {1, 0}, {0, 1}, {1, 0}, {1, 1}, {0, 1}}) {
+        Vertex v{};
+        v.x = x1 * static_cast<float>(x);
+        v.y = y1 * static_cast<float>(y);
+        v.u = static_cast<float>(x);
+        v.v = static_cast<float>(y) * static_cast<float>(rows) / 512.0f;
+        v.q = 1.0f;
+        v.rgba = 0x80808080u;
+        f.vertices.push_back(v);
+    }
+    f.draws.insert(f.draws.begin() + static_cast<std::ptrdiff_t>(at), d);
+}
+
 void hand_over(State& s, bool submit) {
+    place_boot_picture(s.frame);
     // The textures this frame draws with that the render thread has not got in this version.
     for (std::uint32_t id : s.translator.take_evicted()) {
         s.sent.erase(id);
@@ -284,6 +347,44 @@ extern "C" void openrac_gsview_picture(std::uint32_t bp, int w, int h, const std
 
 extern "C" void openrac_gsview_forget(std::uint32_t bp) {
     state().translator.forget(bp);
+}
+
+extern "C" void openrac_gsview_boot_picture(
+    const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t at, int rows
+) {
+#if defined(OPENRAC_XBOX)
+    if (rows <= 0 || rows > 512 || at >= ram_size || 512u * 4u * static_cast<std::uint32_t>(rows) > ram_size - at) {
+        return;
+    }
+    g_boot_rows = rows;
+    // Handed over once: the boot loop puts the same one up every frame. A pixel in 61 tells.
+    const std::uint32_t pixels = 512u * static_cast<std::uint32_t>(rows);
+    std::uint32_t hash = 2166136261u ^ pixels;
+    for (std::uint32_t k = 0; k < pixels; k += 61) {
+        std::uint32_t c;
+        std::memcpy(&c, ram + at + k * 4, 4);
+        hash = (hash ^ (c & 0xFFFFFFu)) * 16777619u;
+    }
+    if (hash == g_boot_sent) {
+        return;
+    }
+    auto* argb = static_cast<std::uint32_t*>(std::calloc(512u * 512u, 4));
+    if (argb == nullptr) {
+        return;
+    }
+    for (std::uint32_t k = 0; k < pixels; ++k) {
+        std::uint32_t c;
+        std::memcpy(&c, ram + at + k * 4, 4);
+        argb[k] = 0xFF000000u | ((c & 0xFFu) << 16) | (c & 0xFF00u) | ((c >> 16) & 0xFFu);
+    }
+    openrac_xbox_gs_upload_argb(kBootPicture, 512, 512, argb);
+    g_boot_sent = hash;
+#else
+    (void)ram;
+    (void)ram_size;
+    (void)at;
+    (void)rows;
+#endif
 }
 
 extern "C" void openrac_gsview_world_drawn(long frame_number) {

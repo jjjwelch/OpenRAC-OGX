@@ -47,6 +47,9 @@ extern "C" void openrac_gsview_upload(
 );
 extern "C" void openrac_gsview_picture(std::uint32_t bp, int w, int h, const std::uint8_t* rgba);
 extern "C" void openrac_gsview_forget(std::uint32_t bp);
+extern "C" void openrac_gsview_boot_picture(
+    const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t at, int rows
+);
 extern "C" void openrac_gsview_world_drawn(long frame_number);
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
@@ -1485,6 +1488,15 @@ void openrac_frame_picture_image(
         // Only the window records the picture.
         if (g_window && image != nullptr) {
             frontend::recorder::picture_image(game_ram(), *image, rect, rgba, blend);
+        }
+#endif
+#if defined(OPENRAC_GS_VIEW)
+        // The one user so far: a boot picture over the whole screen (rac1/host/boot_picture.c).
+        if (image != nullptr && rect == nullptr && image->width == 512) {
+            openrac_gsview_boot_picture(
+                guest_at<const std::uint8_t>(0), static_cast<std::uint32_t>(openrac_guest_ram_size), image->pixels,
+                image->height
+            );
         }
 #endif
         (void)image;
