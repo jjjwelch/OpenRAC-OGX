@@ -21,6 +21,7 @@
 #include "openrac/xbox_audio.h"
 
 void openrac_sound_render(int16_t *interleaved, size_t frames); /* lib/sound_engine.cpp */
+void openrac_sound_advance_hardware(size_t frames);              /* lib/sound_engine.cpp */
 int openrac_sound_take_report(char *out, size_t size);           /* lib/sound_engine.cpp */
 void openrac_xbox_log_info(const char *text);                     /* xbox_main.cpp */
 
@@ -41,6 +42,7 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     LPDIRECTSOUNDSTREAM stream = NULL;
     LARGE_INTEGER freq, a, b, pass_at, last_pass;
     double spent = 0.0;
+    double sfx_due = 0.0;          /* the sound effects' time not yet run, in 48 kHz frames */
     double longest_gap = 0.0;      /* the longest time between two passes of the loop */
     double longest_mix = 0.0;      /* the longest single mix (the engine's lock taken inside it) */
     unsigned long dry = 0;         /* passes that found every packet played: a gap heard */
@@ -85,6 +87,17 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             double gap = (double)(pass_at.QuadPart - last_pass.QuadPart) / (double)freq.QuadPart;
             if (gap > longest_gap)
                 longest_gap = gap;
+            /* The sound effects' scripts and envelopes, moved on by the time passed since the last
+             * pass (the part of a frame left over carried on; after a long stall no more than
+             * 100 ms): the chip plays them now, not when a packet comes round. */
+            sfx_due += gap * 48000.0;
+            if (sfx_due > 4800.0)
+                sfx_due = 4800.0;
+            if (sfx_due >= 1.0) {
+                const size_t due = (size_t)sfx_due;
+                sfx_due -= (double)due;
+                openrac_sound_advance_hardware(due);
+            }
             last_pass = pass_at;
         }
         for (i = 0; i < SLOTS; ++i)

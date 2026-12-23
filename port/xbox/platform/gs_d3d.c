@@ -326,6 +326,17 @@ static D3DSurface *g_small_depth;
 /* The picture on the screen now (the last frame shown) into the snapshot. */
 /* Made at the first frame and kept: 1.2 MB in one piece, which after a level's command buffers
  * are recorded the console may no longer have (boot90-94's grey pause screen). */
+/* The kept picture made black: its memory comes with whatever was in it, and the game may put it up
+ * before it has kept one. */
+static void snapshot_clear(void) {
+    D3DLOCKED_RECT lr;
+    lr.pBits = NULL;
+    D3DTexture_LockRect(g_snap, 0, &lr, NULL, 0);
+    if (lr.pBits)
+        memset(lr.pBits, 0, (size_t)lr.Pitch * 480);
+    D3DTexture_UnlockRect(g_snap, 0);
+}
+
 static void snapshot_make(void) {
     static int tried;
     if (g_snap || tried)
@@ -337,6 +348,7 @@ static void snapshot_make(void) {
         return;
     }
     g_snap_surf = D3DTexture_GetSurfaceLevel2(g_snap, 0);
+    snapshot_clear();
     {
         int i;
         for (i = 0; i < SHEETS; ++i) {
@@ -741,6 +753,15 @@ int openrac_xbox_gs_render(void *device) {
             tu = tv = (float)SHEET;
             uo = (float)from->x;
             vo = (float)from->y;
+        }
+
+        /* A texture that has gone (a movie's, let go while its last frame still shows) or was never
+         * made: nothing drawn. The chip went on reading the memory it had, which by then held the
+         * next level's textures: the coloured noise between the intro and the title. */
+        if (!d->own && d->texture && d->texture != OPENRAC_GS_SNAPSHOT && !(d->texture & 0x80000000u)) {
+            const Tex *t = g_tex_cap ? tex_find(d->texture, 0) : NULL;
+            if (!t || !t->tex)
+                continue;
         }
 
         /* A menu's own moby (or a run of them into the same place). */

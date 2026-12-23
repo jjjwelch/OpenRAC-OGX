@@ -197,8 +197,12 @@ void openrac_xbox_sfx_free(void *data) {
         chunk_free(data);
 }
 
+/* Each voice of the mixer has two buffers, taken in turn: Stop only asks the chip to end a voice,
+ * and a sample started on it before it has ended may be ended with it (a menu scrolled quickly
+ * plays its click again and again on one voice). */
 typedef struct {
-    LPDIRECTSOUNDBUFFER buf;
+    LPDIRECTSOUNDBUFFER buf;   /* the one playing, or last played */
+    LPDIRECTSOUNDBUFFER other; /* the next to play */
     DWORD freq;
     LONG left, right;
     int playing;
@@ -244,35 +248,44 @@ static DWORD to_freq(float speed) {
     return (DWORD)hz;
 }
 
+static LPDIRECTSOUNDBUFFER make_buffer(void) {
+    LPDIRECTSOUNDBUFFER buf = NULL;
+    DSBUFFERDESC desc;
+    DSMIXBINVOLUMEPAIR pairs[2] = {{DSMIXBIN_FRONT_LEFT, DSBVOLUME_MIN}, {DSMIXBIN_FRONT_RIGHT, DSBVOLUME_MIN}};
+    DSMIXBINS bins = {2, pairs};
+    if (!g_wfx.wfx.wFormatTag) {
+        g_wfx.wfx.wFormatTag = WAVE_FORMAT_XBOX_ADPCM;
+        g_wfx.wfx.nChannels = 1;
+        g_wfx.wfx.nSamplesPerSec = RATE;
+        g_wfx.wfx.wBitsPerSample = 4;
+        g_wfx.wfx.nBlockAlign = 36;
+        g_wfx.wfx.nAvgBytesPerSec = RATE / 64 * 36;
+        g_wfx.wfx.cbSize = sizeof g_wfx - sizeof g_wfx.wfx;
+        g_wfx.wSamplesPerBlock = 64;
+    }
+    memset(&desc, 0, sizeof desc);
+    desc.dwSize = sizeof desc;
+    desc.dwFlags = DSBCAPS_CTRLFREQUENCY | DSBCAPS_CTRLVOLUME;
+    desc.dwBufferBytes = 0; /* the data comes from SetBufferData at each key on */
+    desc.lpwfxFormat = (LPWAVEFORMATEX)&g_wfx;
+    desc.lpMixBins = &bins;
+    if (FAILED(DirectSoundCreateBuffer(&desc, &buf)))
+        return NULL;
+    return buf;
+}
+
 static Slot *slot_at(int slot) {
     Slot *s;
     if (slot < 0 || slot >= SLOTS)
         return NULL;
     s = &g_slots[slot];
-    if (!s->buf) {
-        DSBUFFERDESC desc;
-        DSMIXBINVOLUMEPAIR pairs[2] = {{DSMIXBIN_FRONT_LEFT, DSBVOLUME_MIN}, {DSMIXBIN_FRONT_RIGHT, DSBVOLUME_MIN}};
-        DSMIXBINS bins = {2, pairs};
-        if (!g_wfx.wfx.wFormatTag) {
-            g_wfx.wfx.wFormatTag = WAVE_FORMAT_XBOX_ADPCM;
-            g_wfx.wfx.nChannels = 1;
-            g_wfx.wfx.nSamplesPerSec = RATE;
-            g_wfx.wfx.wBitsPerSample = 4;
-            g_wfx.wfx.nBlockAlign = 36;
-            g_wfx.wfx.nAvgBytesPerSec = RATE / 64 * 36;
-            g_wfx.wfx.cbSize = sizeof g_wfx - sizeof g_wfx.wfx;
-            g_wfx.wSamplesPerBlock = 64;
-        }
-        memset(&desc, 0, sizeof desc);
-        desc.dwSize = sizeof desc;
-        desc.dwFlags = DSBCAPS_CTRLFREQUENCY | DSBCAPS_CTRLVOLUME;
-        desc.dwBufferBytes = 0; /* the data comes from SetBufferData at each key on */
-        desc.lpwfxFormat = (LPWAVEFORMATEX)&g_wfx;
-        desc.lpMixBins = &bins;
-        if (FAILED(DirectSoundCreateBuffer(&desc, &s->buf)) || !s->buf) {
-            s->buf = NULL;
+    if (!s->buf || !s->other) {
+        if (!s->buf)
+            s->buf = make_buffer();
+        if (s->buf && !s->other)
+            s->other = make_buffer();
+        if (!s->buf)
             return NULL;
-        }
         s->left = s->right = DSBVOLUME_MIN;
         s->freq = 0;
     }
@@ -286,6 +299,11 @@ void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t 
         return;
     if (s->playing)
         IDirectSoundBuffer_Stop(s->buf);
+    if (s->other) {
+        LPDIRECTSOUNDBUFFER was = s->buf;
+        s->buf = s->other;
+        s->other = was;
+    }
     IDirectSoundBuffer_SetBufferData(s->buf, (LPVOID)data, bytes);
     if (looped && loop_bytes)
         IDirectSoundBuffer_SetLoopRegion(s->buf, loop_start_bytes, loop_bytes);
@@ -324,7 +342,18 @@ void openrac_xbox_sfx_stop(int slot) {
     IDirectSoundBuffer_Stop(s->buf);
     /* Let go of the sample, which its bank may free. */
     IDirectSoundBuffer_SetBufferData(s->buf, NULL, 0);
+    if (s->other)
+        IDirectSoundBuffer_SetBufferData(s->other, NULL, 0);
     s->playing = 0;
+}
+
+int openrac_xbox_sfx_playing(int slot) {
+    DWORD status = 0;
+    if (slot < 0 || slot >= SLOTS || !g_slots[slot].buf || !g_slots[slot].playing)
+        return 0;
+    if (FAILED(IDirectSoundBuffer_GetStatus(g_slots[slot].buf, &status)))
+        return 0;
+    return (status & DSBSTATUS_PLAYING) != 0;
 }
 
 void openrac_xbox_sfx_commit(void) {

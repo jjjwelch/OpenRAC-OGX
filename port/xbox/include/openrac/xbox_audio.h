@@ -27,11 +27,13 @@ int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_s
                             uint32_t *bytes, uint32_t *loop_start_bytes, uint32_t *loop_bytes);
 void openrac_xbox_sfx_free(void *data);
 /* Voice `slot` (one per mixer voice): start a sample, change its speed (1 = 48 kHz) and left/right
- * gain, stop it; _commit once a mix hands the changes to the chip. */
+ * gain, stop it; _commit hands the changes to the chip. */
 void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t loop_start_bytes, uint32_t loop_bytes,
                            int looped, float speed, float left, float right);
 void openrac_xbox_sfx_set(int slot, float speed, float left, float right);
 void openrac_xbox_sfx_stop(int slot);
+/* Whether the chip still plays the voice (a sample that does not loop ends by itself). */
+int openrac_xbox_sfx_playing(int slot);
 void openrac_xbox_sfx_commit(void);
 #ifdef __cplusplus
 }
