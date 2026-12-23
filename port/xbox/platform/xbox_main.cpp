@@ -94,12 +94,27 @@ namespace {
     throw std::bad_alloc();
 }
 
+// The last big requests, for a debugger: how much and by which code.
+struct Big {
+    std::size_t size;
+    void* caller;
+    void* at;
+};
+
+extern "C" {
+Big openrac_xbox_big[64];
+unsigned openrac_xbox_big_n;
+}
+
 void* allocate(std::size_t size, void* caller) {
     if (size == 0) {
         size = 1;
     }
     for (;;) {
         if (void* p = openrac_xbox_take(size)) {
+            if (size >= 512u * 1024u) {
+                openrac_xbox_big[openrac_xbox_big_n++ % 64] = {size, caller, p};
+            }
             return p;
         }
         std::new_handler handler = std::get_new_handler();

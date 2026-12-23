@@ -3422,6 +3422,14 @@ void openrac_guest_clear_level_programs(void) {
     forget_answers();
 }
 
+void openrac_guest_keep_level_programs(int level) {
+    const std::scoped_lock hold(g_relocation.lock);
+
+    std::erase_if(g_relocation.level_programs, [level](const auto& kept) {
+        return kept.first != 0 && kept.first != level;
+    });
+}
+
 void openrac_guest_add_level_copies(const openrac_level_copy* copies, size_t count) {
     const std::scoped_lock hold(g_relocation.lock);
 

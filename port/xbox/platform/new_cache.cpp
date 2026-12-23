@@ -8,8 +8,9 @@
 // few kilobytes back to the system and asks for them again on the next allocation of that size
 // (RtlpFindAndCommitPages): the joint poses the game asks for, each a handful of vectors of a few
 // kilobytes made and freed, spent up to a tenth of the game's thread there (boot47). Blocks from
-// 2 KB to 512 KB are kept here instead, in lists by power-of-two size, a few of each, and handed
-// out again; smaller and larger ones go to malloc as before.
+// 2 KB to 64 KB are kept here instead, in lists by power-of-two size, a few of each, and handed out
+// again; smaller and larger ones go to malloc as before (up to 512 KB were kept once: a 256 KB
+// picture with its header then took 512).
 
 #include <cstddef>
 #include <cstdint>
@@ -20,9 +21,9 @@ extern "C" void __stdcall Sleep(unsigned long);
 namespace {
 
 constexpr std::uint32_t kHeader = 16;      // before each block: its class (keeps 16-byte alignment)
-constexpr int kFirst = 11, kLast = 19;     // classes 2 KB .. 512 KB
-// Blocks kept a class: more of the small ones, about 1.5 MB in all at most (memory is short).
-constexpr int keep_of(int c) { return c <= 14 ? 12 : c <= 16 ? 4 : 1; }
+constexpr int kFirst = 11, kLast = 16;     // classes 2 KB .. 64 KB
+// Blocks kept a class: more of the small ones, about 750 KB in all at most (memory is short).
+constexpr int keep_of(int c) { return c <= 14 ? 12 : 4; }
 constexpr std::uint32_t kDirect = 0;       // the block is malloc's own
 constexpr std::uint32_t kAligned = 0xFFFFFFFEu;  // over-aligned: malloc's pointer kept before it
 

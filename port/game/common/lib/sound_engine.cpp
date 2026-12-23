@@ -891,7 +891,11 @@ uint32_t openrac_sound_load_bank(const void* bytes, size_t size) {
 
     // A bank the player refuses is not loaded; the game gets handle 0.
     try {
+#if defined(OPENRAC_XBOX)
+        std::vector<std::uint8_t> saved_file;  // for savestates, which the console has none of
+#else
         std::vector<std::uint8_t> saved_file(p, p + whole);
+#endif
         const audio::BankHandle bank = player().load_bank(std::span(p, whole), replaced);
 
         // The player's bank and its kept file go together: one without the other is undone.

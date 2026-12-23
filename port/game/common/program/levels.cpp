@@ -31,9 +31,6 @@
 #ifdef OPENRAC_FRONTEND
 #include "scene/level.h"
 #endif
-#if defined(OPENRAC_XBOX)
-#include "openrac/xbox_gs.h"
-#endif
 
 namespace openrac::program {
 namespace {
@@ -330,11 +327,6 @@ bool level_program_from_disc(int level, std::vector<std::uint8_t>* bytes) {
 
 void load_level_program(int level) {
     crash::level_breadcrumb("level program load", level);
-#if defined(OPENRAC_XBOX)
-    // The drawn level's textures and vertices go before the new one's data comes in: the console's
-    // memory does not hold both.
-    openrac_xbox_gs_release_world();
-#endif
     char name[8];  // two digits and the end, with room to spare
 
     std::snprintf(name, sizeof(name), "%02d", level);

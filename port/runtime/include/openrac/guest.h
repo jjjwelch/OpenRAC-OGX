@@ -504,6 +504,9 @@ int openrac_guest_prepare_level_program(int level);
 int openrac_guest_restore_level_program(int level);
 /* Drops program bytes cached only for the process; the configured source can reload them. */
 void openrac_guest_clear_level_programs(void);
+/* Drops them but for level 0's (what the shared functions are written for) and level `level`'s,
+ * over 1 MB each: for a console with little memory. Between functions of the game only. */
+void openrac_guest_keep_level_programs(int level);
 
 /* Copies of a level's functions in other levels that the port translated apart (each level at its
  * own addresses, so no one host function stands for both): `address` in `level` is a copy of

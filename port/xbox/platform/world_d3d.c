@@ -2191,8 +2191,10 @@ static int order_by_need(const void *x, const void *y) {
     return a < b ? -1 : a > b;
 }
 
-/* Memory kept free for the rest of the game (posed vertices, movies, the next level's loading). */
-#define INST_FREE_FLOOR (10u * 1024u * 1024u)
+/* Memory kept free for the rest of the game while the level is played. It was 10 MB when the
+ * movies, the posed vertices and the next level's loading came out of it as well: Novalis then had
+ * nothing recorded. */
+#define INST_FREE_FLOOR (6u * 1024u * 1024u)
 
 /* Recordings that failed: Direct3D refused (0), recorded nothing (1), ran past the room given
  * (2); and retries in a block of their own (3). */
@@ -2200,8 +2202,9 @@ volatile uint32_t g_rec_fail[4];
 /* Instances drawn directly though in view: no recording (0), near enough to need the guard (1). */
 volatile uint32_t g_run_miss[2];
 
-/* Whether memory still has a piece of `bytes` in one block (textures and movie frames need one). */
-#define INST_PIECE_FLOOR (1024u * 1024u)
+/* Whether memory still has a piece of `bytes` in one block: the 2D picture's textures need one of
+ * 256 KB (1 MB was kept for the movies' frames, which have their own memory now). */
+#define INST_PIECE_FLOOR (256u * 1024u)
 static int piece_free(uint32_t bytes) {
     void *p = XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
     if (!p)

@@ -15,6 +15,10 @@
 #include "openrac/host_env.h"
 #include "openrac/sound_engine.h"
 #include "rac1.h"
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_gs.h"
+int openrac_game_loaded_overlay(void);
+#endif
 
 /* InitDma: sets the DMA controller's priority bit, enables it and clears the
  * tag address of the VIF0, VIF1, GIF, IPU and SPR channels. The port has no
@@ -79,6 +83,16 @@ uint32_t openrac_lib_wad_decompress(const uint8_t* src, uint8_t* dst, uint32_t c
 int func_0020C468(int src, int dst) {
     const uint32_t end_of_ram = openrac_guest_ram_size;
     const gaddr to = (gaddr)dst;
+
+#if defined(OPENRAC_XBOX)
+    /* A level's core data, over 4 MB packed (its gameplay file, which every death reads again, is
+     * a small part of that): the game is changing levels. What is drawn of the last one, and the
+     * programs of those before, go first: the console's memory does not hold both. */
+    if (((const uint8_t*)G(src))[0] == 'W' && *(const uint32_t*)G(src + 3) > 4u * 1024u * 1024u) {
+        openrac_xbox_gs_release_world();
+        openrac_guest_keep_level_programs(openrac_game_loaded_overlay());
+    }
+#endif
 
     const uint32_t made = openrac_lib_wad_decompress(
         (const uint8_t*)G(src), (uint8_t*)G(to), to < end_of_ram ? end_of_ram - to : 0
