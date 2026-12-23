@@ -597,7 +597,9 @@ extern "C" void openrac_gsview_frame(
     static bool played;
     // The picture has not taken the last frame yet (it is behind): reading the world, posing and
     // handing a new frame over would only replace that one. The time goes to the picture instead.
-    bool behind = openrac_xbox_gs_waiting() != 0;
+    // A boot picture comes in one frame, and the game then loads for seconds: it goes over a frame
+    // still waiting, never dropped for it.
+    bool behind = openrac_xbox_gs_waiting() != 0 && g_boot_rows == 0;
     // The drawing thread is below the game's: where the game alone takes the whole processor (a
     // crowd of enemies: 19 ms of each 17 ms tick) it got a fifteenth of it, and the screen moved
     // once a second (boot106). A frame that has waited 80 ms is given up to 40 ms: the game runs
@@ -774,6 +776,17 @@ extern "C" void openrac_gsview_frame(
     take_own(s, !behind);
     const std::uint64_t t2 = cycles();
     g_spent_world += t2 - t1;
+    // Setting up the title, the game clears its frame buffers to green, a frame the PS2 does not
+    // show; here it stayed up while the title's scene loaded. Before the first level, a frame of
+    // plain fills alone is black.
+    if (!played && s.frame.world_at < 0
+        && std::all_of(s.frame.draws.begin(), s.frame.draws.end(), [](const Draw& d) {
+               return d.target == 0 && d.own == 0 && d.state.texture == 0 && !d.state.blend;
+           })) {
+        for (Vertex& v : s.frame.vertices) {
+            v.rgba &= 0xFF000000u;
+        }
+    }
     hand_over(s, !behind);
     g_own.erase(std::remove_if(g_own.begin(), g_own.end(), [](const OwnMoby& w) { return w.age > 3; }), g_own.end());
     g_spent_hand += cycles() - t2;
