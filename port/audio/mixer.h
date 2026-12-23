@@ -190,6 +190,7 @@ private:
     std::uint32_t m_hw_generation = 0;  // The key on the hardware voice plays.
     PcmData m_hw_sample;                // The sample it plays: kept until the chip lets it go.
     bool m_hw_on = false;               // True while the hardware voice plays.
+    bool m_hw_runs_out = false;         // The books reached the sample's end: the chip plays it out.
 #endif
 };
 

@@ -268,6 +268,9 @@ struct Stream {
     std::int32_t volume = audio::kFullVolume;       // The game's volume for it.
     std::int32_t group = 1;                         // Its volume group.
     bool paused = false;                            // True while the game has it paused.
+    // Paused with its volume group (snd_PauseAllSoundsInGroup), apart from its own pause: one the
+    // game started paused stays so when the group continues.
+    bool group_paused = false;
     bool held_paused = false;                       // Its pause while the music is held.
     std::int32_t held_volume = audio::kFullVolume;  // Its volume while the music is held.
     // The output frames in which it has moved on (to count its share of the frames not heard).
@@ -467,7 +470,7 @@ void mix_streams(std::span<float> out) {
         const double eased_by = frames > 0 ? (gain_to[group] - eased_from) / frames : 0.0;
 
         // Fills the buffer part after part; `f` moves in the inner loop; a part not ready stops it.
-        for (std::size_t f = 0; f < frames && !s.parts.empty() && !s.paused;) {
+        for (std::size_t f = 0; f < frames && !s.parts.empty() && !s.paused && !s.group_paused;) {
             const Track& t = *s.parts.front().track;
             const Track* left = s.parts.front().left.get();
 
@@ -580,7 +583,7 @@ void mix_streams(std::span<float> out) {
                             * gain_to[static_cast<std::size_t>(st.group)];
         const bool loops = st.parts.front().loop && st.parts.size() == 1;
         openrac_xbox_music_want(&st, &t, t.hardware_sector, st.position, loops ? 1 : 0, gain,
-                                (st.paused || (g_music_held && st.group == 1)) ? 1 : 0);
+                                (st.paused || st.group_paused || (g_music_held && st.group == 1)) ? 1 : 0);
     }
     openrac_xbox_music_end();
 #endif
@@ -1234,12 +1237,26 @@ void openrac_sound_pause_groups(uint32_t mask) {
     std::lock_guard lock(g_lock);
 
     player().pause_groups(mask);
+
+    // The library pauses a group's streams with its sounds: the speech (group 2) while the pause
+    // menu or a vendor is open.
+    for (auto& s : g_streams) {
+        if ((mask >> (s->group & 31) & 1) != 0) {
+            s->group_paused = true;
+        }
+    }
 }
 
 void openrac_sound_continue_groups(uint32_t mask) {
     std::lock_guard lock(g_lock);
 
     player().continue_groups(mask);
+
+    for (auto& s : g_streams) {
+        if ((mask >> (s->group & 31) & 1) != 0) {
+            s->group_paused = false;
+        }
+    }
 }
 
 uint32_t openrac_sound_command(uint32_t command, const void* data, uint32_t size) {
@@ -1522,7 +1539,7 @@ int32_t openrac_stream_remaining_ms(uint32_t stream) {
 
     // Only a stream that moved on in the frames not heard yet has any of them still to come.
     const double ahead_ms =
-        t.ready && !s->paused && !(g_music_held && s->group == 1)
+        t.ready && !s->paused && !s->group_paused && !(g_music_held && s->group == 1)
             ? static_cast<double>(std::min(unheard, s->mixed)) * 1000.0 / audio::kOutputRate
             : 0.0;
 
@@ -1639,6 +1656,17 @@ void openrac_sound_render_float(float* interleaved, size_t frames) {
         std::erase_if(g_ended, [heard](const Ended& e) { return e.at <= heard; });
     }
 }
+
+#if defined(OPENRAC_XBOX)
+void openrac_sound_advance_hardware(size_t frames) {
+    std::lock_guard lock(g_lock);
+
+    // While the port's menu holds the game, the sounds stay where they are.
+    if (!g_sound_held) {
+        player().advance_hardware(frames);
+    }
+}
+#endif
 
 void openrac_sound_render(int16_t* interleaved, size_t frames) {
     // The mix in float, through the one limiter, to 16 bits.

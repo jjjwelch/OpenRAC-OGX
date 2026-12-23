@@ -217,6 +217,9 @@ void Voice::key_on(PcmData sample, float speed, const EnvelopeShape& shape) {
     set_speed(speed);
     m_reverb = false;
     ++m_generation;
+#if defined(OPENRAC_XBOX)
+    m_hw_runs_out = false;
+#endif
     m_envelope.attack(shape);
 
     // Nothing to play: the voice ends at once.
@@ -248,6 +251,7 @@ void Voice::advance(std::size_t frames) {
             m_position = start + std::fmod(m_position - n, span);
         } else {
             m_envelope.stop();
+            m_hw_runs_out = true;
         }
     }
 }
@@ -255,6 +259,11 @@ void Voice::advance(std::size_t frames) {
 void Voice::sync_hardware(int slot) {
     const bool want = active() && m_sample && m_sample->xbox != nullptr;
     if (!want) {
+        // The chip starts a sample some milliseconds after the books do: one that ends by itself is
+        // left to, or its end was cut off.
+        if (m_hw_on && m_hw_runs_out && m_hw_generation == m_generation && openrac_xbox_sfx_playing(slot)) {
+            return;
+        }
         if (m_hw_on) {
             openrac_xbox_sfx_stop(slot);
             m_hw_on = false;
@@ -264,7 +273,16 @@ void Voice::sync_hardware(int slot) {
     }
     // Not-a-number from upstream (boot70's level mix was all NaN) is silence, not a fault.
     auto clean = [](float v) { return std::isfinite(v) && v > 0.0f ? v : 0.0f; };
-    const float level = clean(m_envelope.level());
+    float level = clean(m_envelope.level());
+    // The chip is set only every few milliseconds, and a click's attack is shorter: the level the
+    // attack reaches in the next 10 ms, or the click starts too quietly or, set late, stays so.
+    if (m_envelope.phase() == EnvelopePhase::Attack) {
+        Envelope ahead = m_envelope;
+        for (std::size_t k = 0; k < static_cast<std::size_t>(kOutputRate) / 100 && ahead.phase() == EnvelopePhase::Attack; ++k) {
+            ahead.run();
+        }
+        level = std::max(level, clean(ahead.level()));
+    }
     const float left = clean(m_gain[0]) * level, right = clean(m_gain[1]) * level;
     const float speed = std::isfinite(m_speed) ? m_speed : 0.0f;
     if (!m_hw_on || m_hw_generation != m_generation) {

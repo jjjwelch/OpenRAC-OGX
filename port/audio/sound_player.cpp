@@ -576,21 +576,8 @@ void SoundPlayer::continue_groups(std::uint32_t mask) {
 
 void SoundPlayer::render(std::span<float> interleaved) {
 #if defined(OPENRAC_XBOX)
-    // The Xbox's voices are its sound chip's (xbox/platform/sfx_xbox.c): the library's ticks come
-    // at the same frames, the voices' books move between them, and the hardware is set after each
-    // stretch. Nothing is mixed here, so the buffer is silence.
+    // The Xbox's voices are its sound chip's, moved on by advance_hardware: nothing to mix.
     std::fill(interleaved.begin(), interleaved.end(), 0.0f);
-    std::size_t left = interleaved.size() / 2;
-    while (left > 0) {
-        if (m_frame_in_tick == 0) {
-            tick();
-        }
-        const std::size_t run = std::min<std::size_t>(left, static_cast<std::size_t>(kFramesPerTick - m_frame_in_tick));
-        m_mixer.advance(run);
-        m_frame_in_tick = static_cast<decltype(m_frame_in_tick)>((m_frame_in_tick + run) % kFramesPerTick);
-        left -= run;
-        m_mixer.sync_hardware();
-    }
     return;
 #endif
     // One iteration per stereo frame; a trailing odd sample is left alone.
@@ -608,6 +595,23 @@ void SoundPlayer::render(std::span<float> interleaved) {
         interleaved[i + 1] = out[1];
     }
 }
+
+#if defined(OPENRAC_XBOX)
+void SoundPlayer::advance_hardware(std::size_t left) {
+    // The library's ticks, the voices' books between them, and the hardware set after each stretch
+    // (xbox/platform/sfx_xbox.c).
+    while (left > 0) {
+        if (m_frame_in_tick == 0) {
+            tick();
+        }
+        const std::size_t run = std::min<std::size_t>(left, static_cast<std::size_t>(kFramesPerTick - m_frame_in_tick));
+        m_mixer.advance(run);
+        m_frame_in_tick = static_cast<decltype(m_frame_in_tick)>((m_frame_in_tick + run) % kFramesPerTick);
+        left -= run;
+        m_mixer.sync_hardware();
+    }
+}
+#endif
 
 void SoundPlayer::tick() {
     ++m_ticks;

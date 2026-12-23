@@ -93,6 +93,11 @@ void openrac_stream_set_volume(uint32_t stream, int32_t volume);
  * audio/limiter.h); the 16-bit form mixes, limits and converts (OPENRAC_AUDIO_TICKED, tests). */
 void openrac_sound_render_float(float* interleaved, size_t frames);
 void openrac_sound_render(int16_t* interleaved, size_t frames);
+#if defined(OPENRAC_XBOX)
+/* The Xbox: `frames` (48 kHz) of time for the sound effects, which its sound chip plays; the two
+ * above mix only the streams there. */
+void openrac_sound_advance_hardware(size_t frames);
+#endif
 /* While held (the port's menu holds the game), the sounds and the streams stop where they are and
  * the mix is silence: no voice, envelope or stream moves on, so they stay in step with the game. */
 void openrac_sound_hold(int held);

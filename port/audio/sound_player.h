@@ -154,6 +154,12 @@ public:
     // Renders interleaved stereo at 48 kHz (float, 1 = full scale, unlimited), running the
     // scripts every 200 frames.
     void render(std::span<float> interleaved);
+#if defined(OPENRAC_XBOX)
+    // The Xbox, whose sound chip plays the tones: `frames` more 48 kHz frames of the scripts and the
+    // voices' books, and the chip's voices set from them. Called every few milliseconds with the
+    // time that has passed: 20 ms at once ran a click's whole envelope in an instant.
+    void advance_hardware(std::size_t frames);
+#endif
     // One script tick, without rendering (tests, and callers that mix).
     void tick();
 
