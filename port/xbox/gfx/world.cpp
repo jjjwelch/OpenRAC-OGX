@@ -123,7 +123,10 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
         both = drawn;
         for (unsigned back = 1; back <= 6 && back <= g_moby_hold; ++back) {
             for (const std::uint32_t at : older[(turn - back) % 6]) {
-                if (ram[at + 0x20] < 0x80 && std::find(both.begin(), both.end(), at) == both.end()) {
+                // One the game has hidden since (mode bits 0x81) goes at once: Ratchet, hidden as
+                // the vendor opens, was still in the picture its screen keeps of the world.
+                if (ram[at + 0x20] < 0x80 && (ram[at + 0x34] & 0x81) == 0
+                    && std::find(both.begin(), both.end(), at) == both.end()) {
                     both.push_back(at);
                 }
             }

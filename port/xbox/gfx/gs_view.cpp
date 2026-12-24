@@ -15,6 +15,7 @@
 #include <string>
 #include <unordered_map>
 
+#include "common/log.h"
 #include "renderer/direct/gs.h"
 #include "renderer/textures/texture.h"
 
@@ -1008,10 +1009,20 @@ struct Translator::Impl {
         // whole height.
         target_now = 0;
         const bool narrow = fr.fbw * 64 < static_cast<std::uint32_t>(out->width);
+        // A picture as tall as the screen has to fit the chip's memory (512 pages; 8 across, 32 rows
+        // a page at 32 bits, 64 at 16): a full scissor left set over a panel's page near the end of
+        // it made that page the screen's for good, and the vendor's monitors, whose panels are
+        // there, stayed black with their contents drawn over the screen (boot109).
+        const std::uint32_t rows_a_page = static_cast<int>(fr.psm) <= 1 ? 32 : 64;
+        const bool fits = fr.fbp + fr.fbw * (257 / rows_a_page) <= 512;
         if (!narrow && sc.y1 >= 256 && std::find(tall_pages.begin(), tall_pages.end(), fr.fbp) == tall_pages.end()) {
-            tall_pages.push_back(fr.fbp);  // a page the screen is drawn in: never a panel
+            if (fits) {
+                tall_pages.push_back(fr.fbp);  // a page the screen is drawn in: never a panel
+            }
+            openrac::log::info("picture: page {:x} drawn in full height ({} units wide, format {}, rows {}-{}){}",
+                               fr.fbp, fr.fbw, static_cast<int>(fr.psm), sc.y0, sc.y1, fits ? "" : ": a panel's");
         }
-        if (narrow || (sc.y1 < 256 && std::find(tall_pages.begin(), tall_pages.end(), fr.fbp) == tall_pages.end())) {
+        if (narrow || !fits || (sc.y1 < 256 && std::find(tall_pages.begin(), tall_pages.end(), fr.fbp) == tall_pages.end())) {
             ++out->stats.offscreen;
             target_now = fr.fbp + 1;
             bool listed = false;
@@ -1883,6 +1894,11 @@ void Translator::forget_texels(std::uint32_t id) {
     if (it != m->store.end()) {
         std::vector<std::uint32_t>().swap(it->second.tex.rgba);
     }
+}
+
+std::uint32_t Translator::texture_at(std::uint64_t tex0) {
+    const auto* c = m->texture_for(tex0);
+    return c != nullptr ? c->id : 0;
 }
 
 std::string Translator::texture_key(std::uint32_t id) const {

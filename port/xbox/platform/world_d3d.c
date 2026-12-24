@@ -2877,7 +2877,8 @@ static DWORD lerp_colour(DWORD a, DWORD b, float t) {
 static void clip_flush(const XlvSubmesh *sub, int sky) {
     if (g_clip_count == 0)
         return;
-    submesh_state(sub, sky);
+    if (sub) /* NULL: a world quad's, its state set */
+        submesh_state(sub, sky);
     D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, g_clip_count, g_clip, sizeof(ClipVertex));
     g_clip_tris += g_clip_count / 3;
     g_clip_count = 0;
@@ -3064,10 +3065,10 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
  * coordinates fetched from the GPU's memory (`gpu`, its submesh's vertices; `colours` the
  * instance's own from `at`, or NULL), clipped to the guard frustum and queued (clip_flush). */
 static int g_clip_lit; /* the triangles clipped are a moby's: g_lit lights them */
+static void clip_corners(const Corner *c3, const XlvSubmesh *sub, int sky);
 static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uint8_t *gpu, const DWORD *colours,
                           uint32_t at, const XlvSubmesh *sub, int sky) {
-    Corner poly[2][9];
-    int n, plane, a, r, k;
+    int plane, k;
     /* Wholly outside one of the planes it is clipped to: the clipping keeps nothing of it
      * (the same test it makes), so its colours are not fetched from the GPU's memory. */
     for (plane = 0; plane < 5; ++plane)
@@ -3088,7 +3089,13 @@ static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uin
         c3[k].v.u = p[1];
         c3[k].v.v = p[2];
     }
-    /* Clipped to the five planes in turn. */
+    clip_corners(c3, sub, sky);
+}
+
+/* A triangle with its colours and texture coordinates, clipped to the five planes in turn. */
+static void clip_corners(const Corner *c3, const XlvSubmesh *sub, int sky) {
+    Corner poly[2][9];
+    int n, plane, a, r;
     memcpy(poly[0], c3, 3 * sizeof *c3);
     n = 3;
     for (plane = 0; plane < 5 && n >= 3; ++plane) {
@@ -3277,6 +3284,55 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
 /* The clipped pieces through the same shader as the rest (world-space corners, identity rows):
  * depth worked out the same way, so a piece and the triangles beside or under it (a path over the
  * ground) do not fight over which is in front, as with the fixed pipeline's own arithmetic. */
+static void clip_shader(void);
+static int same_look(const openrac_gs_draw *a, const openrac_gs_draw *b) {
+    return a->texture == b->texture && a->tcc == b->tcc && a->tfx == b->tfx && a->linear == b->linear
+           && a->clamp_u == b->clamp_u && a->clamp_v == b->clamp_v && a->a == b->a && a->b == b->b && a->c == b->c
+           && a->d == b->d && a->fix == b->fix;
+}
+
+/* openrac_gs_world's quads: clipped here (a quad may reach past the camera), drawn like the
+ * clipped triangles, a run of one look at a time. No fog, as the game sends none with them. */
+static void world_quads(const openrac_gs_world *c) {
+    const openrac_gs_draw *look = NULL;
+    uint32_t i;
+    int k, ready = 0;
+    clip_flush(NULL, 0);
+    g_fade = 0x80;
+    fade_state();
+    clip_shader();
+    D3DDevice_SetVertexShaderConstant(10, g_fog_none, 1);
+    for (i = 0; i < c->quad_count; ++i) {
+        const openrac_gs_quad *q = &c->quads[i];
+        Corner at[4], tri[3];
+        if (!look || !same_look(look, &q->state)) {
+            clip_flush(NULL, 0);
+            look = &q->state;
+            ready = openrac_xbox_gs_quad_state(look);
+        }
+        if (!ready)
+            continue;
+        for (k = 0; k < 4; ++k) {
+            at[k].v.x = q->corner[k][0];
+            at[k].v.y = q->corner[k][1];
+            at[k].v.z = q->corner[k][2];
+            at[k].v.colour = q->colour[k];
+            at[k].v.u = q->st[k][0];
+            at[k].v.v = q->st[k][1];
+            to_view(&at[k]);
+        }
+        memcpy(tri, at, sizeof tri);
+        clip_corners(tri, NULL, 0);
+        memcpy(tri, at + 1, sizeof tri);
+        clip_corners(tri, NULL, 0);
+    }
+    clip_flush(NULL, 0);
+    forget_state();
+    D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+}
+
 static void clip_shader(void) {
     static const float rows[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     D3DDevice_SetVertexShader(g_shader_own);
@@ -3952,6 +4008,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         g_clip_lit = 0;
     }
+
+    /* The pictures the game's callbacks put in the world, in its order. */
+    if (c->quad_count && shaders)
+        world_quads(c);
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
     PART(4);

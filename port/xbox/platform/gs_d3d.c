@@ -170,6 +170,12 @@ void openrac_xbox_gs_evict(uint32_t id) {
     LeaveCriticalSection(&g_box);
 }
 
+/* The picture the game keeps of its world: asked for; 1 its world is in g_snap_world, 2 the last one
+ * drawn will do. The world is kept apart, as its frame may never be drawn (another comes first), and
+ * the one drawn last is a tick too old: Ratchet, hidden as the vendor opens, was in it. */
+static volatile LONG g_snap_wanted, g_snap_due;
+static openrac_gs_world g_snap_world;
+
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
                             const openrac_gs_target *targets, uint32_t target_count,
@@ -186,6 +192,20 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         g_next.nd = draw_count;
         g_next.nt = target_count < 16 ? target_count : 16;
         memcpy(g_next.t, targets, g_next.nt * sizeof(openrac_gs_target));
+        /* The game read its frame back: the first world after that is the one it read. */
+        if (g_snap_wanted) {
+            static int without;
+            if (world && world->valid && world->world_at >= 0) {
+                g_snap_world = *world;
+                InterlockedExchange(&g_snap_due, 1);
+                InterlockedExchange(&g_snap_wanted, 0);
+                without = 0;
+            } else if (++without >= 3) { /* none coming: the last one drawn */
+                InterlockedExchange(&g_snap_due, 2);
+                InterlockedExchange(&g_snap_wanted, 0);
+                without = 0;
+            }
+        }
         if (world)
             g_next.world = *world;
         else
@@ -497,10 +517,13 @@ static Target g_targets[16];
 void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
 static D3DTexture *g_snap;
 static D3DSurface *g_snap_surf;
-static volatile LONG g_snap_wanted;
 
 void openrac_xbox_gs_snapshot(void) {
     InterlockedExchange(&g_snap_wanted, 1);
+}
+
+int openrac_xbox_gs_snapshot_wanted(void) {
+    return g_snap_wanted != 0;
 }
 
 /* The depth buffer the small pictures' mobys are drawn with (a menu's Ratchet, an item): 512 KB,
@@ -777,6 +800,18 @@ static void set_state(const openrac_gs_draw *d, int depth_wanted, float sx, floa
     D3DDevice_SetScissors(1, FALSE, &sc);
 }
 
+int openrac_xbox_gs_quad_state(const openrac_gs_draw *state) {
+    if (state->texture && !tex_find(state->texture, 0))
+        return 0;
+    set_state(state, 0, 1.0f, 1.0f, 0, 0);
+    D3DDevice_SetScissors(0, FALSE, NULL);
+    D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+    D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+    D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    return 1;
+}
+
 /* An upload there was no memory for, back in the queue for the next picture, unless the texture has
  * been sent anew or let go since. */
 static void upload_again(Upload *u) {
@@ -817,9 +852,11 @@ int openrac_xbox_gs_render(void *device) {
     /* The game read its frame buffer back since the last frame: the last frame's world drawn again
      * on its own and kept, as the PS2's buffer held it before the counters and the health went over
      * it (boot105 and before kept what the screen showed, those with it). No world: the screen. */
-    if (InterlockedExchange(&g_snap_wanted, 0)) {
+    const LONG snap_due = InterlockedExchange(&g_snap_due, 0);
+    if (snap_due) {
+        const openrac_gs_world *kept = snap_due == 1 ? &g_snap_world : g_now_p ? &g_now.world : NULL;
         snapshot_make();
-        if (g_snap && g_now_p && g_now.world.valid && g_now.world.world_at >= 0) {
+        if (g_snap && kept && kept->valid && kept->world_at >= 0) {
             back = D3DDevice_GetBackBuffer2(0);
             depth = D3DDevice_GetDepthStencilSurface2();
             D3DDevice_SetRenderTarget(back, depth);
@@ -831,7 +868,7 @@ int openrac_xbox_gs_render(void *device) {
             D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
             D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
             D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-            openrac_xbox_world_render(&g_now.world);
+            openrac_xbox_world_render(kept);
             D3DDevice_EndScene();
             D3DDevice_CopyRects(back, NULL, 0, g_snap_surf, NULL);
             D3DSurface_Release(back);

@@ -56,6 +56,7 @@ extern "C" void openrac_gsview_frame(
 );
 #if defined(OPENRAC_XBOX)
 extern "C" void openrac_xbox_gs_snapshot(void);  // xbox/platform/gs_d3d.c
+extern "C" void openrac_gsview_quad(const openrac_game_quad* quad);
 extern "C" void openrac_gsview_mobys(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t list, int count, std::uint32_t at
 );
@@ -729,6 +730,8 @@ void openrac_game_effect_quad(const openrac_game_quad* quad) {
                 std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), *quad
             );
         }
+#elif defined(OPENRAC_GS_VIEW) && defined(OPENRAC_XBOX)
+        openrac_gsview_quad(quad);
 #else
         (void)quad;
 #endif

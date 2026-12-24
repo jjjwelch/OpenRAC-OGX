@@ -91,6 +91,17 @@ typedef struct openrac_gs_own {
     openrac_gs_light light;
 } openrac_gs_own;
 
+/* A picture the game's draw callbacks put in its world (openrac_game_quad: glows, beams, round
+ * shadows, the planet a flight goes to): corners in game units, the strip 0 1 2, 1 2 3; colours
+ * 0xAARRGGBB with 0x80 whole; `state` its texture, filter, wrapping and blend. */
+#define OPENRAC_GS_QUADS 256
+typedef struct openrac_gs_quad {
+    float corner[4][3];
+    uint32_t colour[4];
+    float st[4][2];
+    openrac_gs_draw state;
+} openrac_gs_quad;
+
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
     float eye[3], forward[3], left[3], up[3];
@@ -124,6 +135,8 @@ typedef struct openrac_gs_world {
      * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
     uint32_t own_count;
     openrac_gs_own own[OPENRAC_GS_OWN];
+    uint32_t quad_count;
+    openrac_gs_quad quads[OPENRAC_GS_QUADS];
     uint32_t fog_colour;
     float fog_near, fog_far, fog_near_f, fog_far_f;
 } openrac_gs_world;
@@ -139,6 +152,10 @@ void openrac_xbox_own_end(void);
 void openrac_xbox_own_frame(void);
 /* The game thread: whether the loaded level's file has a skin for moby class `class_id` (worth
  * working its joint palette out for; the render thread poses only those). */
+int openrac_xbox_gs_snapshot_wanted(void); /* 1: the next world is the one the game reads back */
+/* The world pass: the state `state` asks for, tested against the world's depth and not written; 0
+ * when its texture is not there (gs_d3d.c). */
+int openrac_xbox_gs_quad_state(const openrac_gs_draw *state);
 int openrac_xbox_world_skinned(int level, int32_t class_id);
 /* Render thread: lets the loaded level go (frames have stopped drawing a world for a while). */
 void openrac_xbox_world_idle(void);

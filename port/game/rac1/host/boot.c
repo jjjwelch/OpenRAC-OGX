@@ -458,6 +458,11 @@ static void skip(void) {
     }
 }
 
+/* Whether the flight through space plays (skip's test): its world is the flight's, not a level's. */
+int rac1_in_flight(void) {
+    return flight_frames > 0 && !ship_scene() && GREF(int, SHIP_STATE) == SHIP_FLIGHT;
+}
+
 /* Hands the port this game's answers to the shared host's callbacks, before main. */
 __attribute__((constructor)) static void install_direct_start(void) {
 #ifdef RAC1_MC_COMMAND

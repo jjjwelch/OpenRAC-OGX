@@ -451,7 +451,7 @@ def convert(level_dir, out_dir):
 
     # The terrain: one mesh per fragment, where it is.
     terrain = Glb(level_dir / manifest["terrain"])
-    for node in terrain.json["nodes"]:
+    for node in terrain.json.get("nodes", []):  # the flight has no terrain
         if "mesh" not in node:
             continue
         mesh, _ = w.add_mesh(terrain, terrain.json["meshes"][node["mesh"]])

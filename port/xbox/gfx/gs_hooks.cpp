@@ -77,6 +77,7 @@ State& state() {
 #if defined(OPENRAC_XBOX)
 static_assert(sizeof(openrac_gs_vertex) == sizeof(Vertex), "the mailbox's vertex is gs_view's");
 std::vector<openrac_gs_draw> g_draws;
+extern "C" int rac1_in_flight(void);  // game/rac1/host/boot.c
 openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
 
@@ -130,6 +131,129 @@ void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector
             }
         }
     }
+}
+
+// The pictures the game put in its world since the last frame (openrac_gsview_quad), and their
+// textures. One with its pixels in the game's memory (the effect textures, paged through the chip a
+// few at a time) is read from there, under an id of its own; any other is the chip's.
+std::vector<openrac_game_quad> g_quads;
+struct QuadTexture {
+    std::uint32_t id = 0, hash = 0;
+    std::uint64_t last_used = 0;
+    bool checked = false;  // looked at this frame
+};
+std::unordered_map<std::uint64_t, QuadTexture> g_quad_textures;
+constexpr std::uint32_t kQuadTexture = 0x60000000u;
+
+std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_size, const openrac_game_quad& q) {
+    const int lw = static_cast<int>((q.tex0 >> 26) & 0xF), lh = static_cast<int>((q.tex0 >> 30) & 0xF);
+    const std::uint32_t pixels = q.pixels & (ram_size - 1), clut = q.clut & (ram_size - 1);
+    if (q.source == 0 || q.pixels == 0 || q.clut == 0 || lw > 8 || lh > 8 || pixels + (1u << (lw + lh)) > ram_size
+        || clut + 1024 > ram_size) {
+        const std::uint32_t id = s.translator.texture_at(q.tex0);
+        const Texture* t = id != 0 ? s.translator.texture(id) : nullptr;
+        if (t == nullptr) {
+            return 0;
+        }
+        auto it = s.sent.find(id);
+        if (!t->rgba.empty() && (it == s.sent.end() || it->second != t->version)) {
+            openrac_xbox_gs_upload(id, t->width, t->height, t->rgba.data());
+            s.sent[id] = t->version;
+            s.translator.forget_texels(id);
+        }
+        return id;
+    }
+    static std::uint32_t next = kQuadTexture;
+    const std::uint64_t key = (std::uint64_t{pixels} << 32) ^ (std::uint64_t{clut} << 4) ^ static_cast<unsigned>(lw)
+                              ^ (static_cast<unsigned>(lh) << 28);
+    QuadTexture& t = g_quad_textures[key];
+    t.last_used = s.frames;
+    if (t.checked) {
+        return t.id;
+    }
+    t.checked = true;
+    const int w = 1 << lw, h = 1 << lh;
+    std::uint32_t hash = 2166136261u, word;
+    for (std::uint32_t k = 0; k < 1024; k += 4) {
+        std::memcpy(&word, ram + clut + k, 4);
+        hash = (hash ^ word) * 16777619u;
+    }
+    for (std::uint32_t k = 0; k + 4 <= static_cast<std::uint32_t>(w * h); k += 16) {
+        std::memcpy(&word, ram + pixels + k, 4);
+        hash = (hash ^ word) * 16777619u;
+    }
+    if (t.id != 0 && t.hash == hash) {
+        return t.id;
+    }
+    if (t.id != 0) {
+        openrac_xbox_gs_evict(t.id);
+    }
+    t.id = ++next;
+    t.hash = hash;
+    static std::vector<std::uint32_t> rgba;
+    rgba.resize(static_cast<std::size_t>(w) * h);
+    for (int k = 0; k < w * h; ++k) {
+        const std::uint32_t i = ram[pixels + static_cast<std::uint32_t>(k)];
+        // The palette's rows 8 to 15 and 16 to 23 of each 32 are swapped (CSM1).
+        std::memcpy(&word, ram + clut + 4 * ((i & 0xE7u) | ((i & 8u) << 1) | ((i & 16u) >> 1)), 4);
+        rgba[static_cast<std::size_t>(k)] = (word & 0xFFFFFFu) | (std::min<std::uint32_t>((word >> 24) * 2, 255) << 24);
+    }
+    openrac_xbox_gs_upload(t.id, w, h, rgba.data());
+    return t.id;
+}
+
+void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool keep) {
+    if (keep) {
+        g_world.quad_count = 0;
+        for (auto& [key, t] : g_quad_textures) {
+            t.checked = false;
+        }
+        for (const openrac_game_quad& q : g_quads) {
+            if (g_world.quad_count == OPENRAC_GS_QUADS) {
+                break;
+            }
+            openrac_gs_quad& o = g_world.quads[g_world.quad_count];
+            bool finite = true;
+            for (int k = 0; k < 4; ++k) {
+                for (int i = 0; i < 3; ++i) {
+                    o.corner[k][i] = q.corner[k][i];
+                    finite = finite && std::isfinite(q.corner[k][i]) && std::fabs(q.corner[k][i]) < 1.0e6f;
+                }
+                const std::uint32_t c = q.rgba[k];
+                o.colour[k] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+                o.st[k][0] = q.st[k][0];
+                o.st[k][1] = q.st[k][1];
+            }
+            if (!finite) {
+                continue;
+            }
+            o.state = {};
+            o.state.texture = quad_texture(s, ram, ram_size, q);
+            if (o.state.texture == 0) {
+                continue;
+            }
+            o.state.tcc = (q.tex0 >> 34) & 1;
+            o.state.tfx = (q.tex0 >> 35) & 3;
+            o.state.linear = (q.tex1 >> 5) & 1;
+            o.state.clamp_u = (q.clamp & 3) == 1 || (q.clamp & 3) == 2;
+            o.state.clamp_v = ((q.clamp >> 2) & 3) == 1 || ((q.clamp >> 2) & 3) == 2;
+            o.state.blend = 1;
+            o.state.a = q.alpha & 3;
+            o.state.b = (q.alpha >> 2) & 3;
+            o.state.c = (q.alpha >> 4) & 3;
+            o.state.d = (q.alpha >> 6) & 3;
+            o.state.fix = (q.alpha >> 32) & 0xFF;
+            ++g_world.quad_count;
+        }
+        std::erase_if(g_quad_textures, [&](const auto& e) {
+            if (e.second.last_used + 60 >= s.frames) {
+                return false;
+            }
+            openrac_xbox_gs_evict(e.second.id);
+            return true;
+        });
+    }
+    g_quads.clear();
 }
 
 // The menus' own mobys (openrac_gsview_mobys) not drawn yet: each with its place in the display list
@@ -454,7 +578,8 @@ extern "C" void openrac_gsview_mobys(
         return;
     }
     const float width = 2.0f * view.focal_x * view.tan_half_fov_x, height = 2.0f * view.focal_y * view.tan_half_fov_y;
-    if (width > 500.0f && width < 524.0f) {
+    // (The vendor's monitors are 512 wide too, but 128 tall: boot109's tiny salesman.)
+    if (width > 500.0f && width < 524.0f && height > 300.0f) {
         focal_x = view.focal_x;
         focal_y = view.focal_y;
     }
@@ -496,6 +621,12 @@ extern "C" void openrac_gsview_mobys(
             }
         }
         g_own.push_back(std::move(w));
+    }
+}
+
+extern "C" void openrac_gsview_quad(const openrac_game_quad* quad) {
+    if (g_quads.size() < 2 * OPENRAC_GS_QUADS) {
+        g_quads.push_back(*quad);
     }
 }
 
@@ -550,6 +681,13 @@ extern "C" void openrac_gsview_frame(
     s.translator.frame(ram, ram_size, tag, s.frame);
     g_spent_translate += cycles() - t0;
     ++s.frames;
+#if defined(OPENRAC_XBOX)
+    // The flight between planets has a world with no terrain, whose draw would mark its place.
+    const bool flight = rac1_in_flight() != 0;
+    if (flight) {
+        s.world_frame = frame_number;
+    }
+#endif
     if (frame_number - s.world_frame <= 3) {
         place_world(s.frame);
     }
@@ -600,7 +738,7 @@ extern "C" void openrac_gsview_frame(
     // handing a new frame over would only replace that one. The time goes to the picture instead.
     // A boot picture comes in one frame, and the game then loads for seconds: it goes over a frame
     // still waiting, never dropped for it.
-    bool behind = openrac_xbox_gs_waiting() != 0 && g_boot_rows == 0;
+    bool behind = openrac_xbox_gs_waiting() != 0 && g_boot_rows == 0 && openrac_xbox_gs_snapshot_wanted() == 0;
     // The drawing thread is below the game's: where the game alone takes the whole processor (a
     // crowd of enemies: 19 ms of each 17 ms tick) it got a fifteenth of it, and the screen moved
     // once a second (boot106). A frame that has waited 80 ms is given up to 40 ms: the game runs
@@ -625,6 +763,9 @@ extern "C" void openrac_gsview_frame(
         }
     }
     g_world.level = openrac_game_loaded_overlay();
+    if (flight) {
+        g_world.level = 98;  // the ships and the stars (make_levels.py)
+    }
     if (g_world.level >= 0) {
         played = true;
     } else if (!played && s.frame.world_at >= 0) {
@@ -775,6 +916,7 @@ extern "C" void openrac_gsview_frame(
         g_world.tan_y = cam.tan_y;
     }
     take_own(s, !behind);
+    take_quads(s, ram, ram_size, !behind);
     const std::uint64_t t2 = cycles();
     g_spent_world += t2 - t1;
     // Setting up the title, the game clears its frame buffers to green, a frame the PS2 does not
