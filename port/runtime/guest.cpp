@@ -85,6 +85,10 @@ struct ThisThread {
     // What a callback that is only `jr ra` with a constant put in v0 returns: the constant of the
     // leaf the call was last looked up for (openrac_guest_function sets it before the call).
     std::uint64_t leaf_value = 0;
+    // The calls of the wrapper this thread looked up last (wrapper_steps), and what they take.
+    openrac_host_fn steps[3] = {};
+    int step_count = 0;
+    gaddr registers = 0;  // Not 0: one call, of this and the wrapper's own argument.
     // The program a pair map's copies are read from when it is not the one in memory
     // (level_pair_map: an imported class's level paired with the level of another, both from the
     // disc).
@@ -1128,6 +1132,88 @@ openrac_host_fn follow_wrappers(gaddr address, const Entry* e) {
     return e->fn;
 }
 
+// Runs the calls wrapper_steps read, each with the wrapper's own argument.
+void runs_steps(gaddr a0) {
+    const ThisThread t = g_this_thread;  // the calls look others up
+
+    // A callback's registration: the place it names, and the argument kept for it.
+    if (t.registers != 0) {
+        reinterpret_cast<void (*)(gaddr, gaddr)>(t.steps[0])(t.registers, a0);
+        return;
+    }
+
+    // One call after the other.
+    for (int i = 0; i < t.step_count; ++i) {
+        reinterpret_cast<void (*)(gaddr)>(t.steps[i])(a0);
+    }
+}
+
+// A folded wrapper of more than one call, or of one with an address of its own: the catalogue
+// names each place of the shape after the executable's function (rac1's RefreshPointLight, which
+// every level's liquid grid's draw was taken for: Aridia's sea crashed in it), whatever the place
+// calls. Returns runs_steps, set to call what the program in memory calls here, or null when the
+// code is not one of the shapes or calls what the named function does.
+openrac_host_fn wrapper_steps(gaddr address, const Entry& e) {
+    // Only the shapes' names in the executable are kept in more places than one.
+    const std::string_view name = e.name;
+    const bool grid = name == "func_00202790", three = name == "func_001F7B40", callback = name == "func_0023BF48";
+
+    if ((!grid && !three && !callback) || address == 0x00202790u || address == 0x001F7B40u || address == 0x0023BF48u) {
+        return nullptr;
+    }
+
+    std::array<std::uint32_t, 11> w{};
+
+    // The longest shape's words.
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        w[i] = code_word(address + static_cast<gaddr>(i) * 4u);
+    }
+
+    ThisThread& t = g_this_thread;
+    const auto is_jal = [&](int i) { return (w[static_cast<std::size_t>(i)] >> 26) == 3; };
+    std::array<int, 3> at{};
+    int count = 0;
+    gaddr registers = 0;
+
+    if (grid && w[0] == 0x27BDFFE0u && is_jal(3) && w[4] == 0x0080802Du && is_jal(5) && w[6] == 0x0200202Du) {
+        at = {3, 5, 0};
+        count = 2;
+    } else if (three && w[0] == 0x27BDFFF0u && is_jal(2) && w[3] == 0 && is_jal(4) && w[5] == 0 && is_jal(6) && w[7] == 0) {
+        at = {2, 4, 6};
+        count = 3;
+    } else if (callback && w[0] == 0x0080282Du && (w[2] >> 16) == 0x3C04u && is_jal(4) && (w[5] >> 16) == 0x2484u) {
+        at = {4, 0, 0};
+        count = 1;
+        registers = (w[2] << 16) + static_cast<gaddr>(static_cast<std::int32_t>(static_cast<std::int16_t>(w[5] & 0xFFFFu)));
+    } else {
+        return nullptr;
+    }
+
+    bool levels = callback;
+
+    // Each call's function in the program loaded; one missing leaves the named function.
+    for (int i = 0; i < count; ++i) {
+        const int k = at[static_cast<std::size_t>(i)];
+        const Entry* target = find(jal_target(address, w[static_cast<std::size_t>(k)]));
+
+        if (target == nullptr) {
+            return nullptr;
+        }
+
+        t.steps[i] = target->fn;
+        levels = levels || std::string_view(target->name).starts_with("func_L");
+    }
+
+    // The named function's own copy calls the executable's functions only.
+    if (!levels) {
+        return nullptr;
+    }
+
+    t.step_count = count;
+    t.registers = registers;
+    return reinterpret_cast<openrac_host_fn>(&runs_steps);
+}
+
 // Returns what a leaf that only returns stands in as, else null. A leaf that only returns (jr ra;
 // and in its delay slot nothing, or v0 = 0) is the tail of another function, which the game points
 // at as a callback that does nothing. Its two words must be word-aligned and inside main memory.
@@ -1194,6 +1280,11 @@ openrac_host_fn openrac_guest_function(gaddr address) {
 
     // The port has a function at this address: it, or where its folded wrapper goes.
     if (const Entry* e = find(address)) {
+        // Not kept: its calls are this look-up's.
+        if (const openrac_host_fn steps = wrapper_steps(address, *e)) {
+            return steps;
+        }
+
         const openrac_host_fn fn = follow_wrappers(address, e);
         k = Kept{address, overlay, generation, fn};
         return fn;

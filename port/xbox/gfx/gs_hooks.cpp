@@ -771,6 +771,8 @@ extern "C" void openrac_gsview_frame(
     } else if (!played && s.frame.world_at >= 0) {
         g_world.level = 99;
     }
+    // Whose copy of the camera and the mobys: a flight's are where the level it left has its own.
+    const int place = flight ? openrac_game_loaded_overlay() : g_world.level;
     if (!behind) {
     g_world.world_at = s.frame.world_at;
     g_world.valid = 0;
@@ -782,7 +784,7 @@ extern "C" void openrac_gsview_frame(
     }
     if (!behind && g_world.level >= 0 && s.frame.world_at >= 0) {
         static std::vector<MobyDraw> mobys;
-        Camera cam = read_camera(ram, ram_size, g_world.level, &mobys);
+        Camera cam = read_camera(ram, ram_size, place, &mobys);
         // Those a menu draws at places of their own in the frame are not the world's.
         std::erase_if(mobys, [](const MobyDraw& m) {
             return std::any_of(g_own.begin(), g_own.end(), [&](const OwnMoby& w) { return w.address == m.address; });
@@ -791,7 +793,7 @@ extern "C" void openrac_gsview_frame(
         // block is put back to its starting state (the eye at 256, 256, 64, the axes the world's)
         // while the game still shows the scene as the title left it: that camera, kept.
         openrac::host::GameState view_state = openrac::game::rac1::read_game_view(
-            std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level)
+            std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place)
         );
         if (g_world.level == 99) {
             static Camera title;
@@ -812,7 +814,7 @@ extern "C" void openrac_gsview_frame(
         {
             // The fog (game_state.cpp read_fog): colour words at +0x230, depths at +0x218 and
             // +0x21C, F at +0x228 and +0x22C of the view context.
-            const std::uint32_t vc = openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level).view_context;
+            const std::uint32_t vc = openrac::game::rac1::rac1_addresses("rac1-pal", place).view_context;
             if (vc + 0x240 <= ram_size) {
                 std::uint32_t w[3];
                 std::memcpy(w, ram + vc + 0x230, sizeof w);
@@ -861,9 +863,12 @@ extern "C" void openrac_gsview_frame(
             const std::uint64_t s0 = cycles();
             static std::vector<std::uint8_t> hidden;
             openrac::game::rac1::shrub_hidden_flags(
-                std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level),
+                std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
                 openrac::game::rac1::shrub_class_table(false, g_world.level), hidden
             );
+            if (flight) {
+                hidden.clear();  // the level's, not the flight's
+            }
             const std::size_t n = hidden.size();
             std::uint32_t drawn = 0;
             g_world.shrub_count = n <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;
@@ -885,7 +890,7 @@ extern "C" void openrac_gsview_frame(
             static std::size_t posted_count = 0;
             if (n != 0 && (posted_level != g_world.level || posted_count != n)) {
                 openrac::game::rac1::shrub_statics(
-                    std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", g_world.level),
+                    std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
                     openrac::game::rac1::shrub_class_table(false, g_world.level), statics
                 );
                 if (statics.size() == n) {

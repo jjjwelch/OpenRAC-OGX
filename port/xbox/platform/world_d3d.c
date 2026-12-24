@@ -448,6 +448,10 @@ static void unload(void) {
 /* Lets the loaded level go once frames have stopped drawing a world for a while (the title's
  * scene through the intro movies): its memory is back before the next level asks for it. Render
  * thread only. */
+int openrac_xbox_world_number(void) {
+    return g_w.number;
+}
+
 void openrac_xbox_world_idle(void) {
     /* The title's scene only: a level stays through its pause menu (letting Veldin go there
      * cost a 14 s reload on unpausing). */

@@ -841,6 +841,10 @@ int openrac_xbox_gs_render(void *device) {
     (void)device;
 
     box_init();
+    if (g_release_wanted && openrac_xbox_world_number() == 98) {
+        /* The flight there, a megabyte, stays: let go, the planet went dark under its name. */
+        InterlockedExchange(&g_release_wanted, 0);
+    }
     if (g_release_wanted) {
         EnterCriticalSection(&g_box);
         g_frame_a.world.world_at = g_frame_b.world.world_at = -1;

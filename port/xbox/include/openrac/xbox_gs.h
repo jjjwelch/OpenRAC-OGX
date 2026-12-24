@@ -159,6 +159,8 @@ int openrac_xbox_gs_quad_state(const openrac_gs_draw *state);
 int openrac_xbox_world_skinned(int level, int32_t class_id);
 /* Render thread: lets the loaded level go (frames have stopped drawing a world for a while). */
 void openrac_xbox_world_idle(void);
+/* Render thread: the level loaded, 98 the flight between planets; -1 none. */
+int openrac_xbox_world_number(void);
 /* Render thread: lets the loaded level go. */
 void openrac_xbox_world_release(void);
 /* The game thread, before it loads another level: has the render thread let the drawn one go, and
