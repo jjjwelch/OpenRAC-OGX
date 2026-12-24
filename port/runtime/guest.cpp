@@ -3576,6 +3576,22 @@ void openrac_guest_keep_level_programs(int level) {
     std::erase_if(g_relocation.level_programs, [level](const auto& kept) {
         return kept.first != 0 && kept.first != level;
     });
+
+    // The address maps of the levels left behind: thousands of entries for each level a function
+    // was written for, several megabytes over a dozen planets. Built again if one is gone back to.
+    const std::size_t maps = g_relocation.pair_maps.size() + g_relocation.level_maps.size();
+
+    std::erase_if(g_relocation.pair_maps, [level](const auto& kept) {
+        return kept.first.second != level;
+    });
+    std::erase_if(g_relocation.level_maps, [level](const auto& kept) { return kept.first != level; });
+    info(
+        "level {}: kept {} level programs and {} of {} address maps",
+        level,
+        g_relocation.level_programs.size(),
+        g_relocation.pair_maps.size() + g_relocation.level_maps.size(),
+        maps
+    );
 }
 
 void openrac_guest_add_level_copies(const openrac_level_copy* copies, size_t count) {

@@ -17,6 +17,11 @@
 #include "rac1.h"
 #if defined(OPENRAC_XBOX)
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_sys.h"
+void openrac_xbox_log_info(const char* text);
+/* Free memory in KB as each level is left, without its picture data and then without its programs
+ * and maps: the last 32, for a debugger. */
+unsigned long openrac_xbox_level_memory[32][2];
 int openrac_game_loaded_overlay(void);
 #endif
 
@@ -90,7 +95,17 @@ int func_0020C468(int src, int dst) {
      * programs of those before, go first: the console's memory does not hold both. */
     if (((const uint8_t*)G(src))[0] == 'W' && *(const uint32_t*)G(src + 3) > 4u * 1024u * 1024u) {
         openrac_xbox_gs_release_world();
+        xbox_memory_status before = {.length = sizeof before}, after = {.length = sizeof after};
+        GlobalMemoryStatus(&before);
         openrac_guest_keep_level_programs(openrac_game_loaded_overlay());
+        GlobalMemoryStatus(&after);
+        static unsigned n;
+        char text[128];
+        openrac_xbox_level_memory[n % 32u][0] = before.avail_phys / 1024ul;
+        openrac_xbox_level_memory[n++ % 32u][1] = after.avail_phys / 1024ul;
+        snprintf(text, sizeof text, "memory: %lu KB free with the last level gone, %lu KB without its programs and maps",
+                 before.avail_phys / 1024ul, after.avail_phys / 1024ul);
+        openrac_xbox_log_info(text);
     }
 #endif
 

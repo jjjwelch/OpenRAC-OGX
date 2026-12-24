@@ -310,8 +310,42 @@ void func_0021A610(void) {
     }
 }
 
+/* Returns whether every page's panel has a sensible size on the screen. Opened as a level begins,
+ * the menu can ask for its pages before the camera they are seen by is set: a corner divided by
+ * nothing makes a panel two thousand million pixels wide, and draw_pause_menu_pages then looks for
+ * the power of two that covers it for ever (Orxon, START during the ship's landing). */
+static int pages_on_screen(void) {
+    const gaddr shown = OPENRAC_LDATA(0, 0x001B2740u), mobys = OPENRAC_LDATA(0, 0x001BA220u);
+    enum { PAGES = 14, PVARS = 0x78, LAST_CORNER = 0x30, LARGEST = 4096 };
+    GFRAME(at, 32);
+
+    for (int i = 0; i < PAGES; ++i) {
+        const gaddr moby = GREF(gaddr, mobys + (gaddr)i * 4u);
+
+        /* Only the pages the game draws are measured: page 6 only when the menu says so. */
+        if (moby == 0 || GREF(int, shown + (gaddr)i * 4u) == 0
+            || (i == 6 && GREF(int, OPENRAC_LDATA(0, 0x001BA070u) + 0xD8u) == 0)) {
+            continue;
+        }
+
+        const gaddr corners = GREF(gaddr, moby + PVARS);
+        func_00238D90(corners, corners + LAST_CORNER, at, at + 4u, at + 8u, at + 12u);
+
+        if (GREF(int, at) > LARGEST || GREF(int, at + 4u) > LARGEST) {
+            return 0;
+        }
+    }
+
+    return 1;
+}
+
 /* draw_pause_menu_pages, drawn inside the picture band with "HUD: Edges". */
 void func_L00_002781D8(int transfer_only) {
+    /* Pages that cannot be placed yet are left for the next frame. */
+    if (!transfer_only && !pages_on_screen()) {
+        return;
+    }
+
     const int side = openrac_game_hud_side();
 
     /* The band only matters when the HUD goes to the picture's sides. */
