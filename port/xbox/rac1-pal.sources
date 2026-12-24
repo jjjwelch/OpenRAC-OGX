@@ -228,6 +228,7 @@ renderer/textures/texture.cpp
 xbox/gfx/gs_view.cpp
 xbox/gfx/gs_hooks.cpp
 xbox/platform/gs_d3d.c
+xbox/platform/d3d_wait.c
 xbox/gfx/world.cpp
 game/rac1/game_state.cpp
 game/rac1/shrub_proc.cpp

@@ -214,6 +214,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     pp.BackBufferCount = 1;
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    openrac_xbox_d3d_wait_install();
     Direct3D_SetPushBufferSize(256 * 1024, (256 * 1024) / 16);
     if (FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
                                      D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)))

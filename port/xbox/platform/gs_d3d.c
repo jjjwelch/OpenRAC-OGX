@@ -151,8 +151,20 @@ uint32_t openrac_xbox_gs_drawn(void) {
 }
 
 void openrac_xbox_gs_evict(uint32_t id) {
+    uint32_t i;
     box_init();
     EnterCriticalSection(&g_box);
+    /* A picture still waiting to be sent goes with it: sent after, nothing would ever let its
+     * texture go, and one there was no memory for was kept and tried for ever (boot108: every byte
+     * of the console's memory in the end). */
+    for (i = 0; i < g_nup;) {
+        if (g_uploads[i].id == id) {
+            free(g_uploads[i].rgba);
+            g_uploads[i] = g_uploads[--g_nup];
+        } else {
+            ++i;
+        }
+    }
     if (grow((void **)&g_evicts, &g_capev, g_nev + 1, sizeof(uint32_t)))
         g_evicts[g_nev++] = id;
     LeaveCriticalSection(&g_box);
@@ -202,7 +214,144 @@ typedef struct Tex {
     uint32_t id; /* 0: free */
     D3DTexture *tex;
     int w, h;
+    int at, order; /* its place in the pool (pool_take); order -1: a texture of Direct3D's own */
 } Tex;
+
+/* ---- The textures' own memory ----
+ *
+ * The chip reads a texture from one unbroken piece of memory. Asked of the system one by one as the
+ * play went on, they found none a few minutes into Veldin, megabytes free but in crumbs: the words
+ * of the messages and the bolt counter came and went, then stayed away (boot107, boot108). They
+ * have three blocks of 1 MB from the start, shared out in halves (a buddy allocator). A place let
+ * go is given out again only once the chip is done with the frames that read it. */
+#define POOL_BLOCKS 3
+#define POOL_ORDERS 11 /* 1 KB << 0 .. 1 MB */
+#define POOL_UNITS (1 << (POOL_ORDERS - 1))
+static uint8_t *g_pool[POOL_BLOCKS];
+static uint8_t g_pool_free[POOL_BLOCKS][POOL_UNITS]; /* order + 1 where a free piece starts */
+static uint32_t g_pool_used;                         /* KB */
+typedef struct Gone {
+    int at, order;
+    uint32_t frame;
+    D3DTexture *header;
+} Gone;
+static Gone *g_gone;
+static uint32_t g_ngone, g_capgone, g_frame_no, g_live, g_outside;
+
+static void pool_make(void) {
+    static int tried;
+    int i;
+    if (tried)
+        return;
+    tried = 1;
+    for (i = 0; i < POOL_BLOCKS; ++i) {
+        g_pool[i] = (uint8_t *)XPhysicalAlloc(POOL_UNITS * 1024, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        if (g_pool[i])
+            g_pool_free[i][0] = POOL_ORDERS;
+    }
+}
+
+static int pool_find(int order) {
+    int o, b, u;
+    for (o = order; o < POOL_ORDERS; ++o)
+        for (b = 0; b < POOL_BLOCKS; ++b)
+            for (u = 0; u < POOL_UNITS; u += 1 << o)
+                if (g_pool_free[b][u] == o + 1) {
+                    g_pool_free[b][u] = 0;
+                    while (o > order) { /* the other halves stay free */
+                        --o;
+                        g_pool_free[b][u + (1 << o)] = (uint8_t)(o + 1);
+                    }
+                    g_pool_used += 1u << order;
+                    return b * POOL_UNITS + u;
+                }
+    return -1;
+}
+
+static void pool_give(int at, int order) {
+    const int b = at / POOL_UNITS;
+    int u = at % POOL_UNITS;
+    g_pool_used -= 1u << order;
+    while (order < POOL_ORDERS - 1 && g_pool_free[b][u ^ (1 << order)] == order + 1) {
+        g_pool_free[b][u ^ (1 << order)] = 0;
+        u &= ~(1 << order);
+        ++order;
+    }
+    g_pool_free[b][u] = (uint8_t)(order + 1);
+}
+
+/* The places let go long enough ago, or with `all` every one, free again. */
+static void pool_settle(int all) {
+    uint32_t i, k = 0;
+    if (all && g_ngone)
+        D3DDevice_BlockUntilIdle();
+    for (i = 0; i < g_ngone; ++i) {
+        if (all || g_frame_no - g_gone[i].frame > 4) {
+            pool_give(g_gone[i].at, g_gone[i].order);
+            free(g_gone[i].header);
+        } else {
+            g_gone[k++] = g_gone[i];
+        }
+    }
+    g_ngone = k;
+}
+
+/* Lets a texture's memory go. */
+static void tex_drop(Tex *t) {
+    if (!t->tex)
+        return;
+    D3DDevice_SetTexture(0, NULL); /* the device keeps no hold of its header */
+    --g_live;
+    if (t->order < 0) {
+        --g_outside;
+        D3DResource_Release((D3DResource *)t->tex);
+    } else if (grow((void **)&g_gone, &g_capgone, g_ngone + 1, sizeof(Gone))) {
+        g_gone[g_ngone].at = t->at;
+        g_gone[g_ngone].order = t->order;
+        g_gone[g_ngone].frame = g_frame_no;
+        g_gone[g_ngone++].header = t->tex;
+    } else {
+        D3DDevice_BlockUntilIdle();
+        pool_give(t->at, t->order);
+        free(t->tex);
+    }
+    t->tex = NULL;
+}
+
+/* Memory for a w x h texture of 32 bits: from the pool, else of Direct3D's own. */
+static int tex_make(Tex *t, int w, int h) {
+    const uint32_t kb = ((uint32_t)w * (uint32_t)h * 4 + 1023) / 1024;
+    int order = 0, at = -1;
+    while ((1u << order) < kb)
+        ++order;
+    if (order < POOL_ORDERS) {
+        at = pool_find(order);
+        if (at < 0 && g_ngone) {
+            pool_settle(1);
+            at = pool_find(order);
+        }
+    }
+    if (at >= 0) {
+        t->tex = (D3DTexture *)calloc(1, sizeof(D3DTexture));
+        if (!t->tex) {
+            pool_give(at, order);
+            return 0;
+        }
+        XGSetTextureHeader(w, h, 1, 0, D3DFMT_A8R8G8B8, 0, t->tex, 0, 0);
+        D3DResource_Register((D3DResource *)t->tex, g_pool[at / POOL_UNITS] + (size_t)(at % POOL_UNITS) * 1024);
+        t->at = at;
+        t->order = order;
+    } else {
+        if (FAILED(D3DDevice_CreateTexture(w, h, 1, 0, D3DFMT_A8R8G8B8, 0, &t->tex))) {
+            t->tex = NULL;
+            return 0;
+        }
+        t->order = -1;
+        ++g_outside;
+    }
+    ++g_live;
+    return 1;
+}
 
 static Tex *g_tex;
 static uint32_t g_tex_cap; /* a power of two */
@@ -242,8 +391,7 @@ static void tex_remove(uint32_t id) {
     uint32_t i, j;
     if (!t)
         return;
-    if (t->tex)
-        D3DResource_Release((D3DResource *)t->tex);
+    tex_drop(t);
     /* Backward-shift deletion keeps the probe chains whole. */
     i = (uint32_t)(t - g_tex);
     t->id = 0;
@@ -277,15 +425,11 @@ static int tex_upload(const Upload *u) {
         return 1;
     t = tex_find(u->id, 1);
 
-    if (t->tex && (t->w != u->w || t->h != u->h)) {
-        D3DResource_Release((D3DResource *)t->tex);
-        t->tex = NULL;
-    }
+    if (t->tex && (t->w != u->w || t->h != u->h))
+        tex_drop(t);
     if (!t->tex) {
-        if (FAILED(D3DDevice_CreateTexture(u->w, u->h, 1, 0, D3DFMT_A8R8G8B8, 0, &t->tex))) {
-            t->tex = NULL;
+        if (!tex_make(t, u->w, u->h))
             return 0;
-        }
         t->w = u->w;
         t->h = u->h;
     }
@@ -347,7 +491,6 @@ static int picture_upload(const Upload *u) {
 }
 
 static Target g_targets[16];
-static DWORD g_frame_no;
 
 /* The snapshot (OPENRAC_GS_SNAPSHOT): the screen's picture when the game last read its frame
  * buffer back, copied from the front buffer by the next frame drawn. */
@@ -727,6 +870,8 @@ int openrac_xbox_gs_render(void *device) {
     LeaveCriticalSection(&g_box);
 
     snapshot_make();
+    pool_make();
+    pool_settle(0);
     for (i = 0; i < nev; ++i) {
         if (evs[i] == g_picture_id)
             g_picture_id = 0;
@@ -750,6 +895,21 @@ int openrac_xbox_gs_render(void *device) {
         free(ups[i].rgba);
     }
     free(ups);
+    {
+        static DWORD told_at;
+        if (GetTickCount() - told_at > 10000) {
+            MEMORYSTATUS ms;
+            char line[200];
+            told_at = GetTickCount();
+            GlobalMemoryStatus(&ms);
+            _snprintf(line, sizeof line,
+                      "memory: %lu KB free; 2D textures: %lu, %lu KB of the pool's %d, %lu outside it; %lu waiting to be sent, %lu let go",
+                      (unsigned long)(ms.dwAvailPhys / 1024), (unsigned long)g_live, (unsigned long)g_pool_used,
+                      POOL_BLOCKS * POOL_UNITS, (unsigned long)g_outside, (unsigned long)g_nup, (unsigned long)g_ngone);
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+    }
 
     ++g_frame_no;
     back = D3DDevice_GetBackBuffer2(0);

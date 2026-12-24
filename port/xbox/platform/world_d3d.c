@@ -2135,6 +2135,39 @@ static void record_instance(uint32_t ii, int blended, int *shader) {
 
 /* One buffer of `n` instances: the opaque and cut-out submeshes, then the blended. NULL when it
  * could not be made (out of memory). */
+/* A recording is called by the chip's own call and return, not run by D3DDevice_RunPushBuffer:
+ * that has the chip jump to it and writes the jump back into its end each time. For one still in
+ * use, by the last frame or another instance in this one, the write is left to an interrupt, and
+ * each recording is filled up to 1 KB with empty commands so that the chip does not read its end
+ * before that. The emulator does, and goes back into commands written over since (it stopped in
+ * boot107 to boot109). 0: Direct3D's way. */
+#ifndef RECORDING_CALLS
+#define RECORDING_CALLS 0
+#endif
+
+/* Before D3DDevice_BeginPushBuffer: no filling up (the mark of a buffer the CPU copies). */
+static void recording_open(D3DPushBuffer *pb) {
+    if (RECORDING_CALLS)
+        pb->Common |= 0x80000000u;
+}
+
+/* After D3DDevice_EndPushBuffer: the return, in the word it keeps for the jump back. */
+static void recording_seal(D3DPushBuffer *pb) {
+    if (RECORDING_CALLS)
+        *(volatile DWORD *)(pb->Data + pb->Size - 4) = 0x00020000u;
+}
+
+static void recording_run(D3DPushBuffer *pb) {
+    DWORD *p;
+    if (!RECORDING_CALLS) {
+        D3DDevice_RunPushBuffer(pb, NULL);
+        return;
+    }
+    p = D3DDevice_BeginPush(1); /* sends the state set and not sent yet, too */
+    *p++ = (pb->Data & 0x0FFFFFFCu) | 2u;
+    D3DDevice_EndPush(p);
+}
+
 static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
     uint32_t i, size = 1536, attempt;
     for (i = 0; i < n; ++i) {
@@ -2153,7 +2186,8 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
         if (!pb)
             return NULL;
         PHASE("world: recording a cell");
-        D3DDevice_BeginPushBuffer(pb);
+        recording_open(pb);
+            D3DDevice_BeginPushBuffer(pb);
         record_start();
         for (i = 0; i < n; ++i)
             record_instance(list[i], 0, &shader);
@@ -2161,6 +2195,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
             record_instance(list[i], 1, &shader);
         PHASE("world: recording, ending a cell");
         if (SUCCEEDED(D3DDevice_EndPushBuffer())) {
+            recording_seal(pb);
             g_w.cell_bytes += pb->Size;
             return pb;
         }
@@ -2174,7 +2209,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
  * near enough. Any failure leaves the direct path. */
 /* Records each instance of the word list into a command buffer of its own (inst_pb), the
  * buffers one after another in one block of the chip's memory: a frame runs those it shows
- * (D3DDevice_RunPushBuffer, the chip jumps to it and back) instead of drawing them, except those
+ * (recording_run, the chip goes to it and back) instead of drawing them, except those
  * near enough to need draw_mesh_guarded. Each buffer stands alone: it sets every state its draws
  * use (the texture, the alpha test and blend, the depth writes, the texture's wrapping, the
  * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
@@ -2323,6 +2358,7 @@ static void build_instance_buffers(void) {
             /* The recording's own shader (record_start leaves the other): the streams' layout is
              * written from it, so an instance's own colours, its lighting, come from stream 1. */
             D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
+            recording_open(pb);
             D3DDevice_BeginPushBuffer(pb);
             /* In the recording: the streams' layout, and each state its draws set
              * per submesh, written after another value so that Direct3D cannot leave it out. */
@@ -2375,6 +2411,7 @@ static void build_instance_buffers(void) {
                     continue; /* drawn directly */
                 }
             }
+            recording_seal(pb);
             pb->AllocationSize = pb->Size;
             g_w.inst_pb[ii] = pb;
             if (!inst_colours) {
@@ -3510,14 +3547,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 continue;
             if (cell->far_pb) {
                 PHASE("world: running a cell's buffer");
-                D3DDevice_RunPushBuffer(cell->far_pb, NULL);
+                recording_run(cell->far_pb);
                 ++cells_run;
             }
             d[0] = cell->centre[0] - c->eye[0];
             d[1] = cell->centre[1] - c->eye[1];
             d[2] = cell->centre[2] - c->eye[2];
             if (cell->near_pb && dot3(d, d) < (cell->reach + cell->radius) * (cell->reach + cell->radius)) {
-                D3DDevice_RunPushBuffer(cell->near_pb, NULL);
+                recording_run(cell->near_pb);
                 ++cells_run;
             }
         }
@@ -3692,7 +3729,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     if (g_w.inst_own[ii])
                         shader_matrix(in->matrix, NULL);
                     fade_unset();
-                    D3DDevice_RunPushBuffer(g_w.inst_pb[ii], NULL);
+                    recording_run(g_w.inst_pb[ii]);
                     ran = 1;
                     ++words_run;
                     ++words_drawn;
