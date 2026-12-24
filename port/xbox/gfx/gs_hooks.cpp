@@ -77,59 +77,104 @@ State& state() {
 #if defined(OPENRAC_XBOX)
 static_assert(sizeof(openrac_gs_vertex) == sizeof(Vertex), "the mailbox's vertex is gs_view's");
 std::vector<openrac_gs_draw> g_draws;
+void drop_evicted(State& s);
 extern "C" int rac1_in_flight(void);  // game/rac1/host/boot.c
 openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
 
-// The joint palettes of the mobys worth animating this frame: the hero always, then the nearest
-// others in front of the camera, up to kPosed in all (each a few hundred microseconds of the
-// game's thread at 733 MHz), within the palette's room.
-constexpr int kPosed = 4;
+// The joint palettes of the frame's mobys. Working one out costs a few hundred microseconds of the
+// game's thread at 733 MHz, so a few are done each frame and every moby keeps its last until its
+// turn comes: the hero always, then those with none yet, then the oldest, the near ones sooner. One
+// with none yet is not drawn: its class's own pose (arms out, facing as it was modelled) is never
+// what the game shows (up to boot110 all but the nearest four stood in it).
+constexpr int kPosed = 5;
 
-void pose_mobys(const std::uint8_t* ram, std::size_t ram_size, const std::vector<MobyDraw>& mobys, const Camera& cam) {
+struct Pose {
+    int class_id = -1;
+    std::uint64_t made = 0, seen = 0;  // frames
+    std::vector<float> joints;         // 12 a joint, as openrac_gs_world's; none: nothing to pose with
+};
+std::unordered_map<std::uint32_t, Pose> g_poses;  // by the moby's address
+std::uint64_t g_pose_frame = 0;
+
+void pose_mobys(
+    const std::uint8_t* ram, std::size_t ram_size, const std::vector<MobyDraw>& mobys, const Camera& cam, bool all
+) {
     struct Pick {
-        float distance;
+        float order;
         std::uint32_t index;
     };
-    Pick picks[OPENRAC_GS_MOBYS];
+    static Pick picks[OPENRAC_GS_MOBYS];
+    static Pose* poses[OPENRAC_GS_MOBYS];
     std::uint32_t n = 0;
+    const std::uint64_t now = ++g_pose_frame;
     const std::uint32_t count = std::min<std::uint32_t>(static_cast<std::uint32_t>(mobys.size()), OPENRAC_GS_MOBYS);
     for (std::uint32_t i = 0; i < count; ++i) {
         const MobyDraw& m = mobys[i];
-        const float d[3] = {m.matrix[12] - cam.eye[0], m.matrix[13] - cam.eye[1], m.matrix[14] - cam.eye[2]};
-        const float ahead = d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2];
-        const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        poses[i] = nullptr;
         // Only classes the level's file can pose (no use working a palette out for the rest).
         if (!openrac_xbox_world_skinned(g_world.level, m.class_id)) {
             continue;
         }
-        if (m.class_id == 0) {
-            picks[n++] = Pick{-1.0f, i};  // the hero first
-        } else if (ahead > -2.0f && distance < 30.0f) {
-            picks[n++] = Pick{distance, i};
+        Pose& p = g_poses[m.address];
+        poses[i] = &p;
+        if (p.class_id != m.class_id || p.seen + 60 < now) {
+            p.class_id = m.class_id;
+            p.made = 0;
+            p.joints.clear();
+        }
+        p.seen = now;
+        const float d[3] = {m.matrix[12] - cam.eye[0], m.matrix[13] - cam.eye[1], m.matrix[14] - cam.eye[2]};
+        const float ahead = d[0] * cam.forward[0] + d[1] * cam.forward[1] + d[2] * cam.forward[2];
+        const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        const float age = static_cast<float>(now - p.made);
+        const float behind = ahead < -5.0f ? 1.0e6f : 0.0f;
+        const float order = m.class_id == 0 ? -1.0e9f : p.made == 0 ? behind + distance - 1.0e8f
+                                                                    : behind + (distance + 8.0f) / age;
+        picks[n++] = Pick{order, i};
+    }
+    std::sort(picks, picks + n, [](const Pick& a, const Pick& b) { return a.order < b.order; });
+    const std::span<const std::uint8_t> span(ram, ram_size);
+    for (std::uint32_t k = 0; k < n && (all || k < static_cast<std::uint32_t>(kPosed)); ++k) {
+        const std::uint32_t i = picks[k].index;
+        Pose& p = *poses[i];
+        const auto palette = openrac::scene::moby_palette(span, mobys[i].address);
+        p.made = now;
+        p.joints.clear();
+        if (palette.empty() || palette.size() > 255) {
+            continue;
+        }
+        // The palette is in packed model units, 1024 to the mesh's unit: the axes are the same,
+        // the translation a 1024th (checked against Ratchet's mesh on the stand-in).
+        p.joints.reserve(palette.size() * 12);
+        for (const auto& j : palette) {
+            for (int r = 0; r < 4; ++r) {
+                const float unit = r == 3 ? 1.0f / 1024.0f : 1.0f;
+                for (int c = 0; c < 3; ++c) {
+                    p.joints.push_back(j[r][c] * unit);
+                }
+            }
         }
     }
-    std::sort(picks, picks + n, [](const Pick& a, const Pick& b) { return a.distance < b.distance; });
-    const std::span<const std::uint8_t> span(ram, ram_size);
-    for (std::uint32_t k = 0; k < n && k < static_cast<std::uint32_t>(kPosed); ++k) {
+    // Into the frame, in the order of their turns (the hero first), as far as there is room.
+    for (std::uint32_t k = 0; k < n; ++k) {
         const std::uint32_t i = picks[k].index;
-        const auto palette = openrac::scene::moby_palette(span, mobys[i].address);
-        if (palette.empty() || palette.size() > 255 || g_world.joint_count + palette.size() > OPENRAC_GS_JOINTS) {
+        const Pose& p = *poses[i];
+        const std::size_t joints = p.joints.size() / 12;
+        if (p.made == 0) {
+            g_world.mobys[i].fade = 0;  // its turn comes in a frame or two
+            continue;
+        }
+        if (joints == 0 || g_world.joint_count + joints > OPENRAC_GS_JOINTS) {
             continue;
         }
         g_world.palette_first[i] = static_cast<std::uint16_t>(g_world.joint_count);
-        g_world.palette_joints[i] = static_cast<std::uint16_t>(palette.size());
-        // The palette is in packed model units, 1024 to the mesh's unit: the axes are the same,
-        // the translation a 1024th (checked against Ratchet's mesh on the stand-in).
-        for (const auto& j : palette) {
-            float* o = g_world.joints[g_world.joint_count++];
-            for (int r = 0; r < 4; ++r) {
-                const float unit = r == 3 ? 1.0f / 1024.0f : 1.0f;
-                o[r * 3 + 0] = j[r][0] * unit;
-                o[r * 3 + 1] = j[r][1] * unit;
-                o[r * 3 + 2] = j[r][2] * unit;
-            }
-        }
+        g_world.palette_joints[i] = static_cast<std::uint16_t>(joints);
+        std::memcpy(g_world.joints[g_world.joint_count], p.joints.data(), p.joints.size() * sizeof(float));
+        g_world.joint_count += static_cast<std::uint32_t>(joints);
+    }
+    if (now % 128 == 0) {
+        std::erase_if(g_poses, [&](const auto& e) { return e.second.seen + 120 < now; });
     }
 }
 
@@ -203,6 +248,7 @@ std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_
 }
 
 void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool keep) {
+    drop_evicted(s);
     if (keep) {
         g_world.quad_count = 0;
         for (auto& [key, t] : g_quad_textures) {
@@ -385,13 +431,19 @@ void place_boot_picture(Frame& f) {
     f.draws.insert(f.draws.begin() + static_cast<std::ptrdiff_t>(at), d);
 }
 
-void hand_over(State& s, bool submit) {
-    place_boot_picture(s.frame);
-    // The textures this frame draws with that the render thread has not got in this version.
+// The textures the translator let go, before any is sent: one it finds again keeps its id, and let
+// go after it was sent it was gone for good (the planet a flight goes to).
+void drop_evicted(State& s) {
     for (std::uint32_t id : s.translator.take_evicted()) {
         s.sent.erase(id);
         openrac_xbox_gs_evict(id);
     }
+}
+
+void hand_over(State& s, bool submit) {
+    place_boot_picture(s.frame);
+    // The textures this frame draws with that the render thread has not got in this version.
+    drop_evicted(s);
     for (const Draw& d : s.frame.draws) {
         const std::uint32_t id = d.state.texture;
         if (id == 0 || (id & kTargetTexture) != 0) {
@@ -854,7 +906,7 @@ extern "C" void openrac_gsview_frame(
                 o.fade = fade ? std::min<unsigned>((static_cast<unsigned>(*fade) * b[0x23]) >> 7, 0x80u) : 0u;
             }
         }
-        pose_mobys(ram, ram_size, mobys, cam);
+        pose_mobys(ram, ram_size, mobys, cam, flight);
         // The shrubs the game hides: a class it leaves out, a shrub whose draw distance it
         // zeroes (ShrubProc's two switches). The level file draws every shrub it has otherwise;
         // the renderer culls by the view itself. boot84 replayed all of ShrubProc here: 3 ms of
@@ -862,13 +914,12 @@ extern "C" void openrac_gsview_frame(
         {
             const std::uint64_t s0 = cycles();
             static std::vector<std::uint8_t> hidden;
-            openrac::game::rac1::shrub_hidden_flags(
+            // Not in a flight, whose level's shrubs are half unloaded (boot110: 0.4 s a frame of it).
+            hidden.clear();
+            if (!flight) openrac::game::rac1::shrub_hidden_flags(
                 std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
                 openrac::game::rac1::shrub_class_table(false, g_world.level), hidden
             );
-            if (flight) {
-                hidden.clear();  // the level's, not the flight's
-            }
             const std::size_t n = hidden.size();
             std::uint32_t drawn = 0;
             g_world.shrub_count = n <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;

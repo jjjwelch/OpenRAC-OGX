@@ -801,8 +801,11 @@ static void set_state(const openrac_gs_draw *d, int depth_wanted, float sx, floa
 }
 
 int openrac_xbox_gs_quad_state(const openrac_gs_draw *state) {
-    if (state->texture && !tex_find(state->texture, 0))
-        return 0;
+    if (state->texture) {
+        const Tex *t = tex_find(state->texture, 0);
+        if (!t || !t->tex)
+            return 0;
+    }
     set_state(state, 0, 1.0f, 1.0f, 0, 0);
     D3DDevice_SetScissors(0, FALSE, NULL);
     D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);

@@ -51,7 +51,7 @@ typedef struct openrac_gs_target {
 /* A frame's world: the level the game has loaded (-1 none), where in the frame's draws it goes
  * (-1: the frame has none), and the game's camera. */
 #define OPENRAC_GS_MOBYS 384
-#define OPENRAC_GS_JOINTS 1536
+#define OPENRAC_GS_JOINTS 3072
 #define OPENRAC_GS_SHRUBS 4096
 /* What lights a moby (docs/engine/systems/LIGHTING.md, 4): its two light sets (of the frame's
  * light_sets) and the fade between them, its ambient colour (0x80 whole), the colour its glowing

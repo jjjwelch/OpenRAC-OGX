@@ -2303,7 +2303,7 @@ static int order_by_need(const void *x, const void *y) {
 /* Memory kept free for the rest of the game while the level is played. It was 10 MB when the
  * movies, the posed vertices and the next level's loading came out of it as well: Novalis then had
  * nothing recorded. */
-#define INST_FREE_FLOOR (6u * 1024u * 1024u)
+#define INST_FREE_FLOOR (4u * 1024u * 1024u)
 
 /* Recordings that failed: Direct3D refused (0), recorded nothing (1), ran past the room given
  * (2); and retries in a block of their own (3). */
@@ -3313,7 +3313,18 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
 /* The clipped pieces through the same shader as the rest (world-space corners, identity rows):
  * depth worked out the same way, so a piece and the triangles beside or under it (a path over the
  * ground) do not fight over which is in front, as with the fixed pipeline's own arithmetic. */
-static void clip_shader(void);
+/* Triangles clipped here drawn by the fixed pipeline, without fog: right after a posed moby the
+ * level's shader put them nowhere (the planet a flight goes to, hidden while the ship flew). */
+static void clip_fixed(void) {
+    D3DMATRIX world;
+    memset(&world, 0, sizeof world);
+    world._11 = world._22 = world._33 = world._44 = 1.0f;
+    D3DDevice_SetTransform(D3DTS_WORLD, &world);
+    D3DDevice_SetVertexShader(D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1);
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, FALSE);
+    D3DDevice_FlushVertexCache();
+}
+
 static int same_look(const openrac_gs_draw *a, const openrac_gs_draw *b) {
     return a->texture == b->texture && a->tcc == b->tcc && a->tfx == b->tfx && a->linear == b->linear
            && a->clamp_u == b->clamp_u && a->clamp_v == b->clamp_v && a->a == b->a && a->b == b->b && a->c == b->c
@@ -3329,8 +3340,7 @@ static void world_quads(const openrac_gs_world *c) {
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
-    clip_shader();
-    D3DDevice_SetVertexShaderConstant(10, g_fog_none, 1);
+    clip_fixed();
     for (i = 0; i < c->quad_count; ++i) {
         const openrac_gs_quad *q = &c->quads[i];
         Corner at[4], tri[3];
@@ -4024,7 +4034,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The mobys' triangles the shader dropped, clipped. */
     tint(0xFF800080u);
     if (nclipped && g_debug != 3) {
-        clip_shader();
+        clip_fixed();
         for (v = 0; v < nclipped; ++v) {
             const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
             uint32_t k;

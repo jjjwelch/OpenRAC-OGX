@@ -154,10 +154,11 @@ bool commit_at(std::uint8_t* at, std::uint32_t size) {
     return p == at;
 }
 
-// Maps `size` bytes (a multiple of 4 MB) of physical memory from `physical` at `at` with 4 MB
-// pages. The address range is reserved first so the system hands none of it out. False when the
+// Maps `count` 4 MB frames of physical memory at `at` with 4 MB pages. The address range is reserved first so the system hands none of it out. False when the
 // range is taken or a directory entry is already in use.
-bool map_large_pages(std::uintptr_t at, std::uint32_t physical, std::uint32_t size) {
+bool map_large_pages(std::uintptr_t at, const std::uint32_t* frames, std::uint32_t count) {
+    const std::uint32_t size = count * kLargePage;
+
     // The memory manager keeps the range for the title.
     if (VirtualAlloc(reinterpret_cast<void*>(at), size, XBOX_MEM_RESERVE, XBOX_PAGE_READWRITE)
         != reinterpret_cast<void*>(at)) {
@@ -165,7 +166,6 @@ bool map_large_pages(std::uintptr_t at, std::uint32_t physical, std::uint32_t si
     }
 
     volatile std::uint32_t* pde = reinterpret_cast<volatile std::uint32_t*>(kXboxPdeBase) + (at >> 22);
-    const std::uint32_t count = size / kLargePage;
 
     // An entry already present holds a page table the system made: nothing is overwritten.
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -174,13 +174,120 @@ bool map_large_pages(std::uintptr_t at, std::uint32_t physical, std::uint32_t si
         }
     }
     for (std::uint32_t i = 0; i < count; ++i) {
-        pde[i] = (physical + i * kLargePage) | kLargePageFlags;
+        pde[i] = frames[i] | kLargePageFlags;
     }
 
     // The processor forgets the old translations.
     std::uint32_t cr3 = 0;
     __asm__ __volatile__("movl %%cr3, %0\n\tmovl %0, %%cr3" : "=r"(cr3) : : "memory");
     return true;
+}
+// What the graphics chip can be given (contiguous memory) comes from the first 64 MB only, whatever
+// the console has: the kernel's limit, and where main RAM used to be placed, half of it (boot110:
+// 16 MB free and not one piece of it for Novalis's scenery).
+constexpr std::uint32_t kChipMemoryEnd = 0x04000000u;
+constexpr std::uint32_t kPage = 4096u;
+
+// Finds `count` 4 MB frames above the first 64 MB and keeps them for the title for good: ordinary
+// pages are asked for until few are left, the whole frames among them kept, the rest given back.
+// False (all given back) when there are not that many.
+bool take_high_frames(std::uint32_t* frames, std::uint32_t count) {
+    constexpr std::uint32_t kChunk = 0x10000u;
+    constexpr std::uint32_t kFrames = 32;  // of 128 MB
+    constexpr std::uint32_t kPagesAFrame = kLargePage / kPage;
+    constexpr std::uint32_t kReserve = 0x07000000u;
+    // Clear of game memory's views and of the port's regions.
+    auto* hold = static_cast<std::uint8_t*>(
+        VirtualAlloc(nullptr, kReserve, XBOX_MEM_RESERVE | XBOX_MEM_TOP_DOWN, XBOX_PAGE_READWRITE)
+    );
+
+    if (hold == nullptr) {
+        return false;
+    }
+
+    // The system's page tables for the range come first and together: made as the range fills, one
+    // for each 4 MB of it, they left a hole in every frame.
+    for (std::uint32_t at = 0; at < kReserve; at += kLargePage) {
+        VirtualAlloc(hold + at, kPage, XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE);
+    }
+
+    std::uint32_t held[kFrames] = {};
+    std::uint32_t end = 0;
+
+    for (; end + kChunk <= kReserve; end += kChunk) {
+        xbox_memory_status m{};
+        m.length = sizeof m;
+        GlobalMemoryStatus(&m);
+
+        if (m.avail_phys < 0x100000u || VirtualAlloc(hold + end, kChunk, XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE) == nullptr) {
+            break;
+        }
+
+        for (std::uint32_t i = 0; i < kChunk; i += kPage) {
+            const std::uint32_t frame = MmGetPhysicalAddress(hold + end + i) / kLargePage;
+
+            if (frame < kFrames) {
+                ++held[frame];
+            }
+        }
+    }
+
+    bool keep[kFrames] = {};
+    std::uint32_t found = 0;
+
+    for (std::uint32_t f = kFrames; f-- > kChipMemoryEnd / kLargePage && found < count;) {
+        if (held[f] == kPagesAFrame) {
+            keep[f] = true;
+            frames[found++] = f * kLargePage;
+        }
+    }
+
+    const bool enough = found == count;
+
+    // What is not kept goes back a page at a time; the kept pages stay the reservation's. The high
+    // ones first: the system hands pages out in the order they came back, and what it hands out
+    // from below 64 MB the chip goes without.
+    for (const bool high : {true, false}) {
+        for (std::uint32_t at = 0; at < end; at += kPage) {
+            const std::uint32_t frame = MmGetPhysicalAddress(hold + at) / kLargePage;
+
+            // Given back in the first pass.
+            if (frame == 0 && !high && held[0] == 0) {
+                continue;
+            }
+
+            if ((frame >= kChipMemoryEnd / kLargePage) == high && (!enough || frame >= kFrames || !keep[frame])) {
+                VirtualFree(hold + at, kPage, XBOX_MEM_DECOMMIT);
+            }
+        }
+    }
+
+    // Where ordinary memory comes from now, for the log.
+    void* sample = VirtualAlloc(nullptr, kPage, XBOX_MEM_RESERVE | XBOX_MEM_COMMIT, XBOX_PAGE_READWRITE);
+    const std::uint32_t next = sample != nullptr ? MmGetPhysicalAddress(sample) : 0;
+
+    if (sample != nullptr) {
+        VirtualFree(sample, 0, XBOX_MEM_RELEASE);
+    }
+
+    if (!enough) {
+        VirtualFree(hold, 0, XBOX_MEM_RELEASE);
+    }
+
+    std::string pages;
+
+    for (const std::uint32_t h : held) {
+        pages += std::format("{} ", h);
+    }
+
+    log::info(
+        "game memory: {} MB held to look for room above 64 MB, {} whole 4 MB frames found (pages in each: {}); the next page comes from {:#x}",
+        end >> 20,
+        found,
+        pages,
+        next
+    );
+    return enough;
 }
 }  // namespace
 
@@ -203,19 +310,29 @@ void Memory::map_all() {
 
     // Main RAM: physically contiguous and 4 MB aligned, anywhere in the console's memory.
     const std::uint32_t ram_bytes = round_up(m_ram_size, kLargePage);
-    void* block = MmAllocateContiguousMemoryEx(ram_bytes, 0, 0xFFFFFFFFu, kLargePage, XBOX_PAGE_READWRITE);
+    const std::uint32_t count = ram_bytes / kLargePage;
+    std::array<std::uint32_t, 32> frames{};
 
-    // Without main RAM the game cannot run.
-    if (block == nullptr) {
-        log::fatalf("could not allocate {} MB of contiguous memory for game RAM", ram_bytes >> 20);
+    // Above what the chip can be given, when the console has it; else one block anywhere.
+    if (count > frames.size() || !take_high_frames(frames.data(), count)) {
+        void* block = MmAllocateContiguousMemoryEx(ram_bytes, 0, 0xFFFFFFFFu, kLargePage, XBOX_PAGE_READWRITE);
+
+        // Without main RAM the game cannot run.
+        if (block == nullptr || count > frames.size()) {
+            log::fatalf("could not allocate {} MB of contiguous memory for game RAM", ram_bytes >> 20);
+        }
+
+        for (std::uint32_t i = 0; i < count; ++i) {
+            frames[i] = MmGetPhysicalAddress(block) + i * kLargePage;
+        }
     }
 
-    const std::uint32_t physical = MmGetPhysicalAddress(block);
+    const std::uint32_t physical = frames[0];
 
     // The cached view and the two uncached ones see the same memory.
     for (const std::uint32_t view : {GUEST_RAM, GUEST_RAM_UNCACHED, GUEST_RAM_UNCACHED_ACCEL}) {
         // Without any one view the game cannot run.
-        if (!map_large_pages(kXboxGuestBase + view, physical, ram_bytes)) {
+        if (!map_large_pages(kXboxGuestBase + view, frames.data(), count)) {
             log::fatalf("could not map game RAM at {:#x}", kXboxGuestBase + view);
         }
     }
