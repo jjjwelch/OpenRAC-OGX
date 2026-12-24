@@ -107,10 +107,13 @@ static struct {
     uint8_t mask_kept;              /* a mask from inside the grid is kept in mask */
     float *bounds;                  /* per instance: its sphere (4 floats), radius -1 for none to clip
                                      * (the sky, no mesh): the clipping's scan reads 16 bytes, not 96 */
+    float **sub_cpos;               /* per submesh: its place in cpos, NULL for a class only the chip poses */
     float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
                                      * GPU's copy is write-combined: uncached, slow to read) */
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
-    uint8_t *skin_gpu;              /* the same where the chip reads them, unused joints' weights 0 */
+    void *skin_blocks[64];          /* the same where the chip reads them (skin_streams), unused joints'
+                                     * weights 0, each submesh's whole in one of these blocks */
+    uint32_t skin_block_count;
     D3DVertexBuffer *skin_streams;  /* per submesh of a skinned class: its vertices' joints and weights */
     uint8_t *class_joints;          /* per class: 1 when every submesh's joints fit the constants */
     uint32_t *sub_joint_first;      /* per submesh of a skinned class: its joints' place in sub_joints */
@@ -381,6 +384,7 @@ static void unload(void) {
     free(g_w.instances);
     free(g_w.sub_streams);
     free(g_w.cpos);
+    free(g_w.sub_cpos);
     free(g_w.bounds);
     free(g_w.occl);
     free(g_w.pvs);
@@ -398,8 +402,8 @@ static void unload(void) {
         free(g_w.class_vertices);
     }
     free(g_w.skins);
-    if (g_w.skin_gpu)
-        XPhysicalFree(g_w.skin_gpu);
+    for (i = 0; i < g_w.skin_block_count; ++i)
+        XPhysicalFree(g_w.skin_blocks[i]);
     free(g_w.skin_streams);
     free(g_w.class_joints);
     free(g_w.sub_joint_first);
@@ -571,9 +575,9 @@ static void quantise(void) {
         for (s = 0; s < mesh->submeshes; ++s) {
             const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
             const uint8_t *vertices = g_w.sub_v[mesh->first_submesh + s];
-            for (v = 0; v < sub->vertices; ++v) {
+            for (v = 0; g_w.sub_cpos[mesh->first_submesh + s] && v < sub->vertices; ++v) {
                 const float *p = (const float *)(vertices + (size_t)v * 24);
-                float *q = g_w.cpos + (size_t)(sub->first_vertex + v) * 3;
+                float *q = g_w.sub_cpos[mesh->first_submesh + s] + (size_t)v * 3;
                 for (k = 0; k < 3; ++k)
                     q[k] = p[k];
             }
@@ -1025,6 +1029,35 @@ static int chunks_load(HANDLE f) {
            && chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at);
 }
 
+/* Room for the positions the clipping looks through, a place in it per submesh: all but the skinned
+ * classes', which only the chip poses from version 6 on (1.7 MB of them in Novalis). */
+static void cpos_make(void) {
+    uint32_t i, s, n = 0;
+    g_w.sub_cpos = (float **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_cpos);
+    if (!g_w.sub_cpos || !g_w.submeshes || !g_w.meshes)
+        return;
+    for (i = 0; g_w.h.version >= 6 && g_w.moby_classes && i < g_w.h.moby_classes.count; ++i) {
+        const XlvMobyClass *k = &g_w.moby_classes[i];
+        if (k->first_skin == 0xFFFFFFFFu || k->mesh >= g_w.h.meshes.count)
+            continue;
+        for (s = 0; s < g_w.meshes[k->mesh].submeshes; ++s)
+            g_w.sub_cpos[g_w.meshes[k->mesh].first_submesh + s] = (float *)1; /* none */
+    }
+    for (i = 0; i < g_w.h.submeshes.count; ++i)
+        if (!g_w.sub_cpos[i])
+            n += g_w.submeshes[i].vertices;
+    g_w.cpos = (float *)malloc((size_t)n * 12 + 12);
+    n = 0;
+    for (i = 0; i < g_w.h.submeshes.count; ++i) {
+        if (g_w.sub_cpos[i] || !g_w.cpos) {
+            g_w.sub_cpos[i] = NULL;
+        } else {
+            g_w.sub_cpos[i] = g_w.cpos + (size_t)n * 3;
+            n += g_w.submeshes[i].vertices;
+        }
+    }
+}
+
 static int load(int number) {
     char path[64];
     HANDLE f;
@@ -1185,7 +1218,7 @@ static int load(int number) {
         g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                       g_w.h.moby_classes.count * sizeof(XlvMobyClass));
     }
-    g_w.cpos = (float *)malloc((size_t)g_w.h.vertices.count * 12 + 12);
+    cpos_make();
     g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
     /* The vertices are read where they stay, cached for now: the copy of their positions the
      * clipping looks through is made from them (write-combined memory is slow to read), and what
@@ -1275,24 +1308,19 @@ static int load(int number) {
     /* The skinned classes' joints and weights where the chip reads them, a stream per submesh,
      * and each class's joint count (posed on the chip when its palette fits the constants). */
     if (g_w.skins && g_w.h.skins.count) {
-        g_w.skin_gpu = (uint8_t *)XPhysicalAlloc(g_w.h.skins.count * 8, MAXULONG_PTR, 0,
-                                                 PAGE_READWRITE | PAGE_WRITECOMBINE);
         g_w.skin_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
         g_w.class_joints = (uint8_t *)calloc(g_w.h.moby_classes.count + 1, 1);
-        if (!g_w.skin_gpu || !g_w.skin_streams || !g_w.class_joints) {
-            if (g_w.skin_gpu)
-                XPhysicalFree(g_w.skin_gpu);
+        if (!g_w.skin_streams || !g_w.class_joints) {
             free(g_w.skin_streams);
             free(g_w.class_joints);
-            g_w.skin_gpu = NULL;
             g_w.skin_streams = NULL;
             g_w.class_joints = NULL;
         } else {
-            uint32_t e;
+            uint32_t e, block_used = CHUNK;
             for (e = 0; e < g_w.h.skins.count; ++e) {
-                const uint8_t *sk = g_w.skins + (size_t)e * 8;
-                uint8_t *o = g_w.skin_gpu + (size_t)e * 8;
+                uint8_t sk[8], *o = g_w.skins + (size_t)e * 8;
                 int j;
+                memcpy(sk, o, 8);
                 /* An unused slot (weight 0, its number perhaps past the palette) given the first
                  * joint's number, so that it reads a real joint; a lone joint (weight 255 first)
                  * as it is. */
@@ -1328,7 +1356,7 @@ static int load(int number) {
                     memset(place, 0xFF, sizeof place);
                     g_w.sub_joint_first[si] = si * SKIN_JOINTS;
                     for (e2 = 0; e2 < sub->vertices && fits; ++e2) {
-                        uint8_t *o = g_w.skin_gpu + (size_t)(k->first_skin + sub->first_vertex - first + e2) * 8;
+                        uint8_t *o = g_w.skins + (size_t)(k->first_skin + sub->first_vertex - first + e2) * 8;
                         int j;
                         for (j = 0; j < 4; ++j) {
                             if (place[o[j]] == 0xFF) {
@@ -1343,9 +1371,26 @@ static int load(int number) {
                         }
                     }
                     g_w.sub_joint_count[si] = (uint8_t)n;
-                    XGSetVertexBufferHeader(sub->vertices * 8, 0, 0, 0, &g_w.skin_streams[si],
-                                            (k->first_skin + sub->first_vertex - first) * 8);
-                    D3DResource_Register((D3DResource *)&g_w.skin_streams[si], g_w.skin_gpu);
+                    /* Where the chip reads them: blocks as the vertices' are (in one piece, 1.1 MB for
+                     * Novalis, there was no memory for them and nobody moved: boot108, boot109). */
+                    if (block_used + sub->vertices * 8 > CHUNK) {
+                        void *mem = g_w.skin_block_count < 64
+                                        ? XPhysicalAlloc(CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)
+                                        : NULL;
+                        if (!mem) {
+                            fits = 0;
+                            continue;
+                        }
+                        g_w.skin_blocks[g_w.skin_block_count++] = mem;
+                        block_used = 0;
+                    }
+                    {
+                        uint8_t *to = (uint8_t *)g_w.skin_blocks[g_w.skin_block_count - 1] + block_used;
+                        memcpy(to, g_w.skins + (size_t)(k->first_skin + sub->first_vertex - first) * 8, sub->vertices * 8);
+                        block_used += sub->vertices * 8;
+                        XGSetVertexBufferHeader(sub->vertices * 8, 0, 0, 0, &g_w.skin_streams[si], 0);
+                        D3DResource_Register((D3DResource *)&g_w.skin_streams[si], to);
+                    }
                 }
                 g_w.class_joints[i] = fits ? 1 : 0;
             }
@@ -1362,7 +1407,7 @@ static int load(int number) {
         }
     }
     /* The chip's copy of the joints and weights is the one used from version 6 on. */
-    if (g_w.h.version >= 6 && g_w.skin_gpu) {
+    if (g_w.h.version >= 6 && g_w.skin_block_count) {
         free(g_w.skins);
         g_w.skins = NULL;
     }
@@ -2926,9 +2971,11 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
         const uint32_t si = mesh->first_submesh + s;
         const XlvSubmesh *sub = &g_w.submeshes[si];
         const uint16_t *idx = g_w.indices + sub->first_index;
-        const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
+        const float *q = g_w.sub_cpos[si];
         const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[si] * 4 : NULL;
         uint32_t t, kept = 0, stamp;
+        if (!q)
+            continue;
         if (sub->indices > g_safe_cap) {
             uint16_t *grown = (uint16_t *)realloc(g_safe, sub->indices * sizeof *g_safe);
             if (!grown) {
@@ -3117,10 +3164,14 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
     for (s = 0; s < mesh->submeshes; ++s) {
         const XlvSubmesh *sub = &g_w.submeshes[mesh->first_submesh + s];
         const uint16_t *idx = g_w.indices + sub->first_index;
-        const float *q = g_w.cpos + (size_t)sub->first_vertex * 3;
+        const float *q = g_w.sub_cpos[mesh->first_submesh + s];
         const float *group = g_w.groups ? g_w.groups + (size_t)g_w.sub_groups[mesh->first_submesh + s] * 4 : NULL;
         const uint8_t *gpu = g_w.sub_v[mesh->first_submesh + s];
         uint32_t t;
+        if (!q) { /* a skinned class standing unposed: what the shader dropped stays out */
+            at += sub->vertices;
+            continue;
+        }
         for (t = 0; t + 2 < sub->indices; t += 3) {
             Corner c3[3];
             int near_any = 0, drop = 0;
@@ -3201,7 +3252,12 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
             s = es;
             sub = &g_w.submeshes[mesh->first_submesh + s];
             idx = g_w.indices + sub->first_index;
-            q = g_w.cpos + (size_t)sub->first_vertex * 3;
+            q = g_w.sub_cpos[mesh->first_submesh + s];
+            if (!q) {
+                sub = NULL;
+                s = ~0u;
+                continue;
+            }
             gpu = g_w.sub_v[mesh->first_submesh + s];
         }
         ++g_clip_exact;

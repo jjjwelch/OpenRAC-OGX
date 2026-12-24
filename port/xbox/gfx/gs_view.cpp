@@ -436,7 +436,7 @@ struct Translator::Impl {
     // Drops the textures no draw used for a while.
     void evict() {
         for (auto it = store.begin(); it != store.end();) {
-            if (it->second.last_used + 120 < frame_no) {
+            if (it->second.last_used + 40 < frame_no) {
                 auto ix = index.find(it->second.key);
                 if (ix != index.end()) {
                     auto& ids = ix->second;
