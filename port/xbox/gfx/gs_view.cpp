@@ -1638,6 +1638,11 @@ struct Translator::Impl {
     }
 
     void walk_chain(const std::uint8_t* ram, std::uint32_t size, std::uint32_t tag) {
+        // A frame that sends a level's textures or a movie's picture takes a megabyte or two here;
+        // the usual one a tenth: the room goes back.
+        if (words.capacity() > (128u << 10) && words.size() < words.capacity() / 4) {
+            std::vector<std::uint32_t>().swap(words);
+        }
         words.clear();
         runs.clear();
         const std::uint32_t mask = size - 1;  // a power of two

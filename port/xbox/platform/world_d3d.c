@@ -88,6 +88,7 @@ static struct {
     uint8_t **inst_c;               /* per instance: its colours (4 bytes a vertex), or NULL */
     void **chunks;                  /* the blocks both are in (chunks_load) */
     uint32_t chunk_count;
+    uint32_t *chunk_size;
     uint16_t *indices;
     XlvMesh *meshes;
     XlvSubmesh *submeshes;
@@ -111,7 +112,7 @@ static struct {
     float *cpos;                    /* the vertices' positions in cached memory, for the clipping (the
                                      * GPU's copy is write-combined: uncached, slow to read) */
     uint8_t *skins;                 /* the skinned classes' vertices' joints and weights (8 bytes each) */
-    void *skin_blocks[64];          /* the same where the chip reads them (skin_streams), unused joints'
+    void *skin_blocks[64];           /* the same where the chip reads them (skin_streams), unused joints'
                                      * weights 0, each submesh's whole in one of these blocks */
     uint32_t skin_block_count;
     D3DVertexBuffer *skin_streams;  /* per submesh of a skinned class: its vertices' joints and weights */
@@ -376,6 +377,7 @@ static void unload(void) {
     for (i = 0; i < g_w.chunk_count; ++i)
         XPhysicalFree(g_w.chunks[i]);
     free(g_w.chunks);
+    free(g_w.chunk_size);
     free(g_w.sub_v);
     free(g_w.inst_c);
     free(g_w.indices);
@@ -986,8 +988,20 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
                        uint32_t (*size_of)(uint32_t), uint32_t (*at_of)(uint32_t)) {
     uint32_t k = 0;
     while (k < count) {
-        uint8_t *mem;
-        uint32_t from = 0, used = 0;
+        uint8_t *mem = NULL;
+        uint32_t from = 0, used = 0, room;
+        /* As big a piece as there is: Kerwan had 12 MB free and no 256 KB of it in one piece. */
+        for (room = CHUNK; room >= 32u * 1024u && !mem; room >>= 1) {
+            if (room < CHUNK && size_of(k) > room)
+                break;
+            mem = (uint8_t *)XPhysicalAlloc(room, MAXULONG_PTR, 0, PAGE_READWRITE);
+        }
+        room <<= 1;
+        if (!mem || g_w.chunk_count == cap) {
+            if (mem)
+                XPhysicalFree(mem);
+            return 0;
+        }
         /* As many as fit, as long as each follows the last in the file. */
         const uint32_t start = k;
         uint32_t end;
@@ -995,22 +1009,22 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
             const uint32_t n = size_of(k);
             if (!n)
                 continue;
-            if (n > CHUNK)
+            if (used == 0 && n > room) { /* the first here is bigger than the piece */
+                XPhysicalFree(mem);
                 return 0;
+            }
             if (used == 0)
                 from = at_of(k);
-            else if (at_of(k) != from + used || used + n > CHUNK)
+            else if (at_of(k) != from + used || used + n > room)
                 break;
             used += n;
         }
         end = k;
-        if (!used)
+        if (!used) {
+            XPhysicalFree(mem);
             break;
-        if (g_w.chunk_count == cap)
-            return 0;
-        mem = (uint8_t *)XPhysicalAlloc(CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE);
-        if (!mem)
-            return 0;
+        }
+        g_w.chunk_size[g_w.chunk_count] = room;
         g_w.chunks[g_w.chunk_count++] = mem;
         if (!read_at(f, offset + from, mem, used))
             return 0;
@@ -1023,11 +1037,12 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
 
 static int chunks_load(HANDLE f) {
     /* Room for each block's end left empty by an item that did not fit. */
-    const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4) / (CHUNK / 4) + 64;
+    const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4) / (16u * 1024u) + 64;
     g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
     g_w.inst_c = (uint8_t **)calloc(g_w.h.instances.count + 1, sizeof *g_w.inst_c);
     g_w.chunks = (void **)calloc(cap, sizeof *g_w.chunks);
-    if (!g_w.sub_v || !g_w.inst_c || !g_w.chunks)
+    g_w.chunk_size = (uint32_t *)calloc(cap, sizeof *g_w.chunk_size);
+    if (!g_w.sub_v || !g_w.inst_c || !g_w.chunks || !g_w.chunk_size)
         return 0;
     return chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
            && chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at);
@@ -1242,6 +1257,13 @@ static int load(int number) {
         return 0;
     }
     CloseHandle(f);
+    {
+        uint32_t whole = 0;
+        for (i = 0; i < g_w.chunk_count; ++i)
+            whole += g_w.chunk_size[i] == CHUNK;
+        log_line("world: vertices and colours in %d pieces, %d of them of 256 KB; %d KB free", (int)g_w.chunk_count,
+                 (int)whole, (int)(free_memory() / 1024));
+    }
     quantise();
     /* The skinned classes: their joints and weights, and their meshes' vertices kept where the
      * processor reads them fast, to pose each frame. */
@@ -1301,7 +1323,7 @@ static int load(int number) {
      * first. */
     __asm__ __volatile__("wbinvd");
     for (i = 0; i < g_w.chunk_count; ++i)
-        XPhysicalProtect(g_w.chunks[i], CHUNK, PAGE_READWRITE | PAGE_WRITECOMBINE);
+        XPhysicalProtect(g_w.chunks[i], g_w.chunk_size[i], PAGE_READWRITE | PAGE_WRITECOMBINE);
 
     /* A stream per submesh: its vertices. */
     g_w.sub_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
@@ -1320,7 +1342,7 @@ static int load(int number) {
             g_w.skin_streams = NULL;
             g_w.class_joints = NULL;
         } else {
-            uint32_t e, block_used = CHUNK;
+            uint32_t e, block_used = 0, block_room = 0;
             for (e = 0; e < g_w.h.skins.count; ++e) {
                 uint8_t sk[8], *o = g_w.skins + (size_t)e * 8;
                 int j;
@@ -1377,11 +1399,14 @@ static int load(int number) {
                     g_w.sub_joint_count[si] = (uint8_t)n;
                     /* Where the chip reads them: blocks as the vertices' are (in one piece, 1.1 MB for
                      * Novalis, there was no memory for them and nobody moved: boot108, boot109). */
-                    if (block_used + sub->vertices * 8 > CHUNK) {
-                        void *mem = g_w.skin_block_count < 64
-                                        ? XPhysicalAlloc(CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)
-                                        : NULL;
+                    if (block_used + sub->vertices * 8 > block_room) {
+                        void *mem = NULL;
+                        for (block_room = CHUNK; g_w.skin_block_count < 64 && !mem && block_room >= sub->vertices * 8
+                                                 && block_room >= 16u * 1024u; block_room >>= 1)
+                            mem = XPhysicalAlloc(block_room, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+                        block_room <<= 1;
                         if (!mem) {
+                            block_used = block_room = 0;
                             fits = 0;
                             continue;
                         }

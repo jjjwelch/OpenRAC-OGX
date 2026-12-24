@@ -270,7 +270,67 @@ struct Entry {
 };
 
 // The functions of one program, by code address.
-using Table = std::unordered_map<gaddr, Entry>;
+// A sorted list: a hash table's node for each of the 48,000 functions of all the levels' programs
+// took the Xbox 2 MB more.
+class Table {
+public:
+    using Place = std::pair<gaddr, Entry>;
+    using const_iterator = std::vector<Place>::const_iterator;
+
+    [[nodiscard]] const_iterator begin() const { return m_places.begin(); }
+
+    [[nodiscard]] const_iterator end() const { return m_places.end(); }
+
+    [[nodiscard]] std::size_t size() const { return m_places.size(); }
+
+    // The place at `address`, or end().
+    [[nodiscard]] const_iterator find(gaddr address) const {
+        const auto it = std::lower_bound(
+            m_places.begin(),
+            m_places.end(),
+            address,
+            [](const Place& place, gaddr a) { return place.first < a; }
+        );
+
+        return it != m_places.end() && it->first == address ? it : m_places.end();
+    }
+
+    [[nodiscard]] std::size_t count(gaddr address) const { return find(address) != end() ? 1 : 0; }
+
+    void clear() { m_places.clear(); }
+
+    // Adds `count` functions; of two at one address the first stays, `twice(kept, left out)` told.
+    template <typename Twice>
+    void add(const openrac_fn_entry* entries, std::size_t count, Twice&& twice) {
+        m_places.reserve(m_places.size() + count);
+
+        for (std::size_t i = 0; i < count; ++i) {
+            m_places.emplace_back(entries[i].address, Entry{entries[i].fn, entries[i].name});
+        }
+
+        std::stable_sort(m_places.begin(), m_places.end(), [](const Place& a, const Place& b) {
+            return a.first < b.first;
+        });
+        m_places.erase(
+            std::unique(
+                m_places.begin(),
+                m_places.end(),
+                [&](const Place& a, const Place& b) {
+                    if (a.first != b.first) {
+                        return false;
+                    }
+
+                    twice(a, b);
+                    return true;
+                }
+            ),
+            m_places.end()
+        );
+    }
+
+private:
+    std::vector<Place> m_places;
+};
 
 // Not -1: that is the executable's overlay number (OPENRAC_OVERLAY_EXE).
 constexpr int kSeveral = INT_MIN;
@@ -918,23 +978,20 @@ void openrac_guest_register(int overlay, const openrac_fn_entry* entries, size_t
         }
     }
 
-    // Then add each function at its address.
-    for (size_t i = 0; i < count; i++) {
-        auto [it, added] = table.emplace(entries[i].address, Entry{entries[i].fn, entries[i].name});
-
-        // A second, different function at one address keeps the first. Two names of one routine do
-        // this (rac1 NTSC's FUN_0020dc20 and func_0020DC20); hostgen's abicheck reports them when
-        // their code differs, so this is only a verbose line.
-        if (!added && it->second.fn != entries[i].fn) {
+    // Then add each function at its address. A second, different function at one address keeps the
+    // first. Two names of one routine do this (rac1 NTSC's FUN_0020dc20 and func_0020DC20);
+    // hostgen's abicheck reports them when their code differs, so this is only a verbose line.
+    table.add(entries, count, [&](const Table::Place& kept, const Table::Place& other) {
+        if (kept.second.fn != other.second.fn) {
             openrac::log::verbose(
                 "two functions at {:#010x} in overlay {}: {} and {}; keeping the first",
-                entries[i].address,
+                kept.first,
                 overlay,
-                it->second.name,
-                entries[i].name
+                kept.second.name,
+                other.second.name
             );
         }
-    }
+    });
 }
 
 void openrac_guest_unregister_all(void) {

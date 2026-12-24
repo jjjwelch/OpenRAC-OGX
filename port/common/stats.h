@@ -306,7 +306,11 @@ void game_yielded();
 void game_resumed();
 
 // How many frames the ring keeps, the open one among them: the history holds one fewer.
+#if defined(OPENRAC_XBOX)
+inline constexpr std::size_t kHistory = 32;  // 600 KB otherwise, of a console's 128 MB
+#else
 inline constexpr std::size_t kHistory = 512;
+#endif
 // Returns a closed frame, the newest first: history(0) is the last one closed. Null past the end.
 const Frame* history(std::size_t back);
 // Returns how many closed frames history() holds, at most kHistory - 1.
