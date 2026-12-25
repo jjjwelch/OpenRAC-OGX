@@ -446,6 +446,9 @@ void drawn_mobys(std::span<const std::uint8_t> ram, const GameAddresses& a, std:
     }
 
     for (std::uint32_t m = first; m < end; m += 0x100) {
+#if defined(OPENRAC_XBOX)
+        __builtin_prefetch(ram.data() + m + 0x420);
+#endif
         // A live moby (state's sign clear) the moby pass drew this frame.
         if (ram[m + 0x20] < 0x80 && ram[m + 0x31] != 0) {
             out.push_back(m);

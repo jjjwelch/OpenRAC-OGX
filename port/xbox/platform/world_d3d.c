@@ -15,6 +15,7 @@
  * (MODULATE2X), cut-outs alpha tested at 0.5, blended surfaces blended. The world's depth is its
  * own (cleared to 1, LESSEQUAL); the 2D path's (reversed) is cleared again after it. */
 
+#include <xmmintrin.h>
 #include <xtl.h>
 #include <xgraphics.h>
 #include <math.h>
@@ -450,8 +451,47 @@ static void unload(void) {
 /* Lets the loaded level go once frames have stopped drawing a world for a while (the title's
  * scene through the intro movies): its memory is back before the next level asks for it. Render
  * thread only. */
+static uint32_t free_memory(void);
 int openrac_xbox_world_number(void) {
     return g_w.number;
+}
+
+/* Whether level `number` is ready to be drawn, or would not load. */
+int openrac_xbox_world_ready(int number) {
+    return g_w.number == number || g_w.failed == number + 1;
+}
+
+/* Memory is short: at least `bytes` of the instances' command buffers go, the last recorded (the
+ * biggest) first, and those instances are drawn directly from here on. They took all but 4 MB of
+ * what a level leaves, and the menu that leaves Kerwan wants over 3 (boot116 ended there: the
+ * second time round the memory ran out). Returns the bytes let go. Render thread, between frames. */
+uint32_t openrac_xbox_world_give_back(uint32_t bytes) {
+    uint32_t i, k, from = g_w.inst_chunks, freed = 0, undone = 0;
+    if (!g_w.inst_mem || !g_w.inst_pb || from == 0)
+        return 0;
+    D3DDevice_BlockUntilIdle();
+    while (from > 0 && freed < bytes)
+        freed += (uint32_t)XPhysicalSize(g_w.inst_mem[--from]);
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const D3DPushBuffer *pb = g_w.inst_pb[i];
+        const uint32_t at = pb ? (uint32_t)pb->Data & 0x0FFFFFFFu : 0;
+        for (k = from; pb && k < g_w.inst_chunks; ++k) {
+            const uint32_t start = (uint32_t)(uintptr_t)g_w.inst_mem[k] & 0x0FFFFFFFu;
+            if (at >= start && at < start + (uint32_t)XPhysicalSize(g_w.inst_mem[k])) {
+                g_w.inst_pb[i] = NULL;
+                ++undone;
+                break;
+            }
+        }
+    }
+    for (k = from; k < g_w.inst_chunks; ++k) {
+        XPhysicalFree(g_w.inst_mem[k]);
+        g_w.inst_mem[k] = NULL;
+    }
+    g_w.inst_chunks = from;
+    log_line("world: memory short, %d KB of command buffers let go (%d instances drawn directly now), %d KB free",
+             (int)(freed / 1024), (int)undone, (int)(free_memory() / 1024));
+    return freed;
 }
 
 void openrac_xbox_world_idle(void) {
@@ -478,7 +518,6 @@ void openrac_xbox_world_release(void) {
              (int)(before.dwAvailPhys / 1024), (int)(after.dwAvailPhys / 1024));
 }
 
-static uint32_t free_memory(void);
 static int read_at(HANDLE f, uint32_t offset, void *to, uint32_t bytes) {
     DWORD got = 0;
     if (SetFilePointer(f, (LONG)offset, NULL, FILE_BEGIN) == INVALID_SET_FILE_POINTER)
@@ -3003,6 +3042,40 @@ static int dropped(const float *vv) {
  * not primitives (as xemu models it), so the rest of such a triangle was drawn with its depth
  * pulled toward the mark, in front of everything: Veldin's dirt patch over the hangar's floor and
  * Ratchet's legs (boot73-85). `m` is the instance's matrix (column-major), as clip_mesh takes it. */
+/* The matrix `rows` (3 of 4, to the world) followed by the camera, as columns: a corner's x and y
+ * over the guard band's half widths a unit deep, and its depth twice. The shader keeps the corner
+ * when the depth is past the near plane and neither x nor y is beyond it. */
+typedef struct {
+    __m128 c[4];
+} GuardMatrix;
+static void guard_matrix(GuardMatrix *g, const float *rows, float guard) {
+    const float gx = 1.0f / (guard * g_cc.tx), gy = 1.0f / (guard * g_cc.ty);
+    int k;
+    for (k = 0; k < 4; ++k) {
+        const float w = k == 3 ? 1.0f : 0.0f;
+        const float p[3] = {rows[k] - w * g_cc.eye[0], rows[4 + k] - w * g_cc.eye[1], rows[8 + k] - w * g_cc.eye[2]};
+        const float z = dot3(p, g_cc.f);
+        g->c[k] = _mm_setr_ps(dot3(p, g_cc.r) * gx, dot3(p, g_cc.u) * gy, z, z);
+    }
+}
+/* Which walls a corner is outside of: bits 0 and 1 right and up, 2 and 3 left and down, 4 the near
+ * plane at `nearest`. */
+static __inline int guard_outside(const GuardMatrix *g, const float *p, float nearest) {
+    const __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(g->c[0], _mm_set1_ps(p[0])), _mm_mul_ps(g->c[1], _mm_set1_ps(p[1]))),
+                                _mm_add_ps(_mm_mul_ps(g->c[2], _mm_set1_ps(p[2])), g->c[3]));
+    const __m128 depth = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2));
+    const __m128 minus = _mm_sub_ps(_mm_setzero_ps(), v);
+    return (_mm_movemask_ps(_mm_cmpgt_ps(v, depth)) & 3) | (_mm_movemask_ps(_mm_cmpgt_ps(minus, depth)) & 3) << 2
+           | _mm_comilt_ss(depth, _mm_set_ss(nearest)) << 4;
+}
+static __inline int guard_drops(const GuardMatrix *g, const float *p) {
+    const __m128 v = _mm_add_ps(_mm_add_ps(_mm_mul_ps(g->c[0], _mm_set1_ps(p[0])), _mm_mul_ps(g->c[1], _mm_set1_ps(p[1]))),
+                                _mm_add_ps(_mm_mul_ps(g->c[2], _mm_set1_ps(p[2])), g->c[3]));
+    const __m128 depth = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 2, 2, 2));
+    const __m128 size = _mm_max_ps(v, _mm_sub_ps(_mm_setzero_ps(), v));
+    return (_mm_movemask_ps(_mm_cmpgt_ps(size, depth)) & 3) != 0 || _mm_comilt_ss(depth, _mm_set_ss(NEAR_PLANE));
+}
+
 static uint16_t *g_safe;
 static uint32_t g_safe_cap;
 /* The triangles draw_mesh_guarded found dropped, for clip_recorded: each its submesh in the mesh
@@ -3038,6 +3111,7 @@ static void drop_add(uint32_t s, uint32_t t) {
 }
 
 static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const float *m, int sky) {
+    GuardMatrix to_guard;
     float rows[12], scale;
     uint32_t s;
     int r, k;
@@ -3051,6 +3125,7 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
         if (s1 > scale) scale = s1;
         if (s2 > scale) scale = s2;
     }
+    guard_matrix(&to_guard, rows, GUARD);
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
         const XlvSubmesh *sub = &g_w.submeshes[si];
@@ -3113,14 +3188,7 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
                 if ((mark & ~1u) == stamp) {
                     drop |= (int)(mark & 1u);
                 } else {
-                    const float *p = q + (size_t)vi * 3;
-                    Corner c;
-                    int d;
-                    c.v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];
-                    c.v.y = rows[4] * p[0] + rows[5] * p[1] + rows[6] * p[2] + rows[7];
-                    c.v.z = rows[8] * p[0] + rows[9] * p[1] + rows[10] * p[2] + rows[11];
-                    to_view(&c);
-                    d = dropped(c.view);
+                    const int d = guard_drops(&to_guard, q + (size_t)vi * 3);
                     g_vmark[vi] = stamp | (uint32_t)d;
                     drop |= d;
                 }
@@ -3177,22 +3245,32 @@ static void clip_triangle(Corner *c3, const uint16_t *idx, uint32_t t, const uin
 
 /* A triangle with its colours and texture coordinates, clipped to the five planes in turn. */
 static void clip_corners(const Corner *c3, const XlvSubmesh *sub, int sky) {
-    Corner poly[2][9];
-    int n, plane, a, r;
-    memcpy(poly[0], c3, 3 * sizeof *c3);
-    n = 3;
+    const Corner *poly[2][9];
+    Corner made[10]; /* two a plane at most */
+    int n = 3, plane, a, r, now = 0, nmade = 0;
+    poly[0][0] = &c3[0];
+    poly[0][1] = &c3[1];
+    poly[0][2] = &c3[2];
     for (plane = 0; plane < 5 && n >= 3; ++plane) {
-        const Corner *in = poly[plane & 1];
-        Corner *out = poly[(plane + 1) & 1];
-        int m2 = 0;
+        const Corner **in = poly[now], **out = poly[now ^ 1];
+        float d[9];
+        int m2 = 0, outside = 0;
         for (a = 0; a < n; ++a) {
-            const Corner *pa = &in[a], *pb = &in[a + 1 < n ? a + 1 : 0];
-            const float da = clip_distance(plane, pa->view), db = clip_distance(plane, pb->view);
+            d[a] = clip_distance(plane, in[a]->view);
+            outside |= d[a] < 0.0f;
+        }
+        if (!outside)
+            continue;
+        for (a = 0; a < n; ++a) {
+            const int b = a + 1 < n ? a + 1 : 0;
+            const Corner *pa = in[a], *pb = in[b];
+            const float da = d[a], db = d[b];
             if (da >= 0.0f)
-                out[m2++] = *pa;
+                out[m2++] = pa;
             if ((da >= 0.0f) != (db >= 0.0f)) {
                 const float f = da / (da - db);
-                Corner *o = &out[m2++];
+                Corner *o = &made[nmade++];
+                out[m2++] = o;
                 o->v.x = pa->v.x + (pb->v.x - pa->v.x) * f;
                 o->v.y = pa->v.y + (pb->v.y - pa->v.y) * f;
                 o->v.z = pa->v.z + (pb->v.z - pa->v.z) * f;
@@ -3204,17 +3282,18 @@ static void clip_corners(const Corner *c3, const XlvSubmesh *sub, int sky) {
             }
         }
         n = m2;
+        now ^= 1;
     }
     if (n < 3)
         return;
     {
-        const Corner *done = poly[5 & 1];
+        const Corner **done = poly[now];
         if (g_clip_count + 3 * (n - 2) > sizeof g_clip / sizeof g_clip[0])
             clip_flush(sub, sky);
         for (a = 1; a + 1 < n; ++a) {
-            g_clip[g_clip_count++] = done[0].v;
-            g_clip[g_clip_count++] = done[a].v;
-            g_clip[g_clip_count++] = done[a + 1].v;
+            g_clip[g_clip_count++] = done[0]->v;
+            g_clip[g_clip_count++] = done[a]->v;
+            g_clip[g_clip_count++] = done[a + 1]->v;
         }
     }
 }
@@ -3320,6 +3399,7 @@ static void clip_mesh(const float *m, const float *offset, uint32_t mesh_index, 
  * in submesh order), clipped as clip_mesh would, without testing every triangle again. */
 static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colours, uint32_t first, uint32_t count) {
     const XlvMesh *mesh = &g_w.meshes[mesh_index];
+    GuardMatrix to_clip;
     float rows[12];
     uint32_t e, s = ~0u, at = 0, done_s = 0;
     const XlvSubmesh *sub = NULL;
@@ -3330,6 +3410,7 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
     for (r = 0; r < 3; ++r)
         for (k = 0; k < 4; ++k)
             rows[r * 4 + k] = m[k * 4 + r];
+    guard_matrix(&to_clip, rows, CLIP_GUARD);
     for (e = first; e < first + count; ++e) {
         const uint32_t es = g_drop[e] >> 20, t = (g_drop[e] & 0xFFFFFu) * 3;
         Corner c3[3];
@@ -3351,6 +3432,11 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
             gpu = g_w.sub_v[mesh->first_submesh + s];
         }
         ++g_clip_exact;
+        /* All three corners outside one wall: nothing of it shows (most of them, a frame). */
+        if (guard_outside(&to_clip, q + (size_t)idx[t] * 3, CLIP_NEAR)
+            & guard_outside(&to_clip, q + (size_t)idx[t + 1] * 3, CLIP_NEAR)
+            & guard_outside(&to_clip, q + (size_t)idx[t + 2] * 3, CLIP_NEAR))
+            continue;
         for (k = 0; k < 3; ++k) {
             const float *p = q + (size_t)idx[t + k] * 3;
             c3[k].v.x = rows[0] * p[0] + rows[1] * p[1] + rows[2] * p[2] + rows[3];

@@ -461,6 +461,11 @@ gaddr func_0020E6B8(void) {
 
     /* Every moby slot of the array in turn; the 0xFF end mark ends the loop. */
     for (;;) {
+#if defined(OPENRAC_XBOX)
+        /* The slots lie 256 bytes apart, in no cache: the ones ahead asked for in time. */
+        __builtin_prefetch(G(cur + 0x520));
+        __builtin_prefetch(G(cur + 0x300));
+#endif
         const int st = GREF(signed char, cur + 0x100 + MOBY_STATE);
 
         cur += 0x100;

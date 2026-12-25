@@ -228,6 +228,61 @@ void openrac_xbox_gs_release_world(void) {
         Sleep(1);
 }
 
+/* ---- Memory running short ---- */
+
+uint32_t openrac_xbox_world_give_back(uint32_t bytes); /* world_d3d.c */
+int openrac_xbox_world_ready(int number);
+static volatile LONG g_give_wanted, g_given;
+static volatile DWORD g_render_thread;
+#define MEMORY_LOW (2u * 1024u * 1024u) /* less free than this at a frame's start: some given back */
+
+/* `bytes` could not be had: the drawing thread lets some of the level's command buffers go, at the
+ * start of its next picture, waited for at most a second (the caller may hold what that thread is
+ * waiting for). Returns whether any memory came back. */
+int openrac_xbox_gs_make_room(size_t bytes) {
+    const DWORD t0 = GetTickCount();
+    if (g_render_thread == 0 || GetCurrentThreadId() == g_render_thread)
+        return 0;
+    InterlockedExchange(&g_given, 0);
+    InterlockedExchange(&g_give_wanted, (LONG)(bytes + 1024u * 1024u));
+    while (g_give_wanted && GetTickCount() - t0 < 1000)
+        Sleep(1);
+    return g_given != 0;
+}
+
+static void memory_keep(void) {
+    const LONG wanted = g_give_wanted;
+    MEMORYSTATUS ms;
+    g_render_thread = GetCurrentThreadId();
+    GlobalMemoryStatus(&ms);
+    if (wanted || ms.dwAvailPhys < MEMORY_LOW) {
+        const uint32_t need = MEMORY_LOW + 512u * 1024u;
+        uint32_t bytes = ms.dwAvailPhys < need ? need - (uint32_t)ms.dwAvailPhys : 0;
+        if (bytes < (uint32_t)wanted)
+            bytes = (uint32_t)wanted;
+        InterlockedExchange(&g_given, (LONG)openrac_xbox_world_give_back(bytes));
+        InterlockedExchange(&g_give_wanted, 0);
+    }
+}
+
+/* The first frame of a level just handed over: the game stops here until the level is read and its
+ * picture is up, the sound with it. The game went on meanwhile (over a second for Kerwan): the ship
+ * came down to its music behind a black screen (boot116). At most 10 s. */
+volatile LONG openrac_xbox_sound_hold;
+void openrac_xbox_gs_await_level(int level) {
+    const DWORD t0 = GetTickCount();
+    LONG drawn;
+    if (level < 0 || openrac_xbox_world_ready(level))
+        return;
+    InterlockedExchange(&openrac_xbox_sound_hold, 1);
+    while (!openrac_xbox_world_ready(level) && GetTickCount() - t0 < 10000)
+        Sleep(2);
+    drawn = g_drawn;
+    while (g_drawn == drawn && GetTickCount() - t0 < 10000)
+        Sleep(1);
+    InterlockedExchange(&openrac_xbox_sound_hold, 0);
+}
+
 /* ---- Textures, by id ---- */
 
 typedef struct Tex {
@@ -867,6 +922,7 @@ int openrac_xbox_gs_render(void *device) {
     (void)device;
 
     box_init();
+    memory_keep();
     if (g_release_wanted && openrac_xbox_world_number() == 98) {
         /* The flight there, a megabyte, stays: let go, the planet went dark under its name. */
         InterlockedExchange(&g_release_wanted, 0);

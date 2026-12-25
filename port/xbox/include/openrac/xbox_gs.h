@@ -181,6 +181,13 @@ uint32_t openrac_xbox_gs_drawn(void);
 /* Whether the last frame submitted is still waiting for the picture to take it: a new one would
  * only replace it, so the producer can skip the work of making one. */
 int openrac_xbox_gs_waiting(void);
+
+/* Memory for `bytes` could not be had: some of the level's drawing lists are let go. Whether any
+ * memory came back. */
+int openrac_xbox_gs_make_room(size_t bytes);
+
+/* Waits, the sound held, until `level` is loaded and its first picture drawn. */
+void openrac_xbox_gs_await_level(int level);
 /* The game thread: a texture no frame uses any more. */
 void openrac_xbox_gs_evict(uint32_t id);
 /* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */

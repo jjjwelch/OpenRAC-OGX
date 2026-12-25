@@ -170,6 +170,11 @@ static void mark_drawn_mobys(gaddr first, int count) {
         }
 
         uint8_t* b = G(m);
+#if defined(OPENRAC_XBOX)
+        /* The mobys lie 256 bytes apart: the ones ahead asked for in time. */
+        __builtin_prefetch(b + 0x420);
+        __builtin_prefetch(b + 0x200);
+#endif
         const int8_t state = (int8_t)b[0x20];
 
         /* The list's end marker ends the pass. */

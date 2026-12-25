@@ -80,6 +80,7 @@ int main() {
 // The memory itself: new_cache.cpp (malloc's, with the middle sizes kept for reuse).
 extern "C" void* openrac_xbox_take(std::size_t bytes);
 extern "C" void openrac_xbox_give(void* p);
+extern "C" int openrac_xbox_gs_make_room(std::size_t bytes);
 
 namespace {
 [[noreturn]] void out_of_memory(std::size_t size, void* caller) {
@@ -110,12 +111,16 @@ void* allocate(std::size_t size, void* caller) {
     if (size == 0) {
         size = 1;
     }
-    for (;;) {
+    for (int tries = 0;; ++tries) {
         if (void* p = openrac_xbox_take(size)) {
             if (size >= 512u * 1024u) {
                 openrac_xbox_big[openrac_xbox_big_n++ % 64] = {size, caller, p};
             }
             return p;
+        }
+        // The level's drawing lists fill what memory there is, and give way.
+        if (tries < 4 && openrac_xbox_gs_make_room(size) != 0) {
+            continue;
         }
         std::new_handler handler = std::get_new_handler();
         if (handler == nullptr) {

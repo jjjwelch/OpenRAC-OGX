@@ -25,6 +25,8 @@ void openrac_sound_advance_hardware(size_t frames);              /* lib/sound_en
 int openrac_sound_take_report(char *out, size_t size);           /* lib/sound_engine.cpp */
 void openrac_xbox_log_info(const char *text);                     /* xbox_main.cpp */
 
+extern volatile LONG openrac_xbox_sound_hold; /* gs_d3d.c: the game waits for a level's picture */
+
 #define FRAMES 960 /* 20 ms at 48 kHz */
 #define SLOTS 8      /* 160 ms queued */
 
@@ -93,6 +95,8 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             sfx_due += gap * 48000.0;
             if (sfx_due > 4800.0)
                 sfx_due = 4800.0;
+            if (openrac_xbox_sound_hold)
+                sfx_due = 0.0;
             if (sfx_due >= 1.0) {
                 const size_t due = (size_t)sfx_due;
                 sfx_due -= (double)due;
@@ -117,7 +121,10 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             if (g_status[i] == XMEDIAPACKET_STATUS_PENDING)
                 continue;
             QueryPerformanceCounter(&a);
-            openrac_sound_render(g_buffers[i], FRAMES);
+            if (openrac_xbox_sound_hold)
+                memset(g_buffers[i], 0, sizeof g_buffers[i]);
+            else
+                openrac_sound_render(g_buffers[i], FRAMES);
             QueryPerformanceCounter(&b);
             {
                 int k, p = 0;

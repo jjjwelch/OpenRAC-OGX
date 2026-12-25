@@ -181,47 +181,55 @@ typedef struct {
     float v[3];
 } V3;
 
+/* These few operations each: left to itself GCC and clang call them past some size of the function
+ * they are in, and the vectors then go through memory (a twentieth of the Xbox's game thread). */
+#if defined(OPENRAC_XBOX)
+#define VEC_INLINE static inline __attribute__((always_inline))
+#else
+#define VEC_INLINE static inline
+#endif
+
 /* The vector (x, y, z). */
-static inline V3 v3(float x, float y, float z) {
+VEC_INLINE V3 v3(float x, float y, float z) {
     V3 r = {{x, y, z}};
 
     return r;
 }
 
 /* The vec3 at a game address. */
-static inline V3 vld(gaddr a) {
+VEC_INLINE V3 vld(gaddr a) {
     return v3(F32(a), F32(a + 4), F32(a + 8));
 }
 
 /* a + b per lane, in the units' arithmetic. */
-static inline V3 vadd(V3 a, V3 b) {
+VEC_INLINE V3 vadd(V3 a, V3 b) {
     return v3(fadd(a.v[0], b.v[0]), fadd(a.v[1], b.v[1]), fadd(a.v[2], b.v[2]));
 }
 
 /* a - b per lane, in the units' arithmetic. */
-static inline V3 vsub(V3 a, V3 b) {
+VEC_INLINE V3 vsub(V3 a, V3 b) {
     return v3(fsub(a.v[0], b.v[0]), fsub(a.v[1], b.v[1]), fsub(a.v[2], b.v[2]));
 }
 
 /* a * b per lane, in the units' arithmetic. */
-static inline V3 vmul(V3 a, V3 b) {
+VEC_INLINE V3 vmul(V3 a, V3 b) {
     return v3(fmul(a.v[0], b.v[0]), fmul(a.v[1], b.v[1]), fmul(a.v[2], b.v[2]));
 }
 
 /* a * s per lane, in the units' arithmetic. */
-static inline V3 vmuls(V3 a, float s) {
+VEC_INLINE V3 vmuls(V3 a, float s) {
     return v3(fmul(a.v[0], s), fmul(a.v[1], s), fmul(a.v[2], s));
 }
 
 /* a + b * s per lane, the product rounded first. */
-static inline V3 vmadds(V3 a, V3 b, float s) {
+VEC_INLINE V3 vmadds(V3 a, V3 b, float s) {
     return v3(
         fadd(a.v[0], fmul(b.v[0], s)), fadd(a.v[1], fmul(b.v[1], s)), fadd(a.v[2], fmul(b.v[2], s))
     );
 }
 
 /* vopmula / vopmsub: a x b, both products rounded before the subtraction. */
-static inline V3 cross(V3 a, V3 b) {
+VEC_INLINE V3 cross(V3 a, V3 b) {
     return v3(
         fsub(fmul(a.v[1], b.v[2]), fmul(b.v[1], a.v[2])),
         fsub(fmul(a.v[2], b.v[0]), fmul(b.v[2], a.v[0])),
@@ -230,7 +238,7 @@ static inline V3 cross(V3 a, V3 b) {
 }
 
 /* (x + y) + z of the products. */
-static inline float dot(V3 a, V3 b) {
+VEC_INLINE float dot(V3 a, V3 b) {
     const V3 p = vmul(a, b);
 
     return fadd(fadd(p.v[0], p.v[1]), p.v[2]);

@@ -221,6 +221,7 @@ void openrac_xbox_music_end(void) {
 
 /* The music's thread: every 10 ms, the voices made to follow what the mix asked for last (started,
  * stopped, their volume and pause), and fed from their files. */
+extern volatile LONG openrac_xbox_sound_hold; /* gs_d3d.c: the game waits for a level's picture */
 static DWORD WINAPI music_thread(LPVOID unused) {
     Want wanted[VOICES];
     int count, i, k;
@@ -265,9 +266,12 @@ static DWORD WINAPI music_thread(LPVOID unused) {
                 IDirectSoundStream_SetVolume(v->ds, w->volume);
                 v->volume = w->volume;
             }
-            if (w->paused != v->paused) {
-                IDirectSoundStream_Pause(v->ds, w->paused ? DSSTREAMPAUSE_PAUSE : DSSTREAMPAUSE_RESUME);
-                v->paused = w->paused;
+            {
+                const int paused = w->paused || openrac_xbox_sound_hold;
+                if (paused != v->paused) {
+                    IDirectSoundStream_Pause(v->ds, paused ? DSSTREAMPAUSE_PAUSE : DSSTREAMPAUSE_RESUME);
+                    v->paused = paused;
+                }
             }
         }
         for (i = 0; i < VOICES; ++i)

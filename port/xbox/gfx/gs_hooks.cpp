@@ -1001,6 +1001,9 @@ extern "C" void openrac_gsview_frame(
         }
     }
     hand_over(s, !behind);
+    if (!behind && g_world.valid != 0 && g_world.level >= 0) {
+        openrac_xbox_gs_await_level(g_world.level);
+    }
     g_own.erase(std::remove_if(g_own.begin(), g_own.end(), [](const OwnMoby& w) { return w.age > 3; }), g_own.end());
     g_spent_hand += cycles() - t2;
 #else

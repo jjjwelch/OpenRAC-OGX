@@ -66,6 +66,16 @@ void func_00213C78(void) {
 
     /* The list ends at a moby with no next. */
     while (m != 0) {
+#if defined(OPENRAC_XBOX)
+        /* The next moby's memory asked for while this one runs: it is in no cache, and the loop
+         * waited for it line by line. */
+        const uint8_t* const next = G(GREF(gaddr, m + MOBY_NEXT));
+
+        __builtin_prefetch(next + 0x20);
+        __builtin_prefetch(next + 0x40);
+        __builtin_prefetch(next + 0x80);
+        __builtin_prefetch(next + 0xE0);
+#endif
         /* A negative state marks a moby not updated this tick. */
         if (GREF(signed char, m + MOBY_STATE) >= 0) {
             g_updating = m;
