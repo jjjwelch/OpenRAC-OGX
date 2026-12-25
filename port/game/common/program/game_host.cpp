@@ -57,6 +57,7 @@ extern "C" void openrac_gsview_frame(
 #if defined(OPENRAC_XBOX)
 extern "C" void openrac_xbox_gs_snapshot(void);  // xbox/platform/gs_d3d.c
 extern "C" void openrac_gsview_quad(const openrac_game_quad* quad);
+extern "C" void openrac_gsview_particle(const std::uint8_t* record, std::uint32_t pixels, std::uint32_t clut, int log2_side);
 extern "C" void openrac_gsview_mobys(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t list, int count, std::uint32_t at
 );
@@ -930,6 +931,9 @@ void openrac_game_particle(
                 id
             );
         }
+#elif defined(OPENRAC_GS_VIEW) && defined(OPENRAC_XBOX)
+        openrac_gsview_particle(record, pixels, clut, log2_side);
+        (void)id;
 #else
         (void)record;
         (void)pixels;

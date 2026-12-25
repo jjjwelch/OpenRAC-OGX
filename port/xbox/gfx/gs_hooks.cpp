@@ -253,6 +253,158 @@ std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_
     return t.id;
 }
 
+// The live particles the game's PartProc handed over since the last frame (openrac_gsview_particle).
+struct Particle {
+    std::uint8_t r[0x40];
+    std::uint32_t pixels, clut;
+    int log2_side;
+};
+std::vector<Particle> g_particles;
+
+// Particle `p` as a quad seen by g_world's camera, its depth for the order: the shapes the game's VU1
+// sprite program gives them (docs/engine/systems/PARTICLES.md 5; frontend/world.cpp's particle_quads,
+// adapted from ReRAC, ISC License, Copyright (c) 2026 ReRAC contributors). False: not seen.
+bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
+    const auto f32 = [&](int at) {
+        float v;
+        std::memcpy(&v, p.r + at, 4);
+        return v;
+    };
+    const auto u32 = [&](int at) {
+        std::uint32_t v;
+        std::memcpy(&v, p.r + at, 4);
+        return v;
+    };
+    const auto& w = g_world;
+    const int kind = p.r[1] & 3;
+    const float a[3] = {f32(0x10), f32(0x14), f32(0x18)}, b[3] = {f32(0x20), f32(0x24), f32(0x28)};
+    float at[3], half = 0.0f;
+    for (int i = 0; i < 3; ++i) {
+        at[i] = kind == 3 ? (a[i] + b[i]) * 0.5f : a[i];
+        if (kind >= 2) {
+            half += std::fabs(b[i] - a[i]);
+        }
+    }
+    if (kind < 2) {
+        half = std::fabs(f32(0xC)) / 210000.0f * 1.0625f;
+    } else if (kind == 3) {
+        half += std::fabs(f32(0x1C)) * std::max(1.0f, std::fabs(f32(0x2C)));
+    }
+    const float d[3] = {at[0] - w.eye[0], at[1] - w.eye[1], at[2] - w.eye[2]};
+    const float z = d[0] * w.forward[0] + d[1] * w.forward[1] + d[2] * w.forward[2];
+    const float x = std::fabs(d[0] * w.left[0] + d[1] * w.left[1] + d[2] * w.left[2]);
+    const float y = std::fabs(d[0] * w.up[0] + d[1] * w.up[1] + d[2] * w.up[2]);
+    // (Written so that a place that is no number is not seen.)
+    if (!(z > -half && z < 500.0f && x < z * w.tan_x + half * 2.0f && y < z * w.tan_y + half * 2.0f)) {
+        return false;
+    }
+    const int z12 = static_cast<int>(z * 4096.0f), near12 = (p.r[9] & 0xF) << 10,
+              far12 = std::min((p.r[9] >> 4) << 17, 0x1F4000);
+    if (kind != 2 && (z12 <= near12 || z12 >= far12)) {
+        return false;
+    }
+    const int fade = std::clamp(std::min((far12 - z12) >> 4, z12 - near12), 0, 0x1000);
+    const auto colour = [&](std::uint32_t c) {  // RGBA to ARGB, the alpha faded
+        return ((c >> 24) * static_cast<std::uint32_t>(fade) >> 12) << 24 | (c & 0xFFu) << 16 | (c & 0xFF00u)
+               | ((c >> 16) & 0xFFu);
+    };
+    o.colour[0] = o.colour[1] = o.colour[2] = o.colour[3] = colour(u32(4));
+    if (kind < 2) {
+        const float turn = static_cast<float>(p.r[8]) * 6.2831853f / 256.0f, c = std::cos(turn), s = std::sin(turn);
+        const float size = f32(0xC) / 210000.0f, h = kind == 0 ? size * (z / (z + 0.5f)) : size * 0.5f;
+        for (int i = 0; i < 3; ++i) {
+            const float across = kind == 0 ? -w.left[i] : i == 0 ? 1.0f : 0.0f;
+            const float down = kind == 0 ? -w.up[i] * 1.0625f : i == 1 ? 1.0f : 0.0f;
+            const float p0 = (c * across + s * down) * h, p1 = (-s * across + c * down) * h;
+            o.corner[0][i] = a[i] + p0;
+            o.corner[1][i] = a[i] + p1;
+            o.corner[2][i] = a[i] - p1;
+            o.corner[3][i] = a[i] - p0;
+        }
+    } else {
+        // Across the view from one end to the other: a ribbon's own widths, a line's one pixel.
+        const float e[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+        const float m[3] = {(a[0] + b[0]) * 0.5f - w.eye[0], (a[1] + b[1]) * 0.5f - w.eye[1], (a[2] + b[2]) * 0.5f - w.eye[2]};
+        const float n[3] = {e[1] * m[2] - e[2] * m[1], e[2] * m[0] - e[0] * m[2], e[0] * m[1] - e[1] * m[0]};
+        const float len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if (!(len > 0.0f)) {
+            return false;
+        }
+        const float w0 = kind == 3 ? f32(0x1C) : 0.5f * std::max(z, 0.0f) / 406.35f, w1 = kind == 3 ? w0 * f32(0x2C) : w0;
+        for (int i = 0; i < 3; ++i) {
+            o.corner[0][i] = a[i] + n[i] / len * w0;
+            o.corner[1][i] = a[i] - n[i] / len * w0;
+            o.corner[2][i] = b[i] + n[i] / len * w1;
+            o.corner[3][i] = b[i] - n[i] / len * w1;
+        }
+        // (A line's second colour comes with no alpha: the first's.)
+        const std::uint32_t c2 = kind == 3 ? u32(0xC) : (u32(4) & 0xFF000000u) | (u32(0xC) & 0xFFFFFFu);
+        o.colour[2] = o.colour[3] = colour(c2);
+    }
+    for (int k = 0; k < 4; ++k) {
+        for (int i = 0; i < 3; ++i) {
+            if (!(std::fabs(o.corner[k][i]) < 1.0e6f)) {
+                return false;
+            }
+        }
+        o.st[k][0] = static_cast<float>(k & 1);
+        o.st[k][1] = static_cast<float>(k >> 1);
+    }
+    depth = z;
+    return true;
+}
+
+// The particles seen, after the frame's other quads, back to front; with more than there is room
+// for, the nearest.
+void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
+    struct Seen {
+        float depth;
+        std::uint32_t index;
+    };
+    static std::vector<Seen> seen;
+    static std::vector<openrac_gs_quad> quads;
+    seen.clear();
+    quads.clear();
+    for (const Particle& p : g_particles) {
+        const int kind = p.r[1] & 3;
+        openrac_gs_quad o;
+        float depth;
+        o.state = {};
+        if ((kind != 2 && (p.pixels == 0 || p.clut == 0)) || !particle_quad(p, o, depth)) {
+            continue;
+        }
+        if (kind != 2) {
+            openrac_game_quad q{};
+            q.tex0 = static_cast<std::uint64_t>(p.log2_side) << 26 | static_cast<std::uint64_t>(p.log2_side) << 30;
+            q.pixels = p.pixels;
+            q.clut = p.clut;
+            q.source = 1;
+            o.state.texture = quad_texture(s, ram, ram_size, q);
+            if (o.state.texture == 0) {
+                continue;
+            }
+        }
+        o.state.tcc = 1;
+        o.state.linear = 1;
+        o.state.clamp_u = o.state.clamp_v = 1;
+        o.state.blend = 1;
+        o.state.a = p.r[3] & 3;
+        o.state.b = (p.r[3] >> 2) & 3;
+        o.state.c = (p.r[3] >> 4) & 3;
+        o.state.d = (p.r[3] >> 6) & 3;
+        seen.push_back({depth, static_cast<std::uint32_t>(quads.size())});
+        quads.push_back(o);
+    }
+    // (The higher index first where two are as far, as the game's buckets give them.)
+    std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
+        return a.depth != b.depth ? a.depth > b.depth : a.index > b.index;
+    });
+    const std::size_t room = OPENRAC_GS_QUADS - g_world.quad_count;
+    for (std::size_t k = seen.size() > room ? seen.size() - room : 0; k < seen.size(); ++k) {
+        g_world.quads[g_world.quad_count++] = quads[seen[k].index];
+    }
+}
+
 void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool keep) {
     drop_evicted(s);
     if (keep) {
@@ -297,6 +449,9 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
             o.state.fix = (q.alpha >> 32) & 0xFF;
             ++g_world.quad_count;
         }
+        if (g_world.valid != 0) {
+            take_particles(s, ram, ram_size);
+        }
         std::erase_if(g_quad_textures, [&](const auto& e) {
             if (e.second.last_used + 60 >= s.frames) {
                 return false;
@@ -313,6 +468,7 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
         });
     }
     g_quads.clear();
+    g_particles.clear();
 }
 
 // The menus' own mobys (openrac_gsview_mobys) not drawn yet: each with its place in the display list
@@ -693,6 +849,18 @@ extern "C" void openrac_gsview_mobys(
 extern "C" void openrac_gsview_quad(const openrac_game_quad* quad) {
     if (g_quads.size() < 2 * OPENRAC_GS_QUADS) {
         g_quads.push_back(*quad);
+    }
+}
+
+extern "C" void openrac_gsview_particle(
+    const std::uint8_t* record, std::uint32_t pixels, std::uint32_t clut, int log2_side
+) {
+    if (g_particles.size() < 2048) {
+        Particle& p = g_particles.emplace_back();
+        std::memcpy(p.r, record, sizeof p.r);
+        p.pixels = pixels;
+        p.clut = clut;
+        p.log2_side = log2_side;
     }
 }
 

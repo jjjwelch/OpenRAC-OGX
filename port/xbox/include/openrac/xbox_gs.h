@@ -94,7 +94,7 @@ typedef struct openrac_gs_own {
 /* A picture the game's draw callbacks put in its world (openrac_game_quad: glows, beams, round
  * shadows, the planet a flight goes to): corners in game units, the strip 0 1 2, 1 2 3; colours
  * 0xAARRGGBB with 0x80 whole; `state` its texture, filter, wrapping and blend. */
-#define OPENRAC_GS_QUADS 256
+#define OPENRAC_GS_QUADS 640 /* the callbacks' and the particles */
 typedef struct openrac_gs_quad {
     float corner[4][3];
     uint32_t colour[4];

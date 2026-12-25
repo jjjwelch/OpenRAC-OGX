@@ -1229,10 +1229,10 @@ static int load(int number) {
             HRESULT hr;
             int dxt = t->format == 3 || t->format == 4;
             const uint32_t want = dxt ? (uint32_t)t->width * t->height / (t->format == 3 ? 2 : 1)
-                                      : (uint32_t)t->width * t->height * 2;
+                                      : (uint32_t)t->width * t->height * (t->format == 5 ? 4 : 2);
             const uint16_t *source = texels;
-            D3DFORMAT format = t->format == 1 ? D3DFMT_R5G6B5 : D3DFMT_A4R4G4B4;
-            if (t->width > 512 || t->height > 512 || t->bytes != want) {
+            D3DFORMAT format = t->format == 1 ? D3DFMT_R5G6B5 : t->format == 5 ? D3DFMT_A8R8G8B8 : D3DFMT_A4R4G4B4;
+            if (t->width > 512 || t->height > 512 || t->bytes != want || t->bytes > 512 * 512 * 2) {
                 ++bad_size;
                 continue;
             }
@@ -1285,7 +1285,7 @@ static int load(int number) {
                     continue;
                 }
                 D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
-                XGSwizzleRect(source, 0, NULL, lr.pBits, t->width, t->height, NULL, 2);
+                XGSwizzleRect(source, 0, NULL, lr.pBits, t->width, t->height, NULL, t->format == 5 ? 4 : 2);
                 D3DTexture_UnlockRect(tex, 0);
                 ++made_16;
             }

@@ -33,7 +33,8 @@ The file, little-endian (version 3):
   header   "OXLV", u32 version, u32 level, u32 background (0xAARRGGBB),
            then for textures, vertices, indices, meshes, submeshes, instances, colours, moby
            classes, skins: u32 count, u32 offset (from the start of the file)
-  texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4, 3 DXT1, 4 DXT5), u8 flags (1 clamp u,
+  texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4, 3 DXT1, 4 DXT5,
+           5 A8R8G8B8), u8 flags (1 clamp u,
            2 clamp v), u16 pad, u32 offset, u32 bytes
   vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
   index    u16
@@ -69,11 +70,14 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+import dxt
+
 VERSION = 6
 SKIN_JOINTS = 57  # joints a submesh may use: what the posing shader has room for (world_d3d.c)
 ALWAYS = 0x7F80  # the visibility word every mask sets (scene/pvs.h's kAlways)
 KINDS = {"terrain": 0, "tie": 1, "shrub": 2, "sky": 3}
 CLAMP_TO_EDGE = 33071
+SMALL, POOR = 64 * 64, 5.0  # a texture up to this many texels, this far off as DXT (0-255, rms), is kept whole
 DXT = "--no-dxt" not in __import__("sys").argv  # textures as DXT (xbox: formats 3 and 4)
 MAX_TEXTURE = 512
 
@@ -318,12 +322,37 @@ class Writer:
                 # opaque, DXT5 (8, with an 8-bit alpha) when not - a quarter and a half of the
                 # 16-bit formats, and the alpha finer than A4R4G4B4's.
                 fmt = 4 if alpha else 3
+                rgb = a[:, :, :3].astype(np.float32)
+                colours = dxt.colour_blocks(rgb)
+                off = np.sqrt(((dxt.decode(colours, w, h) - rgb) ** 2).mean())
+                if w * h <= SMALL and off > POOR:
+                    # Small and many-coloured (an object's whole skin in 64 x 64): blocks of four
+                    # colours show, and the texels as they are cost a few KB.
+                    if alpha:
+                        fmt = 5
+                        texel = (a[:, :, 3] << 24) | (a[:, :, 0] << 16) | (a[:, :, 1] << 8) | a[:, :, 2]
+                        blobs.append(texel.astype("<u4").tobytes())
+                    else:
+                        fmt = 1
+                        r, g, b = (a[:, :, k].astype(np.float32) for k in range(3))
+                        texel = (np.rint(r * 31 / 255).astype(np.uint32) << 11) | (
+                            np.rint(g * 63 / 255).astype(np.uint32) << 5) | np.rint(b * 31 / 255).astype(np.uint32)
+                        blobs.append(texel.astype("<u2").tobytes())
+                    textures.append((w, h, fmt, flags))
+                    continue
+                if not alpha:
+                    textures.append((w, h, fmt, flags))
+                    blobs.append(colours.tobytes())
+                    continue
+                # DXT5: the alpha's blocks are Pillow's, the colours' ours.
                 dds = io.BytesIO()
-                img.save(dds, format="DDS", pixel_format="DXT5" if alpha else "DXT1")
+                img.save(dds, format="DDS", pixel_format="DXT5")
                 data = dds.getvalue()
                 if data[84:88] == b"DX10":
                     raise SystemExit(f"{path}: Pillow wrote a DX10 DDS header")
-                blob = data[128:128 + (w * h if alpha else w * h // 2)]
+                blob = np.frombuffer(data[128:128 + w * h], "<u4").reshape(-1, 4).copy()
+                blob[:, 2:] = colours
+                blob = blob.tobytes()
                 textures.append((w, h, fmt, flags))
                 blobs.append(blob)
                 continue

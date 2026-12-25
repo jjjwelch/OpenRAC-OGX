@@ -381,6 +381,23 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
     if (path.empty()) {
         return -1;
     }
+    // The first one starts as the console's picture mode has just changed, and a television (or an
+    // HDMI adapter) shows nothing for a few seconds after that: the start of the logos was lost.
+    // Black until it has settled.
+    static bool settled = false;
+    if (!settled) {
+        settled = true;
+        openrac_gs_draw black{};
+        black.sx1 = 511;
+        black.sy1 = 447;
+        black.count = 6;
+        const openrac_gs_vertex at[6] = {
+            {0, 0, 0, 0, 0, 1, 0x80000000u},   {512, 0, 0, 0, 0, 1, 0x80000000u},   {0, 448, 0, 0, 0, 1, 0x80000000u},
+            {512, 0, 0, 0, 0, 1, 0x80000000u}, {512, 448, 0, 0, 0, 1, 0x80000000u}, {0, 448, 0, 0, 0, 1, 0x80000000u},
+        };
+        openrac_xbox_gs_submit(512, 448, at, 6, &black, 1, nullptr, 0, nullptr);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3000));
+    }
     int w = 0, h = 0;
     double fps = 30.0;
     XmvMovie* movie = openrac_xmv_open(path.c_str(), &w, &h, &fps);
