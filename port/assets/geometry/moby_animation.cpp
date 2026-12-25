@@ -27,6 +27,7 @@
 // to the largest magnitude), exponent 255 read as an ordinary huge number.
 #if defined(OPENRAC_XBOX)
 #include "common/ps2_native.h"
+#include "common/ps2_packed.h"
 #define ps2 ps2n
 #endif
 
@@ -112,6 +113,18 @@ MobyFrame read_frame(ByteView b, std::size_t at) {
 V4 lerp4(const V4& a, const V4& b, u32 u, u32 t) {
     V4 r{};
 
+#if defined(OPENRAC_XBOX)
+    // Four lanes at once; done again below, lane by lane, only for a number out of the ordinary.
+    const __m128 four = _mm_add_ps(
+        _mm_mul_ps(ps2p::load(a), ps2p::all(u)), _mm_mul_ps(ps2p::load(b), ps2p::all(t))
+    );
+
+    if (ps2p::ordinary(four)) {
+        ps2p::store(r, four);
+        return r;
+    }
+#endif
+
     // Interpolate every lane.
     for (std::size_t k = 0; k < 4; ++k) {
         r[k] = ps2::add(ps2::mul(a[k], u), ps2::mul(b[k], t));
@@ -123,6 +136,21 @@ V4 lerp4(const V4& a, const V4& b, u32 u, u32 t) {
 // a * u + b * t on x, y and z; the w lane is taken from `keep`.
 V4 lerp3(const V4& a, const V4& b, u32 u, u32 t, const V4& keep) {
     V4 r = keep;
+
+#if defined(OPENRAC_XBOX)
+    // The fourth lanes may be a parent's address or a joint's number, not a float: left out.
+    const __m128 xyz = ps2p::xyz_mask();
+    const __m128 three = _mm_add_ps(
+        _mm_mul_ps(_mm_and_ps(ps2p::load(a), xyz), ps2p::all(u)),
+        _mm_mul_ps(_mm_and_ps(ps2p::load(b), xyz), ps2p::all(t))
+    );
+
+    if (ps2p::ordinary(three)) {
+        ps2p::store(r, three);
+        r[3] = keep[3];
+        return r;
+    }
+#endif
 
     // Interpolate the first three lanes; w keeps the value of `keep`.
     for (std::size_t k = 0; k < 3; ++k) {
@@ -684,6 +712,28 @@ std::array<V4, 3> quat_rows(const V4& q) {
     using ps2::add;
     using ps2::mul;
     using ps2::sub;
+
+#if defined(OPENRAC_XBOX)
+    // The same steps on the chip's own floats, unless a lane is out of the ordinary.
+    if (ps2p::ordinary(ps2p::load(q))) {
+        const f32 fx = ps2::to_float(q[0]), fy = ps2::to_float(q[1]);
+        const f32 fz = ps2::to_float(q[2]), fw = ps2::to_float(q[3]);
+        const f32 x2 = fx + fx, y2 = fy + fy, z2 = fz + fz;
+        const f32 xw2 = x2 * fw, yw2 = y2 * fw, zw2 = z2 * fw;
+        const f32 xx2 = x2 * fx, yx2 = y2 * fx, zx2 = z2 * fx;
+        const f32 yy2 = y2 * fy, zy2 = z2 * fy, zz2 = z2 * fz;
+        const std::array<V4, 3> rows = {
+            ps2::bits({(1.0f - yy2) - zz2, yx2 - zw2, zx2 + yw2, 0.0f}),
+            ps2::bits({zw2 + yx2, (1.0f - xx2) - zz2, zy2 - xw2, 0.0f}),
+            ps2::bits({zx2 - yw2, xw2 + zy2, (1.0f - xx2) - yy2, 0.0f}),
+        };
+
+        if (ps2p::ordinary(ps2p::load(rows[0])) && ps2p::ordinary(ps2p::load(rows[1]))
+            && ps2p::ordinary(ps2p::load(rows[2]))) {
+            return rows;
+        }
+    }
+#endif
     const u32 x = q[0];
     const u32 y = q[1];
     const u32 z = q[2];
@@ -789,11 +839,23 @@ namespace {
 struct PoseRecords {
     // Per joint: [0] quaternion (or inherited scale A before the quaternions), [1] inherited
     // scale (B slot; w != 0 present), [2] translation A (w = parent word), [3] translation B.
-    std::vector<std::array<V4, 4>> rec = std::vector<std::array<V4, 4>>(kRecords);
-    std::array<V4, 256> post_a{};  // key A's post-chain scales, by joint
-    std::array<V4, 256> post_b{};  // key B's post-chain scales, by joint
+    // The first `n` are set, by whoever makes the records.
+    std::array<std::array<V4, 4>, kRecords> rec;
+    // The post-chain scales by joint, set by scaled_after() at the first one: few poses have any.
+    std::array<V4, 256> post_a;  // key A's
+    std::array<V4, 256> post_b;  // key B's
+    bool posts = false;          // whether they are set
     std::vector<u8> post_list;     // the joints in the order their post-chain scales apply
     std::size_t n = 0;             // how many joints have records
+
+    // Readies both keys' post-chain scales, each 1 until its key says otherwise.
+    void scaled_after() {
+        if (!posts) {
+            post_a.fill(kUnitScale);
+            post_b.fill(kUnitScale);
+            posts = true;
+        }
+    }
 };
 
 // Which of the two keys a read fills.
@@ -821,8 +883,6 @@ PoseRecords rest_pose_records(const MobyAnimClass& anim, std::size_t n) {
     PoseRecords p;
 
     p.n = n;
-    p.post_a.fill(kUnitScale);
-    p.post_b.fill(kUnitScale);
 
     // Start each joint at its rest pose with unit scale.
     for (std::size_t j = 0; j < n; ++j) {
@@ -849,6 +909,7 @@ void read_single_key(PoseRecords& p, const MobyFrame& fa) {
             }
         } else {
             // A post-chain scale is applied after the chain, so children do not see it.
+            p.scaled_after();
             p.post_a[j] = with_w(scale_value(sr), 0);
             p.post_list.push_back(sr.joint);
         }
@@ -896,6 +957,7 @@ void read_key_scales(
             }
         } else {
             // A post-chain scale is applied after the chain, so children do not see it.
+            p.scaled_after();
             post[j] = with_w(scale_value(sr), 0);
             order.push_back(sr.joint);
         }
@@ -1204,6 +1266,30 @@ void scale_rows(std::array<V4, 3>& rows, const V4& sc) {
     }
 }
 
+#if defined(OPENRAC_XBOX)
+// The four rows `by` through the matrix `m` (mat3 of the first three, mat4_point of the last), into
+// `to` (not `by`): false, and `to` not to be used, when a number is out of the ordinary.
+bool compose_ordinary(const std::array<V4, 4>& m, const std::array<V4, 4>& by, std::array<V4, 4>& to) {
+    const __m128 m0 = ps2p::load(m[0]), m1 = ps2p::load(m[1]), m2 = ps2p::load(m[2]);
+    const __m128 r0 = ps2p::mat3(m0, m1, m2, ps2p::load(by[0]));
+    const __m128 r1 = ps2p::mat3(m0, m1, m2, ps2p::load(by[1]));
+    const __m128 r2 = ps2p::mat3(m0, m1, m2, ps2p::load(by[2]));
+    const __m128 r3 = _mm_add_ps(ps2p::mat3(m0, m1, m2, ps2p::load(by[3])), ps2p::load(m[3]));
+    const __m128 good = _mm_and_ps(
+        _mm_and_ps(ps2p::within(r0), ps2p::within(r1)), _mm_and_ps(ps2p::within(r2), ps2p::within(r3))
+    );
+
+    if (_mm_movemask_ps(good) != 0xF) {
+        return false;
+    }
+    ps2p::store(to[0], r0);
+    ps2p::store(to[1], r1);
+    ps2p::store(to[2], r2);
+    ps2p::store(to[3], r3);
+    return true;
+}
+#endif
+
 // Turns each joint's local records in `p` into its matrix through the parent chain, joints in
 // index order.
 void build_joint_chain(PoseRecords& p) {
@@ -1225,11 +1311,19 @@ void build_joint_chain(PoseRecords& p) {
         if (tr[3] != 0) {
             // A parent word naming a scratchpad record gives the parent's matrix.
             if (const auto parent = scratchpad_record(tr[3])) {
-                pp = p.rec[*parent];
+                // Past the class's own joints there is none.
+                pp = *parent < p.n ? p.rec[*parent] : std::array<V4, 4>{};
             }
         }
 
         const V4 r3 = {ps2::add(0, tr[0]), ps2::add(0, tr[1]), ps2::add(0, tr[2]), kOne};
+
+#if defined(OPENRAC_XBOX)
+        // (pp is a copy, so a joint naming itself reads its records whole.)
+        if (compose_ordinary(pp, {rows[0], rows[1], rows[2], r3}, p.rec[j])) {
+            continue;
+        }
+#endif
 
         p.rec[j] = {
             mat3(pp[0], pp[1], pp[2], rows[0]),
@@ -1281,6 +1375,18 @@ std::vector<JointMatrix> joint_palette(const PoseRecords& p, const MobyAnimClass
         for (std::size_t i = 0; i < 4; ++i) {
             sk[i] = ps2::bits(anim.skeleton[j][i]);
         }
+
+#if defined(OPENRAC_XBOX)
+        if (std::array<V4, 4> quick; compose_ordinary(m4, sk, quick)) {
+            JointMatrix whole;
+
+            for (std::size_t i = 0; i < 4; ++i) {
+                whole[i] = ps2::to_floats(quick[i]);
+            }
+            out.push_back(whole);
+            continue;
+        }
+#endif
 
         const std::array<V4, 4> f = {
             mat3(m4[0], m4[1], m4[2], sk[0]),

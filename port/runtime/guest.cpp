@@ -100,9 +100,18 @@ struct ThisThread {
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): guest.h's C API
 constinit OPENRAC_GUEST_TLS ThisThread g_this_thread;
 
+#if defined(OPENRAC_XBOX)
+// What the game's C keeps beside each constant address it asked for (guest.h's OPENRAC_KEPT_).
+extern "C" int openrac_guest_place;
+int openrac_guest_place = 0;
+#endif
+
 // Makes every thread drop its kept answers at its next lookup. Any thread may call it.
 void forget_answers() {
     g_answer_generation.fetch_add(1, std::memory_order_relaxed);
+#if defined(OPENRAC_XBOX)
+    ++openrac_guest_place;
+#endif
 }
 
 // A thread's table of kept answers, for keys made of `Parts`: one slot per hash of the key, the
@@ -1075,6 +1084,7 @@ uint64_t openrac_guest_call_regs(
 
 void openrac_guest_set_overlay(int overlay) {
     g_functions.overlay = overlay;
+    forget_answers();
 }
 
 int openrac_guest_overlay(void) {
@@ -3557,6 +3567,7 @@ int openrac_guest_restore_level_program(int level) {
     }
 
     g_functions.overlay = level;
+    forget_answers();
 
     return 0;
 }
@@ -3625,6 +3636,25 @@ gaddr openrac_relocate_level_data(int from, gaddr address) {
         return relocate_by(level_pair_map(from, overlay), address);
     });
 }
+
+#if defined(OPENRAC_XBOX)
+extern int openrac_guest_place;
+
+// guest.h's OPENRAC_KEPT_: asks again for a constant address whose kept answer is out of date.
+gaddr openrac_keep(void* kept, int from, gaddr a) {
+    struct Kept {
+        gaddr at;
+        int place;
+    };
+    auto* k = static_cast<Kept*>(kept);
+    const int now = openrac_guest_place;
+
+    k->at = from == -1000 ? OPENRAC_DATA(a) : openrac_relocate_level_data(from, a);
+    std::atomic_signal_fence(std::memory_order_release);
+    k->place = now;
+    return k->at;
+}
+#endif
 
 gaddr openrac_guest_last_entry = 0;
 uint64_t openrac_guest_hi_args[4] = {0, 0, 0, 0};
@@ -4961,6 +4991,7 @@ int openrac_guest_foreign_enter(int from, int loaded) {
     carry_words_in(*p, f, blocks, back);
     copy_whole_in(*p, f);
     g_functions.overlay = from;
+    forget_answers();
 
     return 0;
 }
@@ -4981,6 +5012,7 @@ void openrac_guest_foreign_leave(void) {
     carry_words_back(p, f, there);
     swap_foreign_out(p, f);
     g_functions.overlay = f.loaded;
+    forget_answers();
 
     // The last call left: the runs of tables added during it are built now.
     if (g_foreign.frames.empty() && g_foreign.runs_stale) {

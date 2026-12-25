@@ -252,3 +252,4 @@ xbox/third_party/libxmv/decoder/tables.c
 xbox/platform/audio_xbox.c
 xbox/platform/music_xbox.c
 xbox/platform/sfx_xbox.c
+xbox/game/picture_blend.c

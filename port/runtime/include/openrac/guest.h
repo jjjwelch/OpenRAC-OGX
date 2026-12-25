@@ -456,6 +456,29 @@ static inline gaddr OPENRAC_DATA(gaddr a) {
                : a;
 }
 
+#if defined(OPENRAC_XBOX) && !defined(__cplusplus)
+/* Moves on whenever an address may be answered another way: another level loaded, other tables. */
+extern int openrac_guest_place;
+/* A constant address's answer, kept where it is asked for until then. A level's C asks for its
+ * globals' addresses all the time: 7% of the game thread's time, looked up by hash. `from`: the
+ * level whose program the address is of, or -1000 for the executable. */
+typedef struct openrac_kept {
+    gaddr at;
+    int place;
+} openrac_kept;
+gaddr openrac_keep(openrac_kept* kept, int from, gaddr a) __attribute__((cold));
+#define OPENRAC_KEPT_(from, a)                                                                     \
+    __extension__({                                                                                \
+        static openrac_kept kept_ = {0, -1};                                                       \
+        __builtin_expect(kept_.place == openrac_guest_place, 1) ? kept_.at                         \
+                                                                : openrac_keep(&kept_, (from), (a)); \
+    })
+static inline gaddr openrac_data_(gaddr a) {
+    return OPENRAC_DATA(a);
+}
+#define OPENRAC_DATA(a) (__builtin_constant_p(a) ? OPENRAC_KEPT_(-1000, (a)) : openrac_data_(a))
+#endif
+
 /* Returns the loaded level's address for the executable's code address `a`, once relocation is
  * set. */
 static inline gaddr OPENRAC_CODE(gaddr a) {
@@ -526,7 +549,14 @@ gaddr openrac_relocate_level_data(int from, gaddr address);
 /* Returns the loaded level's address for the code address `address` of level `from`'s program. */
 gaddr openrac_relocate_level_code(int from, gaddr address);
 /* The two above, as hostgen's C writes them. */
+#if defined(OPENRAC_XBOX) && !defined(__cplusplus)
+#define OPENRAC_LDATA(from, a)                                                                     \
+    (__builtin_constant_p(a) && __builtin_constant_p(from)                                         \
+         ? OPENRAC_KEPT_((from), (a))                                 \
+         : openrac_relocate_level_data((from), (a)))
+#else
 #define OPENRAC_LDATA(from, a) openrac_relocate_level_data((from), (a))
+#endif
 #define OPENRAC_LCODE(from, a) openrac_relocate_level_code((from), (a))
 
 /* One C function for copies of the same code at several places, each copy taking the address of

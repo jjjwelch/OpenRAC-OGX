@@ -65,6 +65,8 @@ CXX = ["-std=c++23", "-nostdinc++", "-fexceptions", "-frtti", "-I", str(SDK / "i
 C = ["-std=gnu11"]
 # Per-file extras: the port's main() becomes openrac_main, called by the Xbox entry point.
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
+         # Replaced by xbox/game/picture_blend.c, which calls it for what it leaves.
+         "gen/overlays/shared/vu0_entity_transforms.c": ["-Dfunc_L02_00250C78=func_L02_00250C78__game"],
          # Platform C that includes <xtl.h> sees the SDK's Windows (and links its device libraries).
          "xbox/platform/console.c": ["-D_WIN32=1"],
          "xbox/platform/pad_xbox.c": ["-D_WIN32=1"],

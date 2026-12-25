@@ -898,6 +898,44 @@ static inline V3 rot(const V3 r[3], V3 v) {
     return o;
 }
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+#include <xmmintrin.h>
+/* rot(rs, v) of a mesh vertex and its outcode, three lanes at once on the chip's own floats: 0, and
+ * nothing stored, for a number out of the ordinary. The place may be a last bit off the unit's adder
+ * (which drops bits of the smaller operand first); the class's vertices are whole numbers. */
+static inline int mesh_vert_quick(const __m128 rows[3], __m128 lo, __m128 hi, gaddr v, Vert* to) {
+    static const uint32_t kBytes[8] = {0,       1,       1 << 8,       1 | 1 << 8,
+                                       1 << 16, 1 | 1 << 16, 1 << 8 | 1 << 16, 1 | 1 << 8 | 1 << 16};
+    static const __attribute__((aligned(16))) uint32_t kMagnitude[4] = {
+        0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu, 0x7FFFFFFFu};
+    const __m128 zero = _mm_setzero_ps();
+    const __m128 x = _mm_cvtsi32_ss(zero, S16(v));
+    const __m128 y = _mm_cvtsi32_ss(zero, S16(v + 2));
+    const __m128 z = _mm_cvtsi32_ss(zero, S16(v + 4));
+    const __m128 p = _mm_add_ps(
+        _mm_add_ps(
+            _mm_mul_ps(rows[0], _mm_shuffle_ps(x, x, 0)), _mm_mul_ps(rows[1], _mm_shuffle_ps(y, y, 0))
+        ),
+        _mm_mul_ps(rows[2], _mm_shuffle_ps(z, z, 0))
+    );
+
+    if (_mm_movemask_ps(_mm_cmple_ps(
+            _mm_and_ps(p, _mm_load_ps((const float*)kMagnitude)), _mm_set1_ps(FLT_MAX)
+        ))
+        != 0xF) {
+        return 0;
+    }
+
+    /* neg() of each difference is its sign bit, which the mask gathers. */
+    const int below = _mm_movemask_ps(_mm_sub_ps(p, lo)) & 7;
+    const int above = _mm_movemask_ps(_mm_sub_ps(hi, p)) & 7;
+
+    _mm_storeu_ps(to->p.v, p);
+    to->code = kBytes[below] | kBytes[above] << 1;
+    return 1;
+}
+#endif
+
 /* The blob's mesh vertices relative to the moby's position, outcodes against [lo, hi] by sign. The
  * kernels transform two at a time and load the next pair ahead (vf2 the second, its fourth halfword
  * as w): after the last pair, the pair past it. */
@@ -917,9 +955,24 @@ static int moby_mesh_verts(const MobyColl* c, V3 lo, V3 hi) {
         return 0;
     }
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+    const __m128 quick_rows[3] = {
+        _mm_set_ps(0, rs[0].v[2], rs[0].v[1], rs[0].v[0]),
+        _mm_set_ps(0, rs[1].v[2], rs[1].v[1], rs[1].v[0]),
+        _mm_set_ps(0, rs[2].v[2], rs[2].v[1], rs[2].v[0]),
+    };
+    const __m128 quick_lo = _mm_set_ps(0, lo.v[2], lo.v[1], lo.v[0]);
+    const __m128 quick_hi = _mm_set_ps(0, hi.v[2], hi.v[1], hi.v[0]);
+#endif
+
     /* Rotate and scale each vertex, then note where it lies against the query box. */
     for (int i = 0; i < n; ++i) {
         const gaddr v = c->verts + 8 * (gaddr)i;
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+        if (mesh_vert_quick(quick_rows, quick_lo, quick_hi, v, &g_verts[i])) {
+            continue;
+        }
+#endif
         const V3 p = rot(rs, v3((float)S16(v), (float)S16(v + 2), (float)S16(v + 4)));
         uint32_t code = 0;
 

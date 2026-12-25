@@ -155,6 +155,9 @@ RAC1_TYPE_func_0012DA38_result func_0012DA38(void) {
     const RAC1_TYPE_func_0012DA38_result entry = func_0012DA38__game();
 
     loaded_level = GREF(int, CURRENT_LEVEL);
+#if defined(OPENRAC_XBOX)
+    ++openrac_guest_place;
+#endif
     rac1_foreign_classes_load(openrac_game_loaded_overlay());
     ++program_loads;
     ++moby_generation;
@@ -194,6 +197,9 @@ int openrac_game_loaded_overlay(void) {
 /* A warm save-state restores CURRENT_LEVEL and the runtime's overlay together. */
 void openrac_game_restore_overlay(int overlay) {
     loaded_level = overlay >= 0 && overlay < LEVELS ? overlay : OPENRAC_OVERLAY_EXE;
+#if defined(OPENRAC_XBOX)
+    ++openrac_guest_place;
+#endif
 }
 
 /* SetupGifPaging, every frame before the texture paging. The four words at 0x18A3D0 are flags the
