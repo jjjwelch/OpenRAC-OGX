@@ -350,8 +350,19 @@ int openrac_xmv_skip_frame(XmvMovie *m) {
 }
 
 int openrac_xmv_next_frame(XmvMovie *m, uint32_t *argb, int pitch) {
+    /* The colours by table: luma's share, and 0..255 kept to that range (a byte a value, from -256). */
+    static int16_t luma[256];
+    static uint8_t keep[1024];
+    const uint8_t *const in = keep + 256;
     uint32_t x, y, w, h, cw;
     int r = openrac_xmv_skip_frame(m);
+    if (keep[1023] == 0) {
+        int k;
+        for (k = 0; k < 256; ++k)
+            luma[k] = (int16_t)((298 * (k - 16) + 128) >> 8);
+        for (k = 0; k < 1024; ++k)
+            keep[k] = (uint8_t)(k < 256 ? 0 : k > 511 ? 255 : k - 256);
+    }
     if (r != 1)
         return r;
     w = m->core->MBWidth * 16;
@@ -367,24 +378,18 @@ int openrac_xmv_next_frame(XmvMovie *m, uint32_t *argb, int pitch) {
         uint32_t *o0 = argb + (size_t)y * (uint32_t)pitch, *o1 = o0 + pitch;
         for (x = 0; x < w; x += 2) {
             const int d = u[x / 2] - 128, e = v[x / 2] - 128;
-            const int rr = 409 * e + 128, gg = -100 * d - 208 * e + 128, bb = 516 * d + 128;
-            const uint8_t ys[4] = {y0[x], y0[x + 1], y1[x], y1[x + 1]};
-            uint32_t px[4];
-            int k;
-            for (k = 0; k < 4; ++k) {
-                const int c = 298 * (ys[k] - 16);
-                int r8 = (c + rr) >> 8, g8 = (c + gg) >> 8, b8 = (c + bb) >> 8;
-                r8 = r8 < 0 ? 0 : r8 > 255 ? 255 : r8;
-                g8 = g8 < 0 ? 0 : g8 > 255 ? 255 : g8;
-                b8 = b8 < 0 ? 0 : b8 > 255 ? 255 : b8;
-                px[k] = 0xFF000000u | ((uint32_t)r8 << 16) | ((uint32_t)g8 << 8) | (uint32_t)b8;
-            }
-            o0[x] = px[0];
-            o0[x + 1] = px[1];
+            const uint8_t *const red = in + ((409 * e) >> 8), *const green = in + ((-100 * d - 208 * e) >> 8),
+                          *const blue = in + ((516 * d) >> 8);
+#define PIXEL(at) \
+    (c = luma[at], 0xFF000000u | ((uint32_t)red[c] << 16) | ((uint32_t)green[c] << 8) | (uint32_t)blue[c])
+            int c;
+            o0[x] = PIXEL(y0[x]);
+            o0[x + 1] = PIXEL(y0[x + 1]);
             if (y + 1 < h) {
-                o1[x] = px[2];
-                o1[x + 1] = px[3];
+                o1[x] = PIXEL(y1[x]);
+                o1[x + 1] = PIXEL(y1[x + 1]);
             }
+#undef PIXEL
         }
     }
     return 1;

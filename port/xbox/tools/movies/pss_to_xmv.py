@@ -6,7 +6,7 @@ Xbox ADPCM sound (IMA ADPCM, 36 bytes a channel a block), in fixed 128 KB packet
 encoder wrote (the RXDK sample test.xmv). The picture is encoded by ffmpeg; the sound comes from the
 port's own PSS reader (pss_audio, built against port/media), since ffmpeg does not read PS2 audio.
 
-    pss_to_xmv.py in.pss out.xmv [--bitrate 2000k] [--pss-audio ./pss_audio]
+    pss_to_xmv.py in.pss out.xmv [--bitrate 5000k] [--qmin 3] [--sharpen 0.5] [--pss-audio ./pss_audio]
 
 The files made are the game's own data: keep them off GitHub like the level files.
 """
@@ -90,11 +90,13 @@ def swap_dwords(b):
     return bytes(out)
 
 
-def convert(src, dst, bitrate, pss_audio):
+def convert(src, dst, bitrate, pss_audio, qmin=3, sharpen=0.5):
     with tempfile.TemporaryDirectory() as tmp:
         avi, raw, wav = (os.path.join(tmp, n) for n in ('v.avi', 'a.raw', 'a.wav'))
         run(['ffmpeg', '-v', 'error', '-y', '-f', 'mpeg', '-i', src, '-an', '-c:v', 'wmv2',
-             '-b:v', bitrate, '-qmin', '4', '-g', '60', '-f', 'avi', avi])
+             *(['-vf', f'cas={sharpen}'] if sharpen > 0 else []),
+             '-b:v', bitrate, '-maxrate', '8000k', '-bufsize', '4000k', '-qmin', str(qmin), '-mbd', 'rd',
+             '-trellis', '2', '-cmp', '2', '-subcmp', '2', '-g', '60', '-f', 'avi', avi])
         extradata, frames, fps = avi_video(avi)
         if len(extradata) != 4 or not frames or not fps:
             sys.exit(f"{src}: unexpected video from ffmpeg ({len(extradata)} bytes extradata, {len(frames)} frames)")
@@ -168,10 +170,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('src')
     ap.add_argument('dst')
-    ap.add_argument('--bitrate', default='2000k')
+    ap.add_argument('--bitrate', default='5000k', help='at most; plain scenes take less')
+    ap.add_argument('--qmin', type=int, default=3, help='the finest step a frame may take')
+    ap.add_argument('--sharpen', type=float, default=0.5,
+                    help="0 to 1, against the softening of the 512 lines' stretch over the screen (ffmpeg's cas)")
     ap.add_argument('--pss-audio', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pss_audio'))
     a = ap.parse_args()
-    frames, fps, seconds, size = convert(a.src, a.dst, a.bitrate, a.pss_audio)
+    frames, fps, seconds, size = convert(a.src, a.dst, a.bitrate, a.pss_audio, a.qmin, a.sharpen)
     print(f"{a.dst}: {frames} frames at {fps:g} fps, {seconds:.1f} s of sound, {size // 1024} KB")
 
 

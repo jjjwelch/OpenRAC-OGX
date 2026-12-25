@@ -433,6 +433,7 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
     const auto start = std::chrono::steady_clock::now();
     std::uint16_t previous = 0xFFFF;
     std::uint64_t decoded = 0, presented = 0;
+    double decode_ms = 0.0, decode_most = 0.0;
     int skipped = 0;
     for (;;) {
         const double now = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
@@ -447,11 +448,20 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         if (r != 1) {
             break;
         }
-        auto* argb = static_cast<std::uint32_t*>(std::calloc(static_cast<std::size_t>(tw) * th, 4));
+        auto* argb = static_cast<std::uint32_t*>(std::malloc(static_cast<std::size_t>(tw) * th * 4));
         if (argb == nullptr) {
             break;
         }
+        const auto began = std::chrono::steady_clock::now();
         r = openrac_xmv_next_frame(movie, argb, tw);
+        const double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * 1000.0;
+        decode_ms += spent;
+        decode_most = std::max(decode_most, spent);
+        // The texture past the picture, which its last line blends with: that line again.
+        for (int y = h; y < std::min(th, h + 2) && r == 1; ++y) {
+            std::memcpy(argb + static_cast<std::size_t>(y) * tw, argb + static_cast<std::size_t>(h - 1) * tw,
+                        static_cast<std::size_t>(tw) * 4);
+        }
         if (r != 1) {
             std::free(argb);
             break;
@@ -484,9 +494,9 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
     }
     openrac_xmv_close(movie);
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second decoded, {:.1f} shown)", lsn,
+    log::info("movie at sector {}: {} after {} frames in {:.1f} s ({:.1f} frames a second decoded, {:.1f} shown; {:.1f} ms a frame, {:.1f} at most)", lsn,
               skipped ? "skipped" : "played", decoded, took, took > 0 ? decoded / took : 0.0,
-              took > 0 ? presented / took : 0.0);
+              took > 0 ? presented / took : 0.0, presented > 0 ? decode_ms / presented : 0.0, decode_most);
     openrac_xbox_gs_evict(kMovieTexture);
     return skipped;
 }
