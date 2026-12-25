@@ -120,7 +120,11 @@ static void voice_pump(Voice *v) {
     }
 }
 
-static int voice_start(Voice *v, const void *stream, const void *track, uint32_t sector, double position, int loop) {
+/* Starts silent: paused, its volume set and its packets full, for the caller to let go. Played from the
+ * first packet on, it was heard at full volume while the others were read, and then stopped again
+ * when the game was waiting for a level's picture: a slip as each landing began (boot122). */
+static int voice_start(Voice *v, const void *stream, const void *track, uint32_t sector, double position, int loop,
+                       LONG volume) {
     char path[64];
     uint8_t head[16];
     DWORD got = 0;
@@ -164,7 +168,10 @@ static int voice_start(Voice *v, const void *stream, const void *track, uint32_t
     v->track = track;
     v->sector = sector;
     v->loop = loop;
-    v->volume = 1; /* not yet set */
+    IDirectSoundStream_SetVolume(v->ds, volume);
+    v->volume = volume;
+    IDirectSoundStream_Pause(v->ds, DSSTREAMPAUSE_PAUSE);
+    v->paused = 1;
     voice_pump(v);
     return 1;
 }
@@ -257,7 +264,7 @@ static DWORD WINAPI music_thread(LPVOID unused) {
                     free_at = i;
             }
             if (!v) {
-                if (free_at < 0 || !voice_start(&g_voices[free_at], w->stream, w->track, w->sector, w->position, w->loop))
+                if (free_at < 0 || !voice_start(&g_voices[free_at], w->stream, w->track, w->sector, w->position, w->loop, w->volume))
                     continue;
                 v = &g_voices[free_at];
             }

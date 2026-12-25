@@ -22,6 +22,7 @@
 
 void openrac_sound_render(int16_t *interleaved, size_t frames); /* lib/sound_engine.cpp */
 void openrac_sound_advance_hardware(size_t frames);              /* lib/sound_engine.cpp */
+void openrac_sound_hold_hardware(int held);                      /* lib/sound_engine.cpp */
 int openrac_sound_take_report(char *out, size_t size);           /* lib/sound_engine.cpp */
 void openrac_xbox_log_info(const char *text);                     /* xbox_main.cpp */
 
@@ -50,6 +51,7 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     unsigned long dry = 0;         /* passes that found every packet played: a gap heard */
     unsigned long low = 0;         /* passes with no more than one packet still queued */
     int primed = 0;                /* the queue has been full once */
+    int held = 0;                  /* the effects paused with openrac_xbox_sound_hold */
     DWORD report_at = GetTickCount(), mixes = 0;
     int peak = 0;              /* the loudest sample since the last report */
     unsigned long loud = 0;    /* mixes with anything above a whisper in them */
@@ -95,7 +97,11 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             sfx_due += gap * 48000.0;
             if (sfx_due > 4800.0)
                 sfx_due = 4800.0;
-            if (openrac_xbox_sound_hold)
+            if (held != (openrac_xbox_sound_hold != 0)) {
+                held = !held;
+                openrac_sound_hold_hardware(held);
+            }
+            if (held)
                 sfx_due = 0.0;
             if (sfx_due >= 1.0) {
                 const size_t due = (size_t)sfx_due;

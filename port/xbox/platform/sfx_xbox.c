@@ -356,6 +356,17 @@ int openrac_xbox_sfx_playing(int slot) {
     return (status & DSBSTATUS_PLAYING) != 0;
 }
 
+static int g_held;
+void openrac_xbox_sfx_hold(int held) {
+    int i;
+    if (held == g_held)
+        return;
+    g_held = held;
+    for (i = 0; i < SLOTS; ++i)
+        if (g_slots[i].buf && g_slots[i].playing)
+            IDirectSoundBuffer_Pause(g_slots[i].buf, held ? DSBPAUSE_PAUSE : DSBPAUSE_RESUME);
+}
+
 void openrac_xbox_sfx_commit(void) {
     DirectSoundDoWork();
 }

@@ -102,6 +102,13 @@ public:
     // A bank file (assets/sound/sound_bank.h), with the sounds packs replace; throws
     // assets::AssetError.
     BankHandle load_bank(std::span<const std::uint8_t> file, const BankReplacements& replaced = {});
+    // load_bank() in two steps, for a caller with a lock on the player: read_bank does the long work
+    // (parsing, decoding the samples) and touches no player, add_bank only puts the result in.
+    struct Bank;
+    static std::shared_ptr<Bank> read_bank(
+        std::span<const std::uint8_t> file, const BankReplacements& replaced = {}
+    );
+    BankHandle add_bank(std::shared_ptr<Bank> bank);
     // Loads a bank under `handle`, as load_bank() does. Throws assets::AssetError for a handle of
     // 0, the largest handle, or one in use. Later load_bank() calls hand out handles past it.
     BankHandle load_bank_at(
@@ -181,7 +188,6 @@ public:
 
 private:
     // A loaded bank, with its samples decoded and envelopes read.
-    struct Bank;
     // A playing sound: its grain script, its settings and its LFOs.
     struct Script;
     // One LFO of a sound: its settings and where it is in its cycle.
@@ -273,7 +279,7 @@ private:
     // The voices and the reverb that every sound's tones are keyed onto.
     Mixer m_mixer;
     // The loaded banks, by handle.
-    std::map<BankHandle, std::unique_ptr<Bank>> m_banks;
+    std::map<BankHandle, std::shared_ptr<Bank>> m_banks;
     // The playing sounds, by handle.
     std::map<SoundHandle, std::unique_ptr<Script>> m_scripts;
     // Per voice: which sound owns it and the tone's settings, to recompute volume and pitch.

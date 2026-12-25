@@ -1034,16 +1034,19 @@ uint32_t openrac_sound_load_bank(const void* bytes, size_t size) {
     }
 
     const audio::BankReplacements replaced = replacements_of_bank(std::span(p, whole));
-    std::lock_guard lock(g_lock);
 
     // A bank the player refuses is not loaded; the game gets handle 0.
     try {
+        // Before g_lock: the samples of a planet's 280 sounds take 0.4 s to decode on the Xbox, and
+        // the mix, which takes the lock, fell silent for as long (boot122).
+        std::shared_ptr<audio::SoundPlayer::Bank> read = audio::SoundPlayer::read_bank(std::span(p, whole), replaced);
 #if defined(OPENRAC_XBOX)
         std::vector<std::uint8_t> saved_file;  // for savestates, which the console has none of
 #else
         std::vector<std::uint8_t> saved_file(p, p + whole);
 #endif
-        const audio::BankHandle bank = player().load_bank(std::span(p, whole), replaced);
+        std::unique_lock lock(g_lock);
+        const audio::BankHandle bank = player().add_bank(std::move(read));
 
         // The player's bank and its kept file go together: one without the other is undone.
         try {
@@ -1053,7 +1056,9 @@ uint32_t openrac_sound_load_bank(const void* bytes, size_t size) {
             throw;
         }
 
-        log::info("sound: bank {} loaded, {} sounds", bank, player().bank(bank)->sounds.size());
+        const std::size_t sounds = player().bank(bank)->sounds.size();
+        lock.unlock();  // the log may wait for the disc
+        log::info("sound: bank {} loaded, {} sounds", bank, sounds);
         return bank;
     } catch (const std::exception& e) {
         log::warn("sound: bank not loaded: {}", e.what());
@@ -1817,6 +1822,13 @@ void openrac_sound_render_float(float* interleaved, size_t frames) {
 }
 
 #if defined(OPENRAC_XBOX)
+// The effects' voices on the sound chip paused where they are, or let go on (audio_xbox.c, while the
+// game waits for a level's picture).
+void openrac_sound_hold_hardware(int held) {
+    std::lock_guard lock(g_lock);
+    openrac_xbox_sfx_hold(held);
+}
+
 void openrac_sound_advance_hardware(size_t frames) {
     std::lock_guard lock(g_lock);
 

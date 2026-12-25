@@ -243,6 +243,20 @@ BankHandle SoundPlayer::load_bank(
     return load_bank_at(m_next_bank, file, replaced);
 }
 
+BankHandle SoundPlayer::add_bank(std::shared_ptr<Bank> bank) {
+    const BankHandle handle = m_next_bank;
+
+    // The largest handle leaves no next one.
+    if (!bank || handle == std::numeric_limits<BankHandle>::max() || m_banks.contains(handle)) {
+        throw assets::AssetError("invalid or duplicate sound bank handle");
+    }
+
+    m_banks.emplace(handle, std::move(bank));
+    m_next_bank = handle + 1;
+
+    return handle;
+}
+
 BankHandle SoundPlayer::load_bank_at(
     BankHandle handle, std::span<const std::uint8_t> file, const BankReplacements& replaced
 ) {
@@ -252,7 +266,16 @@ BankHandle SoundPlayer::load_bank_at(
         throw assets::AssetError("invalid or duplicate sound bank handle");
     }
 
-    auto b = std::make_unique<Bank>();
+    m_banks.emplace(handle, read_bank(file, replaced));
+    m_next_bank = std::max(m_next_bank, handle + 1);
+
+    return handle;
+}
+
+std::shared_ptr<SoundPlayer::Bank> SoundPlayer::read_bank(
+    std::span<const std::uint8_t> file, const BankReplacements& replaced
+) {
+    auto b = std::make_shared<Bank>();
 
     b->bank = assets::parse_sound_bank(file);
 
@@ -287,10 +310,8 @@ BankHandle SoundPlayer::load_bank_at(
     }
 
     b->grain_state.assign(b->bank.grains.size(), 0);
-    m_banks.emplace(handle, std::move(b));
-    m_next_bank = std::max(m_next_bank, handle + 1);
 
-    return handle;
+    return b;
 }
 
 void SoundPlayer::set_next_handles(BankHandle bank, SoundHandle sound) {

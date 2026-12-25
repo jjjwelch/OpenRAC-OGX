@@ -35,6 +35,8 @@ void openrac_xbox_sfx_stop(int slot);
 /* Whether the chip still plays the voice (a sample that does not loop ends by itself). */
 int openrac_xbox_sfx_playing(int slot);
 void openrac_xbox_sfx_commit(void);
+/* Every voice playing paused where it is (1), or let go on (0). */
+void openrac_xbox_sfx_hold(int held);
 #ifdef __cplusplus
 }
 #endif
