@@ -44,12 +44,36 @@ static int copy_skipped(const char* name) {
  * game when its read kept the store (no window at the read, a switch changed between). */
 static int s_native_copy;
 
+#if defined(OPENRAC_XBOX)
+void openrac_xbox_gs_snapshot_shown(int on); /* xbox/platform/gs_d3d.c */
+
+/* Whether it is the vendor that reads the frame back into `to` (vendor_menu's +0x10, at its step
+ * +0x8 1). It draws the world for it first, so its picture is the next one the window gets; the
+ * pause menu reads what is already on the screen, and moves the camera to its pages after. */
+static int vendor_reads(int to) {
+    const gaddr vendor = OPENRAC_LDATA(0, RAC1_LADDR(00, 0x001CA7C0u));
+
+    return GREF(int, vendor + 0x8u) == 1 && GREF(int, vendor + 0x10u) == to;
+}
+#endif
+
 /* transfer_draw_buffer_chunks: the frame read kept as a port picture instead of image stores. */
 void func_L00_002A21A8(int to, int frame, int bytes) {
     /* Without a window, or when the read is asked to keep its stores, the game's read runs. */
     if (!openrac_frame_native() || copy_skipped(RAC1_NAME(func_L00_002A21A8))) {
         s_native_copy = 0;
+#if defined(OPENRAC_XBOX)
+        const int shown = !vendor_reads(to);
+        if (shown) {
+            openrac_xbox_gs_snapshot_shown(1);
+        }
+#endif
         func_L00_002A21A8__game(to, frame, bytes);
+#if defined(OPENRAC_XBOX)
+        if (shown) {
+            openrac_xbox_gs_snapshot_shown(0);
+        }
+#endif
         return;
     }
 

@@ -518,7 +518,30 @@ void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
 static D3DTexture *g_snap;
 static D3DSurface *g_snap_surf;
 
+/* Around a read back of what is on the screen already (the pause menu's): the last world sent is
+ * kept, and the read's own asking (openrac_xbox_gs_snapshot, for each of its tiles) left out. The
+ * next world is seen by the menu's camera, somewhere under the level (boot111). */
+static int g_snap_shown;
+void openrac_xbox_gs_snapshot_shown(int on) {
+    g_snap_shown = on;
+    if (!on)
+        return;
+    box_init();
+    EnterCriticalSection(&g_box);
+    {
+        const openrac_gs_world *last = g_next_fresh ? &g_next.world : g_now_p ? &g_now.world : NULL;
+        const int whole = last && last->valid && last->world_at >= 0;
+        if (whole)
+            g_snap_world = *last;
+        InterlockedExchange(&g_snap_wanted, 0);
+        InterlockedExchange(&g_snap_due, whole ? 1 : 2);
+    }
+    LeaveCriticalSection(&g_box);
+}
+
 void openrac_xbox_gs_snapshot(void) {
+    if (g_snap_shown)
+        return;
     InterlockedExchange(&g_snap_wanted, 1);
 }
 

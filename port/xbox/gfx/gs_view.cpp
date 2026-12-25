@@ -472,7 +472,25 @@ struct Translator::Impl {
     std::uint32_t picture_version = 1;
 
     // Screen targets: frame buffer pages a full-width FRAME draws into this frame.
-    std::vector<std::uint32_t> screen_pages;
+    // Each with the memory it takes and the last frame drawn in it. One not drawn in for a while is
+    // memory for pictures again: the intro movie's buffer kept its place for good, and every picture
+    // the game put there later (the quick select's disc and marker) was taken for a copy of the screen.
+    struct ScreenPage {
+        std::uint32_t page = 0, pages = 0, last = 0;
+        bool holds(std::uint32_t block) const { return block >= page * 32 && block < (page + pages) * 32; }
+    };
+    static constexpr std::uint32_t kScreenPageFrames = 60;
+    std::vector<ScreenPage> screen_pages;
+
+    void forget_screens() {
+        std::erase_if(screen_pages, [this](const ScreenPage& sp) {
+            if (sp.last + kScreenPageFrames >= frame_no) {
+                return false;
+            }
+            std::erase(tall_pages, sp.page);
+            return true;
+        });
+    }
     // Pictures put straight into a screen's memory this frame (the pause menu puts the picture it
     // kept of the level back, page by page, each frame): that screen's page, to be drawn as a
     // picture before the next primitive (screen_upload_draw), or ~0u.
@@ -751,9 +769,9 @@ struct Translator::Impl {
 #endif
         // Into a screen's frame buffer (32-bit): the picture shows, drawn before what comes next.
         if (dpsm == gs::kPsmct32 || dpsm == gs::kPsmct24) {
-            for (std::uint32_t p : screen_pages) {
-                if (dbp >= p * 32 && dbp < p * 32 + 32 * 112) {
-                    screen_upload_page = p;
+            for (const ScreenPage& sp : screen_pages) {
+                if (sp.holds(dbp)) {
+                    screen_upload_page = sp.page;
                 }
             }
         }
@@ -1035,8 +1053,15 @@ struct Translator::Impl {
             if (std::find(offscreen_pages.begin(), offscreen_pages.end(), fr.fbp) == offscreen_pages.end()) {
                 offscreen_pages.push_back(fr.fbp);
             }
-        } else if (std::find(screen_pages.begin(), screen_pages.end(), fr.fbp) == screen_pages.end()) {
-            screen_pages.push_back(fr.fbp);
+        } else {
+            auto sp = std::find_if(screen_pages.begin(), screen_pages.end(),
+                                   [&](const ScreenPage& have) { return have.page == fr.fbp; });
+            if (sp == screen_pages.end()) {
+                sp = screen_pages.insert(sp, ScreenPage{fr.fbp, 0, frame_no});
+            }
+            const std::uint32_t high = std::min<std::uint32_t>(sc.y1 + 1, static_cast<std::uint32_t>(out->height));
+            sp->last = frame_no;
+            sp->pages = std::max(sp->pages, fr.fbw * ((high + rows_a_page - 1) / rows_a_page));
         }
         uscale = vscale = 1.0f;
 
@@ -1061,8 +1086,8 @@ struct Translator::Impl {
             if (!sampled_target) {
                 // Sampling a full-width frame buffer (the copy of the draw buffer into the display,
                 // full-screen distortions): left out.
-                for (std::uint32_t p : screen_pages) {
-                    if (t0.tbp0 >= p * 32 && t0.tbp0 < p * 32 + 32 * 112) {
+                for (const ScreenPage& sp : screen_pages) {
+                    if (sp.holds(t0.tbp0)) {
                         ++out->stats.frame_copies;
                         skip = true;
                         return st;
@@ -1866,6 +1891,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     out.world_at = -1;
     out.stats = FrameStats{};
     ++m->frame_no;
+    m->forget_screens();
     if ((m->frame_no & 63) == 0) {
         m->evict();
         m->forget_uploads();
