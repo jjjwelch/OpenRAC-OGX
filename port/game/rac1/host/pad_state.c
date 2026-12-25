@@ -23,6 +23,7 @@
  */
 #include "game/common/lib/pad_report.h"
 #include "rac1.h"
+#include "xbox_texts.h"
 
 #define PAD RAC1_ADDR(0x0013CA40u) /* g_controller_state, the one pad record */
 
@@ -76,6 +77,7 @@ void func_00217F68(gaddr pad) {
     } else {
         GFRAME(report, 0x40);
         openrac_pad_report(GREF(int32_t, pad + PAD_SOCKET), (uint8_t*)G(report));
+        rac1_xbox_menu_buttons((uint8_t*)G(report));
         func_002181F0(pad, report, OPENRAC_PAD_REPORT); /* Pad_ProcessReport */
 
         /* Each poll after the profiles takes one off the quiet count. */

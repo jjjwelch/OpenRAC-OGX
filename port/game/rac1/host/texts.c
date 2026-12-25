@@ -18,6 +18,7 @@
  *   the game is given a list of that line alone, with the mods' text, for the time it draws.
  */
 #include "rac1.h"
+#include "xbox_texts.h"
 
 /* The executable's globals read here, where the port keeps them (OPENRAC_DATA): the bare
  * address is another word. */
@@ -57,9 +58,14 @@ static void point_help_shown(void) {
     }
 
     const gaddr entry = table + (uint32_t)shown * HELP_ENTRY_SIZE;
-    const gaddr text = openrac_game_mod_text(OPENRAC_GAME_TEXT_ID, GREF(uint32_t, entry + HELP_ID));
+    gaddr text = openrac_game_mod_text(OPENRAC_GAME_TEXT_ID, GREF(uint32_t, entry + HELP_ID));
 
-    /* No mod has a text of this id: the game's stays. */
+    /* Without a mod's, the Xbox's for a message about the memory card (xbox_texts.c). */
+    if (text == 0) {
+        text = rac1_xbox_text(GREF(int32_t, entry + HELP_ID));
+    }
+
+    /* Neither has a text of this id: the game's stays. */
     if (text != 0) {
         GREF(uint32_t, entry + HELP_TEXT) = text;
     }

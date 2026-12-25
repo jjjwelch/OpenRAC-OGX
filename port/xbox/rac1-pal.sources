@@ -199,6 +199,7 @@ game/rac1/host/water.c
 game/rac1/host/water_surfaces.c
 game/rac1/host/wide_view.c
 game/rac1/host/world.c
+game/rac1/host/xbox_texts.c
 game/rac1/script_binding.c
 media/bit_reader.cpp
 media/idct.cpp
@@ -226,6 +227,7 @@ xbox/platform/sampler.c
 xbox/platform/storage.c
 renderer/textures/texture.cpp
 xbox/gfx/gs_view.cpp
+xbox/gfx/icons.cpp
 xbox/gfx/gs_hooks.cpp
 xbox/platform/gs_d3d.c
 xbox/platform/d3d_wait.c

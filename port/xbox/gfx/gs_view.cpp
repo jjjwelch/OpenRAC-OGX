@@ -18,6 +18,7 @@
 #include "common/log.h"
 #include "renderer/direct/gs.h"
 #include "renderer/textures/texture.h"
+#include "xbox/gfx/icons.h"
 
 namespace openrac::gsview {
 namespace gs = openrac::renderer::gs;
@@ -1085,6 +1086,10 @@ struct Translator::Impl {
                 texels[static_cast<std::size_t>(y) * w + x] = out_texel;
                 hash = (hash ^ out_texel) * 1099511628211ull;
         });
+        // The game's PlayStation buttons and memory card icon become the Xbox's.
+        if (indexed) {
+            put_icons(texels, w, h);
+        }
         const std::uint32_t first = c->first, last = c->last, cf = c->clut_first, cl = c->clut_last;
         const bool hc = c->has_clut;
         c = &version_for(key, hash, texels, w, h);

@@ -4,6 +4,7 @@
  * The port's rows in the game's options (port/game/common/options_menu.cpp): their texts; and the
  * game's own options a console forgets at power off, which the port remembers between runs. */
 #include "rac1.h"
+#include "xbox_texts.h"
 
 /* The text of an id (func_001FE540, matched C in the decompilation: the language's table, or the
  * empty string for an id it does not have). The port's own ids, which the table never has, are
@@ -29,7 +30,19 @@ RAC1_TYPE_func_001FE540_result func_001FE540(int id) {
 
     const gaddr mods = openrac_game_mod_text(OPENRAC_GAME_TEXT_ID, (uint32_t)id);
 
-    return mods != 0 ? (RAC1_TYPE_func_001FE540_result)mods : func_001FE540__hooked(id);
+    /* A mod's text of this id comes next. */
+    if (mods != 0) {
+        return (RAC1_TYPE_func_001FE540_result)mods;
+    }
+
+    const gaddr xbox = rac1_xbox_text(id);
+
+    /* On the Xbox, then its words for the memory card's messages (xbox_texts.c). */
+    if (xbox != 0) {
+        return (RAC1_TYPE_func_001FE540_result)xbox;
+    }
+
+    return (RAC1_TYPE_func_001FE540_result)rac1_xbox_prompt(id, (gaddr)func_001FE540__hooked(id));
 }
 
 /* The game's options a console forgets at power off, which the port remembers between runs in its

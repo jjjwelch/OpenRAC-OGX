@@ -496,6 +496,9 @@ void func_00200CA0(
     }
 }
 
+/* The icon shown while the game saves: frame 0 the picture, 1 the arrow turning over it. */
+#define SAVE_ICON 0x755D
+
 /* A w x h sprite of tex at (x, y) (16ths of a pixel) turned by rot: corners pos +- a +- b with
  * a = h (sin, cos), b = w (-cos, sin), texels from (0, 0) to (u, v) texels. */
 void func_00200E38(int u, int v, long long tex, float x, float y, float w, float h, float rot) {
@@ -510,6 +513,13 @@ void func_00200E38(int u, int v, long long tex, float x, float y, float w, float
     hud_common(&q, (unsigned long long)tex, 0x80);
     q.flags = 0;
     q.rgba = 0x807F7F7Fu;
+#if defined(OPENRAC_XBOX)
+    /* The save icon's arrow turns about the middle of the hard disk's platter (xbox/gfx/icons.h),
+     * 5 of the icon's 64 pixels over the middle of the icon. */
+    if ((unsigned long long)tex == (unsigned long long)func_00200248(func_00200198(SAVE_ICON, 1))) {
+        y -= 5 * 16;
+    }
+#endif
     const float s = func_001F9FA8(rot), c = func_001F9F90(rot);
     const float ax = h * s, ay = h * c, bx = -w * c, by = w * s;
     const float cx[4] = {x + ax - bx, x + ax + bx, x - ax - bx, x - ax + bx};
