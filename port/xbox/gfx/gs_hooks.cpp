@@ -189,6 +189,12 @@ struct QuadTexture {
 };
 std::unordered_map<std::uint64_t, QuadTexture> g_quad_textures;
 constexpr std::uint32_t kQuadTexture = 0x60000000u;
+// Let go, and for how many frames handed over since: a frame waiting to be drawn may show it yet.
+struct QuadGone {
+    std::uint32_t id = 0;
+    int frames = 0;
+};
+std::vector<QuadGone> g_quad_gone;
 
 std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_size, const openrac_game_quad& q) {
     const int lw = static_cast<int>((q.tex0 >> 26) & 0xF), lh = static_cast<int>((q.tex0 >> 30) & 0xF);
@@ -231,7 +237,7 @@ std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_
         return t.id;
     }
     if (t.id != 0) {
-        openrac_xbox_gs_evict(t.id);
+        g_quad_gone.push_back({t.id, 0});
     }
     t.id = ++next;
     t.hash = hash;
@@ -296,6 +302,13 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
                 return false;
             }
             openrac_xbox_gs_evict(e.second.id);
+            return true;
+        });
+        std::erase_if(g_quad_gone, [](QuadGone& e) {
+            if (++e.frames < 3) {
+                return false;
+            }
+            openrac_xbox_gs_evict(e.id);
             return true;
         });
     }
@@ -508,6 +521,7 @@ void hand_over(State& s, bool submit) {
         static_cast<std::uint32_t>(g_draws.size()), g_targets.data(),
         static_cast<std::uint32_t>(g_targets.size()), &g_world
     );
+    s.translator.handed_over();
 }
 #endif
 

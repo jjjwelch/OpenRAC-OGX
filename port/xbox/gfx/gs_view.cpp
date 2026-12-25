@@ -365,6 +365,15 @@ struct Translator::Impl {
     std::vector<std::uint32_t> evicted;
 
     // The current entry for `key`, or a new one when there is none.
+    // The last two frames handed over: one may be waiting to be drawn, one being drawn, for many
+    // of the game's ticks. A texture either may show keeps its texels: read over at once, the ends
+    // of the messages' boxes flashed as the glint that came after them to the same memory (boot112).
+    std::uint32_t handed[2] = {0, 0};
+
+    bool spare(const CachedTexture& c) const {
+        return c.last_used < handed[0] && c.last_used != frame_no;
+    }
+
     CachedTexture& current(const std::string& key) {
         std::vector<std::uint32_t>& ids = index[key];
         if (!ids.empty()) {
@@ -396,7 +405,7 @@ struct Translator::Impl {
             }
         }
         CachedTexture* target = nullptr;
-        if (!ids.empty() && store[ids.back()].last_used != frame_no) {
+        if (!ids.empty() && spare(store[ids.back()])) {
             target = &store[ids.back()];
         } else {
             CachedTexture c;
@@ -416,7 +425,7 @@ struct Translator::Impl {
             if (ids.size() > kVersionsPerKey) {
                 for (std::size_t i = 0; i + 1 < ids.size(); ++i) {
                     auto it = store.find(ids[i]);
-                    if (it != store.end() && it->second.last_used != frame_no) {
+                    if (it != store.end() && spare(it->second)) {
                         evicted.push_back(ids[i]);
                         store.erase(it);
                         forget_memo();
@@ -437,7 +446,7 @@ struct Translator::Impl {
     // Drops the textures no draw used for a while.
     void evict() {
         for (auto it = store.begin(); it != store.end();) {
-            if (it->second.last_used + 40 < frame_no) {
+            if (it->second.last_used + 40 < frame_no && spare(it->second)) {
                 auto ix = index.find(it->second.key);
                 if (ix != index.end()) {
                     auto& ids = ix->second;
@@ -1913,6 +1922,11 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
         out.height = m->drawn_height;
     }
     m->out = nullptr;
+}
+
+void Translator::handed_over() {
+    m->handed[0] = m->handed[1];
+    m->handed[1] = m->frame_no;
 }
 
 const Texture* Translator::texture(std::uint32_t id) const {

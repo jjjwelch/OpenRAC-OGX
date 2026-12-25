@@ -823,6 +823,56 @@ static int sky_tessellate(const uint8_t *verts, uint32_t nverts, const uint16_t 
     return ok;
 }
 
+/* tex_flags beside the two clamp bits: a picture see-through nearly all over. The level files
+ * call a material blended only for the sky, and cut out when a texel is wholly clear: panes, flames
+ * and holograms (alpha about a half, never 0) came out solid - the blue windows of the room on
+ * Novalis (tie 669, boot112). */
+#define TEX_SEE_THROUGH 4
+static int dxt5_see_through(const uint8_t *blocks, uint32_t bytes) {
+    uint32_t i, sum = 0, n = bytes / 16;
+    /* Each block's alpha between its two ends, near enough for a mean. */
+    for (i = 0; i < n; ++i)
+        sum += blocks[i * 16] + blocks[i * 16 + 1];
+    return n != 0 && sum / (2 * n) < 180;
+}
+
+/* Marks the solid submeshes with such pictures blended, but the terrain's (kind 0: the PS2 draws
+ * it without blending) and the sky's, which is blended already. */
+static void blend_see_through(void) {
+    uint8_t *not_these = (uint8_t *)calloc(g_w.h.meshes.count + 1, 1);
+    uint32_t i, k;
+    int made = 0;
+    if (!not_these || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.tex_flags) {
+        free(not_these);
+        return;
+    }
+    for (i = 0; i < g_w.h.instances.count; ++i)
+        if (g_w.instances[i].mesh < g_w.h.meshes.count
+            && (g_w.instances[i].kind == 0 || g_w.instances[i].kind == 3))
+            not_these[g_w.instances[i].mesh] = 1;
+    for (i = 0; i < g_w.h.meshes.count; ++i)
+        for (k = 0; !not_these[i] && k < g_w.meshes[i].submeshes; ++k) {
+            XlvSubmesh *sub = &g_w.submeshes[g_w.meshes[i].first_submesh + k];
+            if (sub->alpha == 0 && sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count
+                && (g_w.tex_flags[sub->texture] & TEX_SEE_THROUGH)) {
+                sub->alpha = 2;
+                ++made;
+            }
+        }
+    free(not_these);
+    log_line("world: %d see-through surfaces blended", made, 0, 0);
+}
+
+/* Whether an instance has a blended surface: drawn after the rest (build_cells). */
+static int instance_blends(const XlvInstance *in) {
+    const XlvMesh *mesh = &g_w.meshes[in->mesh];
+    uint32_t k;
+    for (k = 0; k < mesh->submeshes; ++k)
+        if (g_w.submeshes[mesh->first_submesh + k].alpha == 2)
+            return 1;
+    return 0;
+}
+
 /* A DXT1 (8-byte blocks) or DXT5 (16: alpha, then the colour block) texture decoded to 16 bits a
  * texel, row by row: R5G6B5 for DXT1, A4R4G4B4 for DXT5. */
 static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out) {
@@ -1199,7 +1249,9 @@ static int load(int number) {
                 ++made_16;
             }
             g_w.textures[i] = tex;
-            g_w.tex_flags[i] = t->flags;
+            g_w.tex_flags[i] = t->flags & 3;
+            if (t->format == 4 && dxt5_see_through((const uint8_t *)texels, t->bytes))
+                g_w.tex_flags[i] |= TEX_SEE_THROUGH;
         }
         {
             char line[200];
@@ -1219,6 +1271,7 @@ static int load(int number) {
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
+    blend_see_through();
     if (g_w.h.version == 2) {
         /* Version 2: no skins (its header ends at the classes; its classes are 12 bytes). */
         uint8_t *old = (uint8_t *)alloc_read(f, g_w.h.moby_classes.offset, g_w.h.moby_classes.count * 12);
@@ -2571,11 +2624,12 @@ static void build_cells(void) {
     if (g_w.word_list && g_w.wcull) {
         uint32_t *sorted = (uint32_t *)malloc((g_w.word_count + 1) * 4), n = 0, pass;
         if (sorted) {
-            for (pass = 0; pass < 2; ++pass) {
+            /* Then those with see-through surfaces, over all the rest. */
+            for (pass = 0; pass < 3; ++pass) {
                 if (pass == 1)
                     g_w.word_shrubs_from = n;
                 for (i = 0; i < g_w.word_count; ++i)
-                    if ((g_w.instances[g_w.word_list[i]].kind == 2) == (int)pass)
+                    if ((instance_blends(&g_w.instances[g_w.word_list[i]]) ? 2 : g_w.instances[g_w.word_list[i]].kind == 2) == (int)pass)
                         sorted[n++] = g_w.word_list[i];
             }
             memcpy(g_w.word_list, sorted, g_w.word_count * 4);

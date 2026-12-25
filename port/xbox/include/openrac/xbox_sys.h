@@ -39,6 +39,19 @@ int OPENRAC_XAPI ReadFile(void* file, void* buffer, unsigned long bytes, unsigne
 unsigned long OPENRAC_XAPI SetFilePointer(void* file, long distance, long* distance_high, unsigned long method);
 int OPENRAC_XAPI CloseHandle(void* handle);
 
+/* CreateFileA and the rest write the thread's last error into its thread-local block, which a
+ * thread made by std::thread (RXDK's thrd_create asks the kernel for none) does not have: its first
+ * CreateFileA wrote to address 1Ch and stopped the console. Called before a file is used on a thread
+ * that may be such a one; gives it a block, shared, as only the last error is kept there. */
+void* OPENRAC_XAPI KeGetCurrentThread(void);
+static inline void openrac_xbox_thread_block(void) {
+    static uint32_t block[64];
+    void** const tls = (void**)((char*)KeGetCurrentThread() + 0x28); /* KTHREAD.TlsData */
+    if (*tls == 0) {
+        *tls = block;
+    }
+}
+
 /* The debug channel (xbdm / a debugger), and time. */
 void OPENRAC_XAPI OutputDebugStringA(const char* text);
 unsigned long OPENRAC_XAPI GetTickCount(void);

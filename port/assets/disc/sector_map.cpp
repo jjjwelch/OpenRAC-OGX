@@ -186,6 +186,9 @@ void SectorMap::read_run(std::size_t run, u64 at, std::span<u8> dst) const {
 
     // A read wholly in the zeros past the file's bytes opens no file.
     if (from_file > 0) {
+#if defined(OPENRAC_XBOX)
+        openrac_xbox_thread_block();
+#endif
         const std::lock_guard lock(*m_lock);
 
         auto found =

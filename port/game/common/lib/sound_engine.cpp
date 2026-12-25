@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -245,10 +246,29 @@ struct Track {
     // The Xbox: played on a hardware voice from D:\data\xbox\music\<sector>.xad (music_xbox.c),
     // nothing decoded here; the books (position, queue, loops) are kept as for any track.
     std::uint32_t hardware_sector = 0;
+    // The Xbox: read and decoded a piece at a time as it plays, `samples` a ring of the frames
+    // from `first` on (`held` of them), each at its number modulo the ring's size. Decoded whole,
+    // a scene's voices took up to 19 MB (the swingshot's stopped the game, boot112). The mix sets
+    // `heard`, the frame it is at; the reader's thread keeps ahead of it, and starts again from
+    // the first when it goes back (a loop). All under g_lock but the ring outside the held frames.
+    bool streamed = false;
+    std::size_t first = 0, held = 0, heard = 0;
 
     // Returns the track's length in frames of `channels` samples.
     std::size_t frames() const {
-        return hardware_sector != 0 ? length : samples.size() / static_cast<std::size_t>(channels);
+        return hardware_sector != 0 || streamed ? length
+                                                : samples.size() / static_cast<std::size_t>(channels);
+    }
+
+    // Returns whether frame `i` can be mixed now (a streamed track's may still be on the disc).
+    bool has(std::size_t i) const {
+        return !streamed || (i >= first && i < first + held);
+    }
+
+    // Returns channel `c` of frame `i`.
+    std::int16_t sample(std::size_t i, std::size_t c) const {
+        return streamed ? samples[i % samples.size()]
+                        : samples[i * static_cast<std::size_t>(channels) + c];
     }
 };
 
@@ -369,6 +389,108 @@ bool read_replacement(
     }
 }
 
+#if defined(OPENRAC_XBOX)
+// A piece of a streamed track: ADPCM frames read at a time (32 KB, 1.3 s at 44.1 kHz), and how
+// many of them its ring holds.
+constexpr std::size_t kPieceFrames = 2048;
+constexpr std::size_t kPieceSamples = kPieceFrames * assets::kAdpcmFrameSamples;
+constexpr std::size_t kRingPieces = 3;
+
+// Plays the disc's mono VAG at `sector` through `track`'s ring for as long as a stream has the
+// track. Runs on a reader thread; `owners`: the references that are the thread's own. Returns
+// false, the track untouched, when there is no such VAG or no memory for the ring.
+bool stream_track(std::uint32_t sector, const std::shared_ptr<Track>& track, long owners) {
+    std::uint32_t size = 0;
+    std::uint32_t rate = 0;
+
+    if (!read_vag_header(sector, size, rate) || rate == 0 || size < assets::kAdpcmFrameBytes) {
+        return false;
+    }
+    const std::uint64_t body = static_cast<std::uint64_t>(sector) * 2048 + kVagHeader;
+    const std::size_t total = size / assets::kAdpcmFrameBytes;
+    std::vector<std::uint8_t> piece;
+    std::vector<std::int16_t> ring;
+
+    // Memory may be short for a moment (a level's pictures on their way): asked again for 5 s.
+    for (int tries = 0; ring.empty(); ++tries) {
+        try {
+            piece.resize(kPieceFrames * assets::kAdpcmFrameBytes);
+            ring.resize(kRingPieces * kPieceSamples);
+        } catch (const std::bad_alloc&) {
+            if (tries == 50) {
+                return false;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    }
+    {
+        std::lock_guard lock(g_lock);
+        track->samples = std::move(ring);
+        track->channels = 1;
+        track->rate = rate;
+        track->length = total * assets::kAdpcmFrameSamples;
+        track->streamed = true;
+    }
+    assets::AdpcmHistory history;
+    std::size_t next = 0;  // the next ADPCM frame to read
+
+    while (true) {
+        std::size_t at = 0;
+        bool room = false;
+
+        {
+            std::lock_guard lock(g_lock);
+
+            // Nobody plays it any more, or the program is leaving.
+            if (g_stopping || track.use_count() <= owners) {
+                return true;
+            }
+
+            // Gone back past what is held: from the start again.
+            if (track->heard < track->first) {
+                track->first = track->held = 0;
+                next = 0;
+                history = {};
+            }
+
+            // The pieces heard to their end make room.
+            while (track->held >= kPieceSamples && track->heard >= track->first + kPieceSamples) {
+                track->first += kPieceSamples;
+                track->held -= kPieceSamples;
+            }
+            at = track->first + track->held;
+            room = next < total && track->held + kPieceSamples <= track->samples.size();
+        }
+
+        if (!room) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            continue;
+        }
+        const std::size_t count = std::min(kPieceFrames, total - next);
+
+        if (!read_disc(body + next * assets::kAdpcmFrameBytes, piece.data(),
+                       count * assets::kAdpcmFrameBytes)) {
+            std::memset(piece.data(), 0, count * assets::kAdpcmFrameBytes);  // silence for it
+        }
+
+        // Past the frames held: the mix does not look there until they are said to be.
+        std::int16_t* to = track->samples.data() + at % track->samples.size();
+
+        for (std::size_t f = 0; f < count; ++f) {
+            const auto pcm =
+                assets::decode_adpcm_frame(piece.data() + f * assets::kAdpcmFrameBytes, history);
+
+            std::copy(pcm.begin(), pcm.end(), to + f * assets::kAdpcmFrameSamples);
+        }
+        next += count;
+        std::lock_guard lock(g_lock);
+
+        track->held += count * assets::kAdpcmFrameSamples;
+        track->ready = true;
+    }
+}
+#endif
+
 // Reads and decodes the track at `sector` (or its pack's WAV) into `track`, then marks it ready
 // or failed. Runs on a reader thread; takes g_lock only to look at g_stopping and to publish.
 void read_track(std::uint32_t sector, std::shared_ptr<Track> track) {
@@ -382,6 +504,17 @@ void read_track(std::uint32_t sector, std::shared_ptr<Track> track) {
             return;
         }
     }
+#if defined(OPENRAC_XBOX)
+    // (The two references: this call's and the thread's.)
+    if (!g_read_at_once && track->replacement.empty() && openrac_disc_available()) {
+        if (!stream_track(sector, track, 2)) {
+            log::warn("music: no VAG stream at sector {}, or no memory for it", sector);
+            std::lock_guard lock(g_lock);
+            track->failed = true;
+        }
+        return;
+    }
+#endif
     std::vector<std::int16_t> samples;
     std::uint32_t rate = 0;
     int channels = 1;
@@ -471,8 +604,9 @@ void mix_streams(std::span<float> out) {
 
         // Fills the buffer part after part; `f` moves in the inner loop; a part not ready stops it.
         for (std::size_t f = 0; f < frames && !s.parts.empty() && !s.paused && !s.group_paused;) {
-            const Track& t = *s.parts.front().track;
+            Track& t = *s.parts.front().track;
             const Track* left = s.parts.front().left.get();
+            bool waits = false;  // for a frame of a streamed track still on the disc
 
             // A track that could not be read is skipped for the next part.
             if (t.failed) {
@@ -517,6 +651,13 @@ void mix_streams(std::span<float> out) {
                     break;
                 }
 
+                // Not read yet: silent until it is.
+                if (!t.has(i) || (i + 1 < n && !t.has(i + 1))
+                    || (left != nullptr && i + 1 < left->frames() && !left->has(i + 1))) {
+                    waits = true;
+                    break;
+                }
+
                 ++s.mixed;
                 const double frac = s.position - static_cast<double>(i);
 
@@ -524,16 +665,15 @@ void mix_streams(std::span<float> out) {
                 for (std::size_t c = 0; c < 2; ++c) {
                     // The disc's streams are mono, heard on both sides.
                     const std::size_t from = channels == 2 ? c : 0;
-                    const double a = t.samples[i * channels + from];
-                    const double b = i + 1 < n ? t.samples[(i + 1) * channels + from] : a;
+                    const double a = t.sample(i, from);
+                    const double b = i + 1 < n ? t.sample(i + 1, from) : a;
                     const double eased = eased_from + eased_by * static_cast<double>(f);
                     double v = (a + (b - a) * frac) * gain * eased;
 
                     // Stereo in two files: the left side from the left track, its first channel.
                     if (c == 0 && left != nullptr && i < left->frames()) {
-                        const auto lc = static_cast<std::size_t>(left->channels);
-                        const double la = left->samples[i * lc];
-                        const double lb = i + 1 < left->frames() ? left->samples[(i + 1) * lc] : la;
+                        const double la = left->sample(i, 0);
+                        const double lb = i + 1 < left->frames() ? left->sample(i + 1, 0) : la;
 
                         v = (la + (lb - la) * frac) * gain * eased;
                     }
@@ -544,9 +684,16 @@ void mix_streams(std::span<float> out) {
                 s.position += step;
             }
 
+            t.heard = static_cast<std::size_t>(s.position);
+
+            if (waits) {
+                break;
+            }
+
             // The part played to its end: the position's fraction carries into the next.
             if (static_cast<std::size_t>(s.position) >= n) {
                 s.position -= static_cast<double>(n);
+                t.heard = static_cast<std::size_t>(s.position);
 
                 // A looping part plays again, unless another is queued after it.
                 if (!s.parts.front().loop || s.parts.size() > 1) {
@@ -1507,6 +1654,14 @@ int openrac_stream_live(uint32_t stream) {
 int openrac_stream_buffered(uint32_t stream) {
     std::lock_guard lock(g_lock);
     const Stream* s = find_stream(stream);
+
+#if defined(OPENRAC_XBOX)
+    // One that could not be read is gone from the streams: a scene that waits for its voices goes
+    // on without them (boot112: it waited for ever).
+    if (s == nullptr) {
+        return 1;
+    }
+#endif
 
     return s != nullptr && !s->parts.empty() && s->parts.front().track->ready;
 }
