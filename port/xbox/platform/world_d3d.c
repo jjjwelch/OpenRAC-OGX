@@ -347,8 +347,10 @@ static void log_line(const char *fmt, int a, int b, int c) {
     openrac_xbox_log_info(line);
 }
 
+static void near_forget(void);
 static void unload(void) {
     uint32_t i;
+    near_forget();
     InterlockedExchange(&g_skinned_count, 0);
     InterlockedExchange(&g_skinned_level, -1);
     if (g_w.number < 0 && !g_w.textures)
@@ -2027,6 +2029,13 @@ static DWORD moby_lit_colour(DWORD packed) {
     return out;
 }
 
+/* A posed moby that reaches past the guard frustum (posed_guard, further down): the triangles of a
+ * submesh to draw, told by its posed positions, the others put by to be clipped after it. */
+static int g_posed_guard;
+static int posed_guard(uint32_t k, uint32_t count, const float *mm);
+static const uint16_t *posed_kept(uint32_t s, uint32_t si, uint32_t at, const float (*joints)[12], uint32_t nj, uint32_t *n);
+static void posed_clip(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm);
+
 static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
@@ -2045,6 +2054,7 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             for (q = 0; q < 4; ++q)
                 mrow[r * 4 + q] = g_cam_rows[r * 4] * mm[q * 4] + g_cam_rows[r * 4 + 1] * mm[q * 4 + 1]
                                   + g_cam_rows[r * 4 + 2] * mm[q * 4 + 2] + (q == 3 ? g_cam_rows[r * 4 + 3] : 0.0f);
+        const int guarded = g_posed_guard && posed_guard(k, count, mm);
         D3DDevice_SetVertexShaderConstant(90, mrow, 4);
         g_posed_vertices += count;
         t1 = cycles_now();
@@ -2055,9 +2065,15 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             const XlvSubmesh *sub = &g_w.submeshes[si];
             const uint32_t used = g_w.sub_joint_count[si];
             const uint8_t *list = &g_w.sub_joints[g_w.sub_joint_first[si]];
-            uint32_t j;
+            const uint16_t *indices = g_w.indices + sub->first_index;
+            uint32_t j, n = sub->indices;
             if (sub->indices == 0 || used == 0)
                 continue;
+            if (guarded) {
+                indices = posed_kept(s, si, sub->first_vertex - first, joints, nj, &n);
+                if (n == 0)
+                    continue;
+            }
             for (j = 0; j < used; ++j) {
                 const float *jm = list[j] < nj ? joints[list[j]] : joints[0];
                 for (r = 0; r < 3; ++r) {
@@ -2076,9 +2092,11 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             D3DDevice_SetStreamSource(1, &g_w.skin_streams[si], 8);
             submesh_state(sub, 0);
             D3DDevice_FlushVertexCache();
-            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n, indices);
             ++g_draws;
         }
+        if (guarded)
+            posed_clip(k, joints, nj, mm);
         D3DDevice_SetVertexShader(g_shader_moby);
         ++g_skinned_on_chip;
         g_posedraw_cycles += cycles_now() - t1;
@@ -2918,9 +2936,12 @@ static DWORD g_fence, g_busy;
  * roughly from the small copy of the positions, and the few near a plane exactly from the GPU's
  * own vertices, as the shader tests them. */
 
-#define NEAR_PLANE 0.5f   /* the shader's (c8.y), the projection's */
+/* The shader's (c8.y) and the projection's. The game's own is 1/32 (32 of its 1024ths, at +0xA0 of
+ * its view); half a unit cut the fronts of faces off in the close-ups, and the insides of the
+ * heads showed (boot119). An eighth leaves the depth buffer finer than 0.05 at 300 units. */
+#define NEAR_PLANE 0.125f
 #define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
-#define CLIP_NEAR 0.51f   /* where the CPU clips, just inside both */
+#define CLIP_NEAR 0.13f   /* where the CPU clips, just inside both */
 #define CLIP_GUARD 2.95f
 
 typedef struct {
@@ -3453,6 +3474,211 @@ static void clip_recorded(const float *m, uint32_t mesh_index, const DWORD *colo
 /* The clipped pieces through the same shader as the rest (world-space corners, identity rows):
  * depth worked out the same way, so a piece and the triangles beside or under it (a path over the
  * ground) do not fight over which is in front, as with the fixed pipeline's own arithmetic. */
+static void clip_shader(void);
+
+/* ---- Posed mobys near the camera ----
+ *
+ * The chip poses them, so what its shader drops is found here from positions posed on the
+ * processor: only for a moby whose sphere crosses the guard frustum. */
+/* The positions and the joints of the classes last near the camera, copied from the chip's memory
+ * (slow for the processor to read, and the only place that has them from version 6 on): 20 bytes a
+ * vertex, positions first. */
+typedef struct {
+    uint32_t k, count, used;
+    uint8_t *data;
+} NearClass;
+static NearClass g_near[4];
+static uint32_t g_near_clock;
+static const NearClass *g_near_now;
+static float g_near_joints[SKIN_JOINTS][12]; /* one submesh's own palette */
+
+static void near_forget(void) {
+    uint32_t i;
+    for (i = 0; i < sizeof g_near / sizeof g_near[0]; ++i)
+        free(g_near[i].data);
+    memset(g_near, 0, sizeof g_near);
+    g_near_now = NULL;
+}
+
+static const NearClass *near_class(uint32_t k, uint32_t count) {
+    const XlvMesh *mesh = &g_w.meshes[g_w.moby_classes[k].mesh];
+    NearClass *n = &g_near[0];
+    uint32_t i, s, at = 0;
+    for (i = 0; i < sizeof g_near / sizeof g_near[0]; ++i) {
+        if (g_near[i].data && g_near[i].k == k) {
+            g_near[i].used = ++g_near_clock;
+            return &g_near[i];
+        }
+        if (g_near[i].used < n->used)
+            n = &g_near[i];
+    }
+    free(n->data);
+    n->used = 0;
+    n->data = (uint8_t *)malloc((size_t)count * 20);
+    if (!n->data)
+        return NULL;
+    n->k = k;
+    n->count = count;
+    n->used = ++g_near_clock;
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const uint32_t si = mesh->first_submesh + s, vertices = g_w.submeshes[si].vertices;
+        const uint8_t *v = g_w.sub_v[si];
+        const uint8_t *skin = (const uint8_t *)((g_w.skin_streams[si].Data & 0x0FFFFFFFu) | 0x80000000u);
+        for (i = 0; i < vertices; ++i)
+            memcpy(n->data + (size_t)(at + i) * 12, v + (size_t)i * 24, 12);
+        memcpy(n->data + (size_t)count * 12 + (size_t)at * 8, skin, (size_t)vertices * 8);
+        at += vertices;
+    }
+    return n;
+}
+
+/* A submesh's joints in its vertices' numbering, for pose_vertices; how many. */
+static uint32_t near_joints(uint32_t si, const float (*joints)[12], uint32_t nj) {
+    const uint8_t *list = &g_w.sub_joints[g_w.sub_joint_first[si]];
+    const uint32_t used = g_w.sub_joint_count[si];
+    uint32_t j;
+    for (j = 0; j < used; ++j)
+        memcpy(g_near_joints[j], list[j] < nj ? joints[list[j]] : joints[0], sizeof g_near_joints[j]);
+    return used;
+}
+
+static uint8_t *g_posed; /* its class's vertices, posed, 12 bytes each */
+static uint32_t g_posed_cap;
+static GuardMatrix g_posed_to_guard;
+
+/* Its vertices posed, with room for their tests (0 with no memory: drawn whole, as before). */
+static int posed_guard(uint32_t k, uint32_t count, const float *mm) {
+    float rows[12];
+    int r, q;
+    if (g_w.h.version < 6)
+        return 0; /* no normals to light the pieces by */
+    if (count > g_posed_cap) {
+        uint8_t *grown = (uint8_t *)realloc(g_posed, (size_t)count * 12);
+        if (!grown)
+            return 0;
+        g_posed = grown;
+        g_posed_cap = count;
+    }
+    if (count > g_vmark_cap) {
+        uint32_t *grown = (uint32_t *)realloc(g_vmark, count * sizeof *g_vmark);
+        if (!grown)
+            return 0;
+        g_vmark = grown;
+        g_vmark_cap = count;
+        memset(g_vmark, 0, count * sizeof *g_vmark);
+        g_vstamp = 0;
+    }
+    g_near_now = near_class(k, count);
+    if (!g_near_now)
+        return 0;
+    for (r = 0; r < 3; ++r)
+        for (q = 0; q < 4; ++q)
+            rows[r * 4 + q] = mm[q * 4 + r];
+    guard_matrix(&g_posed_to_guard, rows, GUARD);
+    g_drop_count = 0;
+    return 1;
+}
+
+static const uint16_t *posed_kept(uint32_t s, uint32_t si, uint32_t at, const float (*joints)[12], uint32_t nj, uint32_t *n) {
+    const XlvSubmesh *sub = &g_w.submeshes[si];
+    const uint16_t *idx = g_w.indices + sub->first_index;
+    const float *p = (const float *)(g_posed + (size_t)at * 12);
+    uint32_t t, i, kept = 0;
+    if (sub->indices > g_safe_cap) {
+        uint16_t *grown = (uint16_t *)realloc(g_safe, sub->indices * sizeof *g_safe);
+        if (!grown)
+            return idx;
+        g_safe = grown;
+        g_safe_cap = sub->indices;
+    }
+    pose_vertices(g_posed + (size_t)at * 12, g_near_now->data + (size_t)at * 12,
+                  g_near_now->data + (size_t)g_near_now->count * 12 + (size_t)at * 8, sub->vertices,
+                  (const float(*)[12])g_near_joints, near_joints(si, joints, nj));
+    for (i = 0; i < sub->vertices; ++i)
+        g_vmark[i] = (uint32_t)guard_drops(&g_posed_to_guard, p + (size_t)i * 3);
+    for (t = 0; t + 2 < sub->indices; t += 3) {
+        if (g_vmark[idx[t]] | g_vmark[idx[t + 1]] | g_vmark[idx[t + 2]]) {
+            drop_add(s, t);
+        } else {
+            g_safe[kept++] = idx[t];
+            g_safe[kept++] = idx[t + 1];
+            g_safe[kept++] = idx[t + 2];
+        }
+    }
+    /* The marks are not draw_mesh_guarded's stamps: cleared for it. */
+    memset(g_vmark, 0, sub->vertices * sizeof *g_vmark);
+    *n = kept;
+    return kept == sub->indices ? idx : g_safe;
+}
+
+/* The triangles posed_kept put by, clipped, lit as the shader lights them: each normal turned by
+ * its vertex's joints. */
+static void posed_clip(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm) {
+    const XlvMobyClass *cls = &g_w.moby_classes[k];
+    const XlvMesh *mesh = &g_w.meshes[cls->mesh];
+    const uint8_t *skin = g_near_now->data + (size_t)g_near_now->count * 12;
+    const uint32_t first = g_w.submeshes[mesh->first_submesh].first_vertex;
+    const XlvSubmesh *sub = NULL;
+    uint32_t e, s = ~0u, used = 0;
+    int i, r, plane;
+    if (g_drop_count == 0)
+        return;
+    clip_shader();
+    for (e = 0; e < g_drop_count; ++e) {
+        const uint32_t es = g_drop[e] >> 20, t = (g_drop[e] & 0xFFFFFu) * 3;
+        const uint16_t *idx;
+        uint32_t at;
+        Corner c3[3];
+        if (es != s) {
+            if (sub)
+                clip_flush(sub, 0);
+            s = es;
+            sub = &g_w.submeshes[mesh->first_submesh + s];
+            used = near_joints(mesh->first_submesh + s, joints, nj);
+        }
+        idx = g_w.indices + sub->first_index + t;
+        at = sub->first_vertex - first;
+        for (i = 0; i < 3; ++i) {
+            const float *p = (const float *)(g_posed + (size_t)(at + idx[i]) * 12);
+            float *o = &c3[i].v.x;
+            for (r = 0; r < 3; ++r)
+                o[r] = mm[r] * p[0] + mm[4 + r] * p[1] + mm[8 + r] * p[2] + mm[12 + r];
+            to_view(&c3[i]);
+        }
+        for (plane = 0; plane < 5; ++plane)
+            if (clip_distance(plane, c3[0].view) < 0.0f && clip_distance(plane, c3[1].view) < 0.0f
+                && clip_distance(plane, c3[2].view) < 0.0f)
+                break;
+        if (plane < 5)
+            continue;
+        for (i = 0; i < 3; ++i) {
+            const uint8_t *gpu = g_w.sub_v[mesh->first_submesh + s] + (size_t)idx[i] * 24 + 12;
+            float way[2][3] = {{0}}, posed[2][3];
+            uint8_t both[16];
+            DWORD packed, turned;
+            memcpy(&packed, gpu, 4);
+            memcpy(&c3[i].v.u, gpu + 4, 8);
+            /* The normal posed as a place, less where the joints put the origin. */
+            for (r = 0; r < 3; ++r)
+                way[1][r] = (float)((packed >> (16 - 8 * r)) & 0xFF) / 255.0f - 0.5f;
+            memcpy(both, skin + (size_t)(at + idx[i]) * 8, 8);
+            memcpy(both + 8, both, 8);
+            pose_vertices((uint8_t *)posed, (const uint8_t *)way, both, 2, (const float(*)[12])g_near_joints, used);
+            for (r = 0; r < 3; ++r)
+                way[1][r] = posed[1][r] - posed[0][r];
+            unit3(way[1]);
+            turned = packed & 0xFF000000u;
+            for (r = 0; r < 3; ++r)
+                turned |= (DWORD)(int)((way[1][r] * 0.5f + 0.5f) * 255.0f + 0.5f) << (16 - 8 * r);
+            c3[i].v.colour = moby_lit_colour(turned);
+        }
+        clip_corners(c3, sub, 0);
+    }
+    if (sub)
+        clip_flush(sub, 0);
+    g_drop_count = 0;
+}
+
 /* Triangles clipped here drawn by the fixed pipeline, without fog: right after a posed moby the
  * level's shader put them nowhere (the planet a flight goes to, hidden while the ship flew). */
 static void clip_fixed(void) {
@@ -4146,10 +4372,18 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             moby_light_set();
         }
         if (shaders && c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
-            /* Posed: its triangles at the near plane are dropped, not clipped (the bind pose's
-             * clipping would not match). */
+            /* Posed: near the camera, what its shader drops is clipped (posed_guard). A pose
+             * reaches further than the sphere of the bind pose. */
+            const XlvMesh *pm = &g_w.meshes[g_w.moby_classes[k].mesh];
+            const float reach = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1]
+                                      + m->matrix[2] * m->matrix[2])
+                                * (pm->radius + sqrtf(dot3(pm->centre, pm->centre))) * 1.3f;
+            int done;
             shader_matrix(m->matrix, NULL);
-            if (draw_posed(k, (const float(*)[12])c->joints[c->palette_first[v]], c->palette_joints[v], m->matrix)) {
+            g_posed_guard = leaves_guard(&m->matrix[12], reach);
+            done = draw_posed(k, (const float(*)[12])c->joints[c->palette_first[v]], c->palette_joints[v], m->matrix);
+            g_posed_guard = 0;
+            if (done) {
                 ++mobys_posed;
                 ++mobys_drawn;
                 continue;

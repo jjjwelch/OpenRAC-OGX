@@ -548,7 +548,7 @@ struct Translator::Impl {
         if (trx.match < 0) {
             auto it = last_uploads.find(transfer_key());
             trx.match = it != last_uploads.end() && it->second.bytes.size() == trx.expect
-                                && pages_unchanged(it->second) ? 1 : 0;
+                                && pages_unchanged(it->second) && !waits_on(trx) ? 1 : 0;
             trx.last = trx.match == 1 ? &it->second : nullptr;
         }
         const std::size_t take = std::min(bytes, trx.expect - trx.got);
@@ -596,6 +596,94 @@ struct Translator::Impl {
         return true;
     }
 
+    // ---- Frames that will not be shown ----
+    //
+    // The game's thread runs several ticks for each picture drawn; a list translated while the
+    // picture has not taken the last frame yet is for nobody. Its uploads still count for the
+    // frames after it, but only the last to each place does: they are kept, in order, and put in
+    // the memory when a frame is to be shown (settle). Aridia's sand, animated by the processor,
+    // was put there anew every tick: 7 ms of each (boot119).
+    bool unseen = false;
+    struct Later {
+        u64 key = 0;
+        Transfer trx;  // its place, nothing applied
+        std::uint32_t first = 0, last = 0;  // the blocks it touches, bounds
+        std::vector<std::uint8_t> bytes;
+    };
+    std::vector<Later> later;
+    std::size_t later_bytes = 0;
+
+    // The blocks (256 bytes) a transfer's rectangle may touch.
+    static void blocks_of(const Transfer& t, std::uint32_t& first, std::uint32_t& last) {
+        const Memory::PageTable& pt = Memory::page_table(t.dpsm);
+        const std::uint32_t across = std::max<std::uint32_t>((t.dbw * 64u + static_cast<std::uint32_t>(pt.pw) - 1) / static_cast<std::uint32_t>(pt.pw), 1);
+        const std::uint32_t top = static_cast<std::uint32_t>(t.y0 / pt.ph), bottom = static_cast<std::uint32_t>((t.y0 + t.h - 1) / pt.ph);
+        const std::uint32_t over = static_cast<std::uint32_t>((t.x0 + t.w - 1) / pt.pw);
+        first = t.dbp + top * across * 32;
+        last = t.dbp + (bottom * across + std::max(over, across - 1) + 1) * 32 + 31;
+    }
+
+    // Whether something kept for later touches this transfer's place.
+    bool waits_on(const Transfer& t) const {
+        if (later.empty()) {
+            return false;
+        }
+        std::uint32_t first, last;
+        blocks_of(t, first, last);
+        // (Past the memory's end the chip starts over: taken as touching everything.)
+        return last >= kMemBytes / 256
+               || std::any_of(later.begin(), later.end(), [&](const Later& l) {
+                      return (first <= l.last && l.first <= last) || l.last >= kMemBytes / 256;
+                  });
+    }
+
+    void keep_for_later(const std::uint8_t* data, std::size_t bytes) {
+        const u64 key = transfer_key();
+        Later l;
+        for (auto it = later.begin(); it != later.end(); ++it) {
+            if (it->key == key && it->trx.h == trx.h) {  // written over whole by this one
+                later_bytes -= it->bytes.size();
+                l = std::move(*it);
+                later.erase(it);
+                break;
+            }
+        }
+        l.key = key;
+        l.trx = Transfer{};
+        l.trx.active = true;
+        l.trx.expect = trx.expect;
+        l.trx.dbp = trx.dbp;
+        l.trx.dbw = trx.dbw;
+        l.trx.dpsm = trx.dpsm;
+        l.trx.x0 = l.trx.x = trx.x0;
+        l.trx.y0 = l.trx.y = trx.y0;
+        l.trx.w = trx.w;
+        l.trx.h = trx.h;
+        blocks_of(l.trx, l.first, l.last);
+        l.bytes.assign(data, data + bytes);
+        later_bytes += bytes;
+        later.push_back(std::move(l));
+        trx.active = false;
+    }
+
+    // What was kept for later goes into the memory, in its order.
+    void settle() {
+        if (later.empty()) {
+            return;
+        }
+        const bool was = std::exchange(unseen, false);
+        const Transfer now = std::move(trx);
+        std::vector<Later> all;
+        all.swap(later);
+        later_bytes = 0;
+        for (Later& l : all) {
+            trx = l.trx;
+            finish_transfer(l.bytes.data(), l.bytes.size());
+        }
+        trx = now;
+        unseen = was;
+    }
+
     // A whole transfer: skipped when it is the same as the last one at its place and nothing has
     // written its pages since; else applied, and remembered.
     void finish_transfer(const std::uint8_t* data, std::size_t bytes) {
@@ -607,6 +695,16 @@ struct Translator::Impl {
             it = last_uploads.end();
         }
 #endif
+        // For a frame nobody sees: later (up to 1 MB of it), unless it is what is there already.
+        const bool waited_on = waits_on(trx);
+        if (unseen && later_bytes + bytes > 1024 * 1024) {
+            settle();
+        } else if (unseen && (waited_on || it == last_uploads.end() || it->second.bytes.size() != bytes
+                              || std::memcmp(it->second.bytes.data(), data, bytes) != 0 || !pages_unchanged(it->second))) {
+            keep_for_later(data, bytes);
+            return;
+        }
+        it = last_uploads.find(key);  // (settle may have moved it)
         const std::uint64_t h = hash_bytes(data, bytes);
         if (it != last_uploads.end() && it->second.bytes.size() == bytes && it->second.hash == h) {
             bool same = true;
@@ -767,6 +865,7 @@ struct Translator::Impl {
                         int w, int h) {
         if (trx.active && !trx.pending.empty()) {  // the last one cut short: what came of it
             std::vector<std::uint8_t> part = std::move(trx.pending);
+            settle();
             ++stamp;
             pages_seen.clear();
             apply_pixels(part.data(), part.size());
@@ -801,6 +900,7 @@ struct Translator::Impl {
 
     // A local-to-local copy (TRXDIR 2), pixel by pixel.
     void copy_local() {
+        settle();
         const auto b = gs::Bitbltbuf::decode(bitbltbuf);
         const auto p = gs::Trxpos::decode(trxpos);
         const auto r = gs::Trxreg::decode(trxreg);
@@ -1102,8 +1202,9 @@ struct Translator::Impl {
                         return st;
                     }
                 }
-                const CachedTexture* c = texture_for(cx.tex0);
-                st.texture = c->id;
+                if (!unseen) {
+                    st.texture = texture_for(cx.tex0)->id;
+                }
             }
             st.tcc = t0.tcc;
             st.tfx = static_cast<std::uint8_t>(t0.tfx);
@@ -1871,6 +1972,7 @@ void Translator::upload(std::uint32_t bp, std::uint32_t bw, std::uint8_t psm, in
     if (w <= 0 || h <= 0) {
         return;
     }
+    m->settle();
     Transfer saved = m->trx;
     m->start_transfer(bp, bw, psm, x, y, w, h);
     const int bits = pixel_bits(psm);
@@ -1893,7 +1995,11 @@ void Translator::forget(std::uint32_t bp) {
     ++m->picture_version;
 }
 
-void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out) {
+void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out, bool unseen) {
+    if (!unseen) {
+        m->settle();
+    }
+    m->unseen = unseen;
     out.vertices.clear();
     out.draws.clear();
     out.targets.clear();
@@ -1901,7 +2007,8 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     out.stats = FrameStats{};
     ++m->frame_no;
     m->forget_screens();
-    if ((m->frame_no & 63) == 0) {
+    static std::uint32_t seen_frames = 0;
+    if (!unseen && (++seen_frames & 63) == 0) {
         m->evict();
         m->forget_uploads();
     }
@@ -1922,6 +2029,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
         out.height = m->drawn_height;
     }
     m->out = nullptr;
+    m->unseen = false;
 }
 
 void Translator::handed_over() {
@@ -1942,6 +2050,7 @@ void Translator::forget_texels(std::uint32_t id) {
 }
 
 std::uint32_t Translator::texture_at(std::uint64_t tex0) {
+    m->settle();
     const auto* c = m->texture_for(tex0);
     return c != nullptr ? c->id : 0;
 }

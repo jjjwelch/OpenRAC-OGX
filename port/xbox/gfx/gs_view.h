@@ -162,7 +162,9 @@ public:
 
     // Translates the display list whose DMA chain starts at `tag` in the game's main RAM (`ram`,
     // `ram_size` bytes; chain addresses are masked into it). `out` is replaced.
-    void frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out);
+    // `unseen`: the frame will not be shown; its draws then name no textures, and what it uploads is
+    // put in the memory when it is next looked at.
+    void frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, Frame& out, bool unseen = false);
 
     // A texture a draw names, or null.
     const Texture* texture(std::uint32_t id) const;

@@ -1289,6 +1289,53 @@ static void prim_best(Best* b, gaddr prim, V3 point, V3 normal, gaddr moby) {
 
 /* ---- Triangle tests ---- */
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+static inline __m128 tri_abs(__m128 v) {
+    return _mm_max_ps(v, _mm_sub_ps(_mm_setzero_ps(), v));
+}
+
+/* The largest of three lanes. */
+static inline float tri_most(__m128 v) {
+    const __m128 m = _mm_max_ss(_mm_max_ss(v, _mm_shuffle_ps(v, v, 0x55)), _mm_shuffle_ps(v, v, 0xAA));
+
+    return _mm_cvtss_f32(m);
+}
+
+/* Whether line_tri's first two tests turn the triangle away for certain: the ends' heights over its
+ * plane (s0, s1) worked out in the chip's own arithmetic, and only a height further from 0 than that
+ * arithmetic and the units' can differ by decides anything. Most triangles go here (line_tri was
+ * a twentieth of the game's thread, boot119); the others, and any with a number out of the ordinary,
+ * take the exact way. */
+static inline int tri_misses(uint32_t fl, const V3* a, const V3* b, const V3* v0, const V3* v1, const V3* v2) {
+    const __m128 p0 = _mm_setr_ps(v0->v[0], v0->v[1], v0->v[2], 0.0f);
+    const __m128 p1 = _mm_setr_ps(v1->v[0], v1->v[1], v1->v[2], 0.0f);
+    const __m128 p2 = _mm_setr_ps(v2->v[0], v2->v[1], v2->v[2], 0.0f);
+    const __m128 pa = _mm_setr_ps(a->v[0], a->v[1], a->v[2], 0.0f);
+    const __m128 pb = _mm_setr_ps(b->v[0], b->v[1], b->v[2], 0.0f);
+    const __m128 e1 = _mm_sub_ps(p1, p0), e2 = _mm_sub_ps(p2, p0);
+    const __m128 wa = _mm_sub_ps(p0, pa), wb = _mm_sub_ps(p0, pb);
+    /* e2 x e1, its lanes in the order z, x, y; the heights with them in the same order. */
+    const __m128 n = _mm_sub_ps(_mm_mul_ps(e2, _mm_shuffle_ps(e1, e1, 0xC9)), _mm_mul_ps(e1, _mm_shuffle_ps(e2, e2, 0xC9)));
+    const __m128 ha = _mm_mul_ps(_mm_shuffle_ps(wa, wa, 0xD2), n), hb = _mm_mul_ps(_mm_shuffle_ps(wb, wb, 0xD2), n);
+    const float s0 = _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(ha, _mm_shuffle_ps(ha, ha, 0x55)), _mm_shuffle_ps(ha, ha, 0xAA)));
+    const float s1 = _mm_cvtss_f32(_mm_add_ss(_mm_add_ss(hb, _mm_shuffle_ps(hb, hb, 0x55)), _mm_shuffle_ps(hb, hb, 0xAA)));
+    /* What each step can be off by, added up, with room to spare: 2^-15 of these sizes. */
+    const float places = tri_most(_mm_max_ps(_mm_max_ps(tri_abs(p0), _mm_max_ps(tri_abs(p1), tri_abs(p2))),
+                                             _mm_max_ps(tri_abs(pa), tri_abs(pb))));
+    const float edges = tri_most(_mm_max_ps(tri_abs(e1), tri_abs(e2)));
+    const float ways = tri_most(_mm_max_ps(tri_abs(wa), tri_abs(wb)));
+    const float off = (ways + edges) * edges * places * (1.0f / 32768.0f) + 1.0e-20f;
+
+    /* One-sided: turned away with the start in front (s0 not negative) or the end behind. */
+    if ((fl & 0x10) == 0 && (s0 > off || s1 < -off)) {
+        return 1;
+    }
+
+    /* Both ends on one side. */
+    return (s0 > off && s1 > off) || (s0 < -off && s1 < -off);
+}
+#endif
+
 /* Line against one triangle: (t, P - v0, N, e1, e2) when the segment crosses it strictly before
  * best. */
 static int line_tri(
@@ -1306,6 +1353,11 @@ static int line_tri(
     V3* e1o,
     V3* e2o
 ) {
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+    if (tri_misses(fl, &a_rel, &b_rel, &v0, &v1, &v2)) {
+        return 0;
+    }
+#endif
     const V3 e1 = vsub(v1, v0);
     const V3 e2 = vsub(v2, v0);
     const V3 n = cross(e2, e1);
