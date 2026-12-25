@@ -3429,6 +3429,11 @@ static void world_quads(const openrac_gs_world *c) {
 static void clip_shader(void) {
     static const float rows[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     D3DDevice_SetVertexShader(g_shader_own);
+    /* A posed moby's joints may lie over the camera (g_shared_k). */
+    if (g_shared_lost) {
+        D3DDevice_SetVertexShaderConstant(4, g_shared_k, 7);
+        g_shared_lost = 0;
+    }
     D3DDevice_SetVertexShaderConstant(0, rows, 3);
     D3DDevice_FlushVertexCache();
 }
@@ -4070,8 +4075,19 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                                       + m->matrix[2] * m->matrix[2]);
             const float reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
             shader_matrix(m->matrix, NULL);
-            if (leaves_guard(&m->matrix[12], reach))
+            if (leaves_guard(&m->matrix[12], reach)) {
                 clipped_mobys[nclipped++] = v;
+                /* Without the triangles that are clipped below: the chip drew what it could of
+                 * them, in front of everything (the lifts' long pistons on Novalis over their
+                 * discs, boot112). A skinned class has no positions here to tell them by. */
+                if (mesh->submeshes && g_w.sub_cpos[mesh->first_submesh]) {
+                    const uint32_t from = g_drop_count;
+                    draw_mesh_guarded(mesh, ~0u, m->matrix, 0);
+                    g_drop_count = from; /* clip_mesh finds them again */
+                    ++mobys_drawn;
+                    continue;
+                }
+            }
         } else {
             memcpy(&world, m->matrix, sizeof world);
             D3DDevice_SetTransform(D3DTS_WORLD, &world);
@@ -4088,7 +4104,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The mobys' triangles the shader dropped, clipped. */
     tint(0xFF800080u);
     if (nclipped && g_debug != 3) {
-        clip_fixed();
+        /* Through the shader, as the mobys themselves: the same depth and the same fog. */
+        if (shaders)
+            clip_shader();
+        else
+            clip_fixed();
         for (v = 0; v < nclipped; ++v) {
             const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
             uint32_t k;
