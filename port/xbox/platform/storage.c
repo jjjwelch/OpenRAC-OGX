@@ -55,11 +55,20 @@ static struct {
 static int g_separate; /* The slots are save games of their own; 0: the old single one. */
 static int g_logging;  /* The port's log is open. */
 
+/* Said before the log is open: on the screen at once, and in the log when the game first asks for a save. */
+static char g_early[4][200];
+static int g_early_count;
+
 static void say(const char *text) {
-    if (g_logging)
+    if (g_logging) {
         openrac_xbox_log_info(text);
-    else
-        openrac_xbox_console_line(text, strlen(text));
+        return;
+    }
+    openrac_xbox_console_line(text, strlen(text));
+    if (g_early_count < 4) {
+        strncpy(g_early[g_early_count], text, sizeof g_early[0] - 1);
+        ++g_early_count;
+    }
 }
 
 static int file_size(const char *path, DWORD *size) {
@@ -599,6 +608,10 @@ int openrac_xbox_cards_dir(char *out, unsigned size) {
 }
 
 int openrac_xbox_saves_apart(void) {
+    int i;
+    for (i = 0; i < g_early_count; ++i)
+        openrac_xbox_log_info(g_early[i]);
+    g_early_count = 0;
     return g_separate;
 }
 

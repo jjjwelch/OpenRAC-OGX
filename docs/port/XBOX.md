@@ -108,6 +108,12 @@ T:\memcard_before (`port/xbox/platform/storage.c`).
 The pictures come from `build/xbox/icon/save0.png` to `save4.png`, yours to supply (they are not in
 the repository); without them the dashboard shows the title's own. The title ID is 0x4F524331 (`build_xbox.py`).
 
+## The shine of metal and glass
+
+`data\xbox\shine.bin`, one file for every level beside the `level_NN.xlv` files, made from your disc with
+`python3 port/xbox/tools/make_shine.py DISC.iso OUT/shine.bin`. Without it metal and glass are drawn
+without their shine.
+
 ## Data on the console
 
 ```

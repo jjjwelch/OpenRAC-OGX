@@ -372,6 +372,7 @@ static void log_line(const char *fmt, int a, int b, int c) {
 static void near_forget(void);
 static void shine_unload(void);
 static void shine_load(int number);
+static void shine_reserve(void);
 static void unload(void) {
     uint32_t i;
     near_forget();
@@ -1201,6 +1202,7 @@ static int load(int number) {
     DWORD start = GetTickCount();
 
     unload();
+    shine_reserve();
     PHASE("world: loading a level");
     _snprintf(path, sizeof path, "D:\\data\\xbox\\level_%02d.xlv", number);
     f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -2193,20 +2195,74 @@ static struct {
 volatile int g_shine_on = 1; /* 0 from a debugger: none */
 #define SHINE_REACH 24.0f
 
+/* The room for any level's, taken once and kept: taken and given back with each level (the first try) it
+ * left the memory in pieces, and by the third planet the level's own buffers no longer fitted. */
+static struct {
+    int tried;
+    uint8_t *vertices, *tables;
+    D3DTexture *maps[2];
+    uint32_t vertex_bytes, table_bytes;
+} g_shine_room;
+
 static void shine_unload(void) {
-    int i;
-    for (i = 0; i < 2; ++i)
-        if (g_shine.maps[i])
-            D3DResource_Release((D3DResource *)g_shine.maps[i]);
-    if (g_shine.vertices)
-        XPhysicalFree(g_shine.vertices);
-    free(g_shine.tables);
     free(g_shine.streams);
     free(g_shine.of);
     memset(&g_shine, 0, sizeof g_shine);
 }
 
-/* The level's part of the file. Called when nothing of the last one is in use (load). */
+/* The room the largest of the file's levels needs; `levels` of them. 0 when there is no memory for it. */
+static int shine_room(HANDLE f, uint32_t levels) {
+    uint32_t i, entry[3], h[10], vertices = 0, tables = 0;
+    if (g_shine_room.tried)
+        return g_shine_room.vertices != NULL;
+    g_shine_room.tried = 1;
+    for (i = 0; i < levels && i < 64; ++i) {
+        uint32_t v, t;
+        if (!read_at(f, 12 + 12 * i, entry, sizeof entry) || !read_at(f, entry[1], h, sizeof h))
+            return 0;
+        v = h[2] * 24;
+        t = h[0] * sizeof(ShineClass) + h[1] * sizeof(ShinePart) + h[3] * 2;
+        if (v > vertices)
+            vertices = v;
+        if (t > tables)
+            tables = t;
+    }
+    if (!vertices || vertices > 0x100000 || tables > 0x100000)
+        return 0;
+    g_shine_room.vertices = (uint8_t *)XPhysicalAlloc(vertices, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    g_shine_room.tables = (uint8_t *)malloc(tables);
+    if (!g_shine_room.vertices || !g_shine_room.tables
+        || FAILED(D3DDevice_CreateTexture(128, 128, 1, 0, D3DFMT_A8R8G8B8, 0, &g_shine_room.maps[0]))
+        || FAILED(D3DDevice_CreateTexture(64, 64, 1, 0, D3DFMT_A8R8G8B8, 0, &g_shine_room.maps[1]))) {
+        if (g_shine_room.vertices)
+            XPhysicalFree(g_shine_room.vertices);
+        free(g_shine_room.tables);
+        if (g_shine_room.maps[0])
+            D3DResource_Release((D3DResource *)g_shine_room.maps[0]);
+        memset(&g_shine_room, 0, sizeof g_shine_room);
+        g_shine_room.tried = 1;
+        return 0;
+    }
+    g_shine_room.vertex_bytes = vertices;
+    g_shine_room.table_bytes = tables;
+    return 1;
+}
+
+/* Before the first level takes its own memory. */
+static void shine_reserve(void) {
+    HANDLE f;
+    uint32_t head[3];
+    if (g_shine_room.tried)
+        return;
+    f = CreateFileA("D:\\data\\xbox\\shine.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return;
+    if (read_at(f, 0, head, sizeof head) && head[0] == 0x4853584Fu && head[1] == 1)
+        shine_room(f, head[2]);
+    CloseHandle(f);
+}
+
+/* The level's part of the file, into that room. Called when nothing of the last one is in use (load). */
 static void shine_load(int number) {
     static const uint32_t size[2] = {128, 64};
     HANDLE f = CreateFileA("D:\\data\\xbox\\shine.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
@@ -2228,10 +2284,13 @@ static void shine_load(int number) {
             class_bytes = h[0] * sizeof(ShineClass);
             part_bytes = h[1] * sizeof(ShinePart);
             index_bytes = h[3] * 2;
-            g_shine.tables = (uint8_t *)malloc(class_bytes + part_bytes + index_bytes);
+            if (shine_room(f, head[2]) && h[2] * 24 <= g_shine_room.vertex_bytes
+                && class_bytes + part_bytes + index_bytes <= g_shine_room.table_bytes) {
+                g_shine.tables = g_shine_room.tables;
+                g_shine.vertices = g_shine_room.vertices;
+            }
             g_shine.streams = (D3DVertexBuffer *)calloc(h[1], sizeof(D3DVertexBuffer));
             g_shine.of = (int16_t *)malloc((g_w.h.moby_classes.count + 1) * 2);
-            g_shine.vertices = (uint8_t *)XPhysicalAlloc(h[2] * 24, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
             piece = (uint8_t *)malloc(32768);
             ok = g_shine.tables && g_shine.streams && g_shine.of && g_shine.vertices && piece
                  && read_at(f, entry[1] + h[6], g_shine.tables, class_bytes)
@@ -2247,11 +2306,7 @@ static void shine_load(int number) {
                 D3DLOCKED_RECT r;
                 if (!h[4 + k])
                     continue;
-                if (FAILED(D3DDevice_CreateTexture(size[k], size[k], 1, 0, D3DFMT_A8R8G8B8, 0, &g_shine.maps[k]))) {
-                    g_shine.maps[k] = NULL;
-                    ok = 0;
-                    break;
-                }
+                g_shine.maps[k] = g_shine_room.maps[k];
                 D3DTexture_LockRect(g_shine.maps[k], 0, &r, NULL, 0);
                 for (i = 0; ok && i < bytes; i += 32768) {
                     const uint32_t n = bytes - i < 32768 ? bytes - i : 32768;
