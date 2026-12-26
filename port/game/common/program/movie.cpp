@@ -408,6 +408,7 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
     int tw = 1, th = 1;
     while (tw < w) tw *= 2;
     while (th < h) th *= 2;
+    openrac_xbox_gs_expect_nothing("a movie");
     log::info("movie at sector {}: {} ({}x{}, {:.2f} fps, {})", lsn, path, w, h, fps,
               openrac_xmv_has_sound(movie) ? "with sound" : "no sound");
 
