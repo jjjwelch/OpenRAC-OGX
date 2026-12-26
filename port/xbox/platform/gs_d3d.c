@@ -233,6 +233,19 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
             static int without;
             if (world && world->valid && world->world_at >= 0) {
                 world_copy(&g_snap_world, world, &g_snap_sv, &g_snap_capsv);
+                /* The game's strips are sent by its objects' updates, which have stopped by now (the
+                 * pause menu): the last frame's, or the sea is missing from the picture kept. */
+                if (g_snap_world.strip_count == 0) {
+                    const openrac_gs_world *last = g_next_fresh ? &g_next.world : &g_now.world;
+                    if (last->strip_count && last->level == world->level && last->strip_vertices
+                        && grow((void **)&g_snap_sv, &g_snap_capsv, last->strip_vertex_count, sizeof *g_snap_sv)) {
+                        memcpy(g_snap_sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_snap_sv);
+                        memcpy(g_snap_world.strips, last->strips, last->strip_count * sizeof last->strips[0]);
+                        g_snap_world.strip_count = last->strip_count;
+                        g_snap_world.strip_vertex_count = last->strip_vertex_count;
+                        g_snap_world.strip_vertices = g_snap_sv;
+                    }
+                }
                 InterlockedExchange(&g_snap_due, 1);
                 InterlockedExchange(&g_snap_wanted, 0);
                 without = 0;
