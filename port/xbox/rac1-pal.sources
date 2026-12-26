@@ -200,7 +200,7 @@ game/rac1/host/water_surfaces.c
 game/rac1/host/wide_view.c
 game/rac1/host/world.c
 game/rac1/host/xbox_texts.c
-game/rac1/script_binding.c
+game/common/script_binding_none.c
 media/bit_reader.cpp
 media/idct.cpp
 media/movie.cpp

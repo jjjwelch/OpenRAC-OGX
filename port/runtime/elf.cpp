@@ -11,11 +11,13 @@
 
 #include "openrac/elf.h"
 
+
 #include <algorithm>
 #include <cstring>
 #include <format>
 #include <fstream>
 
+#include "common/log.h"
 #include "openrac/memory.h"
 
 namespace openrac::runtime {
@@ -41,13 +43,25 @@ constexpr std::uint16_t kMachineMips = 8;
 // A segment as load_elf placed it, for openrac_guest_restore_executable. Owns a copy of its bytes.
 struct Loaded {
     gaddr address;                    // Where the segment starts in game memory.
+#if defined(OPENRAC_XBOX)
+    // Not kept on the original Xbox (1.3 MB, for Quit Game alone): read from the file again.
+    std::uint32_t offset;     // Where its bytes are in the file.
+    std::uint32_t file_size;  // How many the file has; the rest are zeros.
+    std::uint32_t size;       // Its size in game memory.
+#else
     std::vector<std::uint8_t> bytes;  // Its bytes as loaded, the zeroed rest included.
+#endif
 };
 
 // The segments of the executable loaded last, replaced by each load_elf and read by
 // openrac_guest_restore_executable. No lock guards it.
 // NOLINTNEXTLINE(cppcoreguidelines-avoid-non-const-global-variables): read by openrac_guest_restore_executable, a C entry point that carries no pointer (11.4)
 std::vector<Loaded> g_loaded;
+#if defined(OPENRAC_XBOX)
+// The file read_file read last, and the one g_loaded's segments are in.
+std::filesystem::path g_read_last;
+std::filesystem::path g_loaded_from;
+#endif
 
 // Where the program headers are, as the file header gives them: the table's offset in the file, the
 // size of one header and their count.
@@ -202,17 +216,27 @@ bool load_elf(const std::vector<std::uint8_t>& file, const ElfImage& image, std:
         // The file's bytes, then zeros for the rest (.bss), then a copy kept for the restore.
         std::memcpy(dst.data(), file.data() + u32(file, at + 4), seg.file_size);
         std::memset(dst.data() + seg.file_size, 0, seg.memory_size - seg.file_size);
+#if defined(OPENRAC_XBOX)
+        placed.push_back(Loaded{seg.address, u32(file, at + 4), seg.file_size, seg.memory_size});
+#else
         placed.push_back(Loaded{seg.address, std::vector<std::uint8_t>(dst.begin(), dst.end())});
+#endif
     }
 
     // Kept only once every segment is in, so a failed load leaves the last good one.
     g_loaded = std::move(placed);
+#if defined(OPENRAC_XBOX)
+    g_loaded_from = g_read_last;
+#endif
 
     return true;
 }
 
 bool read_file(const std::filesystem::path& path, std::vector<std::uint8_t>* out) {
     std::ifstream in(path, std::ios::binary);
+#if defined(OPENRAC_XBOX)
+    g_read_last = path;  // the executable's, when load_elf is given what this read
+#endif
 
     // A file that cannot be opened has nothing to read.
     if (!in) {
@@ -235,6 +259,34 @@ extern "C" uint32_t openrac_guest_restore_executable(gaddr low, gaddr high) {
     using openrac::runtime::Memory;
     std::uint32_t restored = 0;
 
+#if defined(OPENRAC_XBOX)
+    std::ifstream in(openrac::runtime::g_loaded_from, std::ios::binary);
+
+    for (const auto& seg : openrac::runtime::g_loaded) {
+        const gaddr from = std::max(low, seg.address);
+        const gaddr to = std::min(high, seg.address + seg.size);
+
+        if (from >= to) {
+            continue;
+        }
+
+        auto dst = Memory::get().bytes(from, to - from);
+        const std::uint32_t skip = from - seg.address;
+        const std::uint32_t here = skip < seg.file_size ? std::min(seg.file_size - skip, to - from) : 0;
+
+        if (here != 0) {
+            in.seekg(static_cast<std::streamoff>(seg.offset) + skip, std::ios::beg);
+            if (!in.read(reinterpret_cast<char*>(dst.data()), here)) {
+                openrac::log::fatalf("the game's program cannot be read again");
+            }
+        }
+
+        std::memset(dst.data() + here, 0, (to - from) - here);
+        restored += to - from;
+    }
+
+    return restored;
+#else
     // Each loaded segment gives back the part of it inside [low, high).
     for (const auto& seg : openrac::runtime::g_loaded) {
         const gaddr end = seg.address + static_cast<gaddr>(seg.bytes.size());
@@ -253,4 +305,5 @@ extern "C" uint32_t openrac_guest_restore_executable(gaddr low, gaddr high) {
     }
 
     return restored;
+#endif
 }

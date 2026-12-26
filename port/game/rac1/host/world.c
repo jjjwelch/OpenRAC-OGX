@@ -114,7 +114,11 @@ enum {
 /* A placed moby deleted (DeleteMoby): its slot is never used again in the level load. */
 #define STATE_DELETED 0xFDu
 /* The most records a level's file has that the keys follow, and eyes. */
+#if defined(OPENRAC_XBOX)
+#define KEYS_MAX 4096 /* no expanded arena there: some hundreds of objects, and 0.6 MB less */
+#else
 #define KEYS_MAX 32768
+#endif
 #define EYES_MAX 8
 
 static int16_t key_of[KEYS_MAX];  /* by slot: its key, -1 none */

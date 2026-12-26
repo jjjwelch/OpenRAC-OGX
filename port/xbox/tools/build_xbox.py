@@ -46,6 +46,8 @@ COMMON = [
     # Globals are read directly: MinGW's default goes through a pointer to each (.refptr), in case
     # it is another DLL's, and the game's code reads the runtime's all the time.
     "-O2", "-g0", "-fno-auto-import",
+    # Each in a section of its own, for the linker to leave out what nothing uses.
+    "-ffunction-sections", "-fdata-sections",
     # Not -ffreestanding / -fno-builtin (RXDK's recipe has them): with them every small memcpy
     # (the port reads game memory through 4-byte ones), memset and sqrtf is a call into picolibc's
     # byte-at-a-time routines; the compiler's builtins are what the port is written for.
@@ -66,7 +68,9 @@ INCLUDES = [
 CXX = ["-std=c++23", "-nostdinc++", "-fexceptions", "-frtti", "-I", str(SDK / "include/c++/v1"),
        "-fms-compatibility", "-fms-compatibility-version=19.20", "-D_GNU_SOURCE",
        "-D_LIBCPP_ENABLE_CXX17_REMOVED_AUTO_PTR"]
-C = ["-std=gnu11"]
+# No C++ exception passes through the C (common/c_boundary.h stops them where C calls C++): its unwind
+# tables were a megabyte.
+C = ["-std=gnu11", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
 # Per-file extras: the port's main() becomes openrac_main, called by the Xbox entry point.
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Replaced by xbox/game/picture_blend.c, which calls it for what it leaves.
@@ -202,7 +206,7 @@ def main():
             *[str(lib / l) for l in LIBS], str(BUILTINS), str(marks[1]),
             "-target", "i686-pc-windows-gnu", "-march=pentium3", "-nostdlib", "-nostartfiles",
             "-Wl,--image-base=0x10000", "-fuse-ld=lld", "-e", "XapiTitleStartup",
-            "-Wl,--stack,0x100000",
+            "-Wl,--stack,0x100000", "-Wl,--gc-sections",
             # exit on the Xbox spins forever (RXDK's _exit): OpenRAC's calls go to the platform's
             # __wrap_exit, which keeps the reason on screen (xbox/platform/xbox_main.cpp).
             "-Wl,--wrap=exit", "-o", str(exe)]
