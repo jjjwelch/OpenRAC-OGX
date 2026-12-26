@@ -157,14 +157,39 @@ static int empty_slot(const uint8_t *bytes, DWORD size) {
     return level == -1;
 }
 
-/* A save made into an empty slot: its level -1 and the game part's checksum worked out again. Only for a card
- * with a game in every slot, which holds no empty one to copy; a new game empties the slot itself. */
+/* An empty slot as the game writes one: every block there and zero but these few, its level -1. For a card
+ * with a game in every slot, and for a console that has the saves without the game's folder. */
 static void make_empty(uint8_t *save) {
-    const int32_t level = -1;
-    uint32_t sum;
-    memcpy(save + LEVEL_AT, &level, sizeof level);
-    sum = openrac_rac1_save_checksum(save + 16, OPENRAC_RAC1_SAVE_GAME_BYTES - 8);
-    memcpy(save + 12, &sum, sizeof sum);
+    static const struct {
+        int32_t id, value;
+    } set[] = {{0, -1}, {19, 4}, {22, 1}, {25, 1}, {26, 1}, {27, 1}, {28, 1}, {29, 1}, {34, 1}, {35, 0x2CC},
+               {36, 0x400}, {1011, 1}};
+    const uint32_t sizes[2] = {OPENRAC_RAC1_SAVE_GAME_BYTES, OPENRAC_RAC1_SAVE_LEVEL_BYTES};
+    uint32_t at = 8, part, k, i;
+    memset(save, 0, SAVE_BYTES);
+    memcpy(save, sizes, sizeof sizes);
+    for (part = 0; part <= OPENRAC_RAC1_SAVE_LEVELS; ++part) {
+        const openrac_rac1_save_block *b = part ? openrac_rac1_save_level_blocks : openrac_rac1_save_game_blocks;
+        const uint32_t blocks = part ? OPENRAC_RAC1_SAVE_LEVEL_BLOCKS : OPENRAC_RAC1_SAVE_GAME_BLOCKS;
+        const uint32_t bytes = sizes[part != 0], end[2] = {0xFFFFFFFFu, 0};
+        uint32_t head[2], to = at + 8;
+        for (k = 0; k < blocks; ++k) {
+            memcpy(save + to, &b[k], 8);
+            if (!part) {
+                for (i = 0; i < sizeof set / sizeof *set; ++i)
+                    if (set[i].id == b[k].id)
+                        memcpy(save + to + 8, &set[i].value, b[k].size < 4 ? (size_t)b[k].size : 4);
+                if (b[k].id == 12)
+                    memset(save + to + 8, 0xFF, (size_t)b[k].size);
+            }
+            to += 8 + (((uint32_t)b[k].size + 3) & ~3u);
+        }
+        memcpy(save + to, end, sizeof end);
+        head[0] = bytes - 8;
+        head[1] = openrac_rac1_save_checksum(save + at + 8, bytes - 8);
+        memcpy(save + at, head, sizeof head);
+        at += bytes;
+    }
 }
 
 /* Which slot a card's file is, by its name (save0.bin to save4.bin); -1 for any other. */
@@ -499,6 +524,47 @@ static int take_old_card(void) {
     return ok;
 }
 
+/* The game's own folder, whole: the game takes it for no save at all when a file is missing or its size is
+ * wrong, and refuses to load, though the saves are here (copied to another console, say, or T: emptied).
+ * With no saves and no folder it is left to the game, which asks and makes it. What the icon's files
+ * hold matters only to the PlayStation 2's browser. */
+static void keep_folder_whole(int saves) {
+    static const struct {
+        const char *name;
+        DWORD size;
+    } files[] = {{"icon.sys", 964}, {"static.ico", 33112}, {"BESCES-50916RATCHET", 15360},
+                 {"save0.bin", SAVE_BYTES}, {"save1.bin", SAVE_BYTES}, {"save2.bin", SAVE_BYTES},
+                 {"save3.bin", SAVE_BYTES}, {"save4.bin", SAVE_BYTES}};
+    static const char folder[] = GAME_FOLDER "\\BESCES-50916RATCHET";
+    uint8_t *bytes = NULL;
+    int i, made = 0;
+    if (!is_folder(folder)) {
+        if (!saves)
+            return;
+        CreateDirectoryA(folder, NULL);
+    }
+    for (i = 0; i < (int)(sizeof files / sizeof *files); ++i) {
+        char path[80];
+        DWORD size;
+        _snprintf(path, sizeof path, "%s\\%s", folder, files[i].name);
+        if (file_size(path, &size) && size == files[i].size)
+            continue;
+        if (!bytes && (bytes = (uint8_t *)malloc(SAVE_BYTES)) == NULL)
+            return;
+        if (files[i].size == SAVE_BYTES)
+            make_empty(bytes);
+        else
+            memset(bytes, 0, files[i].size);
+        made += place_file(path, bytes, files[i].size);
+    }
+    free(bytes);
+    if (made) {
+        char line[96];
+        _snprintf(line, sizeof line, "openrac-xbox: %d files of the game's save folder made again", made);
+        say(line);
+    }
+}
+
 /* ---- For the card library ---- */
 
 int openrac_xbox_cards_dir(char *out, unsigned size) {
@@ -513,6 +579,7 @@ int openrac_xbox_cards_dir(char *out, unsigned size) {
         out[size - 1] = 0;
         for (i = 0; i < SLOTS; ++i)
             n += g_slots[i].dir[0] != 0;
+        keep_folder_whole(n);
         _snprintf(line, sizeof line, "openrac-xbox: %d saves in U:, each a save game of its own%s", n,
                   openrac_xbox_save_images[0] ? "" : " (no pictures of their own)");
         say(line);

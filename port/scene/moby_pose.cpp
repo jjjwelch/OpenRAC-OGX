@@ -6,6 +6,9 @@
 // frames, and handing them to assets/geometry's evaluator.
 
 #include "scene/moby_pose.h"
+#if defined(OPENRAC_XBOX)
+#include "scene/moby_pose_quick.h"
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -943,6 +946,21 @@ bool pose_finite(const std::vector<rac1::JointMatrix>& pose) {
 std::vector<rac1::JointMatrix> evaluate_moby(
     std::span<const std::uint8_t> ram, std::uint32_t moby, bool bind, const AnimKeys* keys
 ) {
+#if defined(OPENRAC_XBOX)
+    // The usual moby, straight from memory: the same to a hundred-thousandth, some 25 times sooner.
+    if (keys == nullptr && g_pose_setup.anim_fields == 0x50 && g_pose_setup.extra_mods.empty()) {
+        static float joints[kMaxJoints * 16];
+        const int n = quick_moby_pose(ram.data(), ram.size(), moby, bind, joints, static_cast<int>(kMaxJoints));
+
+        if (n > 0) {
+            std::vector<rac1::JointMatrix> out(static_cast<std::size_t>(n));
+
+            static_assert(sizeof(rac1::JointMatrix) == 64);
+            std::memcpy(out.data(), joints, static_cast<std::size_t>(n) * sizeof(rac1::JointMatrix));
+            return out;
+        }
+    }
+#endif
     const auto cls = at<std::uint32_t>(ram, moby + 0x24);
 
     // A moby whose class header cannot be read is drawn as stored.

@@ -32,6 +32,7 @@
 #include "openrac/xbox_gs.h"
 #if defined(OPENRAC_XBOX)
 #include "scene/moby_pose.h"
+#include "scene/moby_pose_quick.h"
 #endif
 #else
 #include <cstdio>
@@ -82,12 +83,16 @@ extern "C" int rac1_in_flight(void);  // game/rac1/host/boot.c
 openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
 
-// The joint palettes of the frame's mobys. Working one out costs a few hundred microseconds of the
-// game's thread at 733 MHz, so a few are done each frame and every moby keeps its last until its
-// turn comes: the hero always, then those with none yet, then the oldest, the near ones sooner. One
-// with none yet is not drawn: its class's own pose (arms out, facing as it was modelled) is never
-// what the game shows (up to boot110 all but the nearest four stood in it).
+// The joint palettes of the frame's mobys: every one's, each frame (scene/moby_pose_quick.h, a few
+// microseconds each). What that does not know (Ratchet's arm with a weapon) goes through the full
+// evaluator, a few hundred microseconds of the game's thread, so only a few of those are done each
+// frame and the others keep their last until their turn comes: the hero always, then those with none
+// yet, then the oldest, the near ones sooner. Up to boot130 all of them did, and with fifty in view on
+// Kerwan each moved two or three times a second. One with none yet is not drawn: its class's own pose
+// (arms out, facing as it was modelled) is never what the game shows (up to boot110 all but the
+// nearest four stood in it).
 constexpr int kPosed = 5;
+#define OPENRAC_GS_POSE_JOINTS 112
 
 struct Pose {
     int class_id = -1;
@@ -135,9 +140,31 @@ void pose_mobys(
     }
     std::sort(picks, picks + n, [](const Pick& a, const Pick& b) { return a.order < b.order; });
     const std::span<const std::uint8_t> span(ram, ram_size);
-    for (std::uint32_t k = 0; k < n && (all || k < static_cast<std::uint32_t>(kPosed)); ++k) {
+    int slow = 0;
+    for (std::uint32_t k = 0; k < n; ++k) {
         const std::uint32_t i = picks[k].index;
         Pose& p = *poses[i];
+        static float quick[OPENRAC_GS_POSE_JOINTS * 16];
+        const int made = openrac::scene::quick_moby_pose(ram, ram_size, mobys[i].address, true, quick, OPENRAC_GS_POSE_JOINTS);
+        if (made > 0) {
+            p.made = now;
+            p.joints.resize(static_cast<std::size_t>(made) * 12);
+            for (int j = 0; j < made; ++j) {
+                const float* from = quick + 16 * j;
+                float* to = p.joints.data() + 12 * j;
+                for (int r = 0; r < 4; ++r) {
+                    const float unit = r == 3 ? 1.0f / 1024.0f : 1.0f;  // as below
+                    to[3 * r] = from[4 * r] * unit;
+                    to[3 * r + 1] = from[4 * r + 1] * unit;
+                    to[3 * r + 2] = from[4 * r + 2] * unit;
+                }
+            }
+            continue;
+        }
+        if (!all && slow == kPosed) {
+            continue;
+        }
+        ++slow;
         const auto palette = openrac::scene::moby_palette(span, mobys[i].address);
         p.made = now;
         p.joints.clear();

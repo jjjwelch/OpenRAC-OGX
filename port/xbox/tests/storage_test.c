@@ -269,6 +269,8 @@ static void old_card(int used) {
     CHECK(XCreateSaveGame("U:\\", name, OPEN_ALWAYS, 0, p, sizeof p) == 0 && !strcmp(p, CARD "\\"));
     CreateDirectoryA(CARD "\\" FOLDER, 0);
     write_file(CARD "\\" FOLDER "\\icon.sys", g_empty, 964);
+    write_file(CARD "\\" FOLDER "\\static.ico", g_empty, 33112);
+    write_file(CARD "\\" FOLDER "\\" FOLDER, g_empty, 15360);
     for (i = 0; i < 5; ++i) {
         sprintf(p, CARD "\\" FOLDER "\\save%d.bin", i);
         write_file(p, used >> i & 1 ? g_saves[i] : g_empty, SAVE_BYTES);
@@ -281,6 +283,7 @@ static void check_moved(int used) {
     int i;
     DWORD n;
     CHECK(!is_folder(CARD));
+    CHECK(same_file(GAME_FOLDER "\\" FOLDER "\\" FOLDER, g_empty, 15360));
     CHECK(same_file(GAME_FOLDER "\\" FOLDER "\\icon.sys", g_empty, 964));
     for (i = 0; i < 5; ++i) {
         const char *s = openrac_xbox_save_path(i);
@@ -400,7 +403,25 @@ int main(void) {
     CHECK(same_file(openrac_xbox_save_path(1), g_saves[1], SAVE_BYTES));
     CHECK(same_file("T:\\memcard_before2\\" FOLDER "\\save0.bin", g_saves[0], SAVE_BYTES));
 
+    /* The saves without the game's folder (another console): the folder whole again, the saves as they were. */
     char cmd[100];
+    snprintf(cmd, sizeof cmd, "rm -rf %s/T/memcard", g_root);
+    CHECK(system(cmd) == 0);
+    start();
+    for (i = 0; i < 5; ++i) {
+        char p[100];
+        DWORD n;
+        sprintf(p, GAME_FOLDER "\\" FOLDER "\\save%d.bin", i);
+        uint8_t *b = read_file(p, &n);
+        CHECK(b && empty_slot(b, n));
+        free(b);
+    }
+    CHECK(same_file(openrac_xbox_save_path(1), g_saves[1], SAVE_BYTES));
+    /* And none made for a console with no saves: the game asks. */
+    fresh_disk();
+    start();
+    CHECK(!is_folder(GAME_FOLDER "\\" FOLDER));
+
     snprintf(cmd, sizeof cmd, "rm -rf %s", g_root);
     CHECK(system(cmd) == 0);
     printf(g_failed ? "FAILED: %d\n" : "all passed\n", g_failed);
