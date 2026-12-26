@@ -554,6 +554,8 @@ void openrac_xbox_save_emptied(int slot) {
         g_slots[slot].emptied = 1;
 }
 
+void openrac_xbox_sfx_mark(void); /* xbox_audio.h */
+
 int openrac_xbox_save_put(int slot, const void *bytes, unsigned size) {
     char line[120];
     LARGE_INTEGER a, b, freq;
@@ -569,5 +571,6 @@ int openrac_xbox_save_put(int slot, const void *bytes, unsigned size) {
     _snprintf(line, sizeof line, "save %d %s in %.1f ms", slot + 1, ok ? "written" : "could not be written",
               (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)freq.QuadPart);
     say(line);
+    openrac_xbox_sfx_mark();
     return ok;
 }

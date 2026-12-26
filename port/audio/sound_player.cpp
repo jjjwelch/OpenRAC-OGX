@@ -597,8 +597,9 @@ void SoundPlayer::continue_groups(std::uint32_t mask) {
 
 void SoundPlayer::render(std::span<float> interleaved) {
 #if defined(OPENRAC_XBOX)
-    // The Xbox's voices are its sound chip's, moved on by advance_hardware: nothing to mix.
+    // The Xbox's voices are its sound chip's, moved on by advance_hardware: only their reverb is mixed.
     std::fill(interleaved.begin(), interleaved.end(), 0.0f);
+    m_mixer.render_wet(interleaved);
     return;
 #endif
     // One iteration per stereo frame; a trailing odd sample is left alone.

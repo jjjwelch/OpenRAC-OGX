@@ -141,6 +141,29 @@ static void encode_block(const int16_t *s, uint8_t *o, int *pred, int *index) {
     }
 }
 
+/* The block's 64 samples again (openrac_xbox_sfx_encode's): for the reverb, which the processor mixes. */
+void openrac_xbox_sfx_decode(const uint8_t *in, int16_t *out) {
+    int pred = (int16_t)(in[0] | (in[1] << 8)), index = in[2] > 88 ? 88 : in[2], k;
+    out[0] = (int16_t)pred;
+    for (k = 1; k < 64; ++k) {
+        const int nib = (in[4 + ((k - 1) >> 1)] >> (((k - 1) & 1) * 4)) & 15, step = steps[index];
+        int delta = step >> 3;
+        if (nib & 4)
+            delta += step;
+        if (nib & 2)
+            delta += step >> 1;
+        if (nib & 1)
+            delta += step >> 2;
+        pred += (nib & 8) ? -delta : delta;
+        if (pred > 32767) pred = 32767;
+        if (pred < -32768) pred = -32768;
+        index += index_step[nib];
+        if (index < 0) index = 0;
+        if (index > 88) index = 88;
+        out[k] = (int16_t)pred;
+    }
+}
+
 int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_start, int looped, void **data,
                             uint32_t *bytes, uint32_t *loop_start_bytes, uint32_t *loop_bytes) {
     uint32_t pad = 0, loop_len = 0, repeats = 1, total, blocks, b, i;
@@ -209,6 +232,70 @@ typedef struct {
 } Slot;
 
 static Slot g_slots[SLOTS];
+
+/* The last starts and ends of the voices, for the log: what was heard about a moment of the game's
+ * (openrac_xbox_sfx_mark), told a few seconds after it, when nothing else is waiting for the log. */
+#define EVENTS 512
+typedef struct {
+    DWORD at;       /* GetTickCount */
+    uint32_t bytes; /* the sample's size, which tells one from another */
+    float speed, gain;
+    uint8_t slot, kind; /* 0 ended, 1 played once, 2 looped */
+} Event;
+static Event g_events[EVENTS];
+static volatile LONG g_event_next;
+static volatile DWORD g_mark;
+#define MARK_BEFORE 4000
+#define MARK_AFTER 4000
+
+static void note(int slot, int kind, uint32_t bytes, float speed, float gain) {
+    Event *e = &g_events[(InterlockedIncrement(&g_event_next) - 1) % EVENTS];
+    e->at = GetTickCount();
+    e->slot = (uint8_t)slot;
+    e->kind = (uint8_t)kind;
+    e->bytes = bytes;
+    e->speed = speed;
+    e->gain = gain;
+}
+
+void openrac_xbox_sfx_mark(void) {
+    if (!g_mark)
+        g_mark = GetTickCount() | 1;
+}
+
+/* On the watchdog's thread: a marked moment's events as lines through `out`, once it is over. Each
+ * sound with a time in seconds from the mark, then ~ for a loop, its size and its speed; / and a voice's
+ * number for its end. The loops begun before and still going are told by how long they have been. */
+void openrac_xbox_sfx_told(void (*out)(const char *)) {
+    char line[240];
+    int n = 0, k;
+    LONG i, end = g_event_next;
+    const DWORD mark = g_mark;
+    if (!mark || GetTickCount() - mark < MARK_AFTER)
+        return;
+    for (i = end > EVENTS ? end - EVENTS : 0; i < end; ++i) {
+        const Event *e = &g_events[i % EVENTS];
+        const int t = (int)(e->at - mark);
+        if (t < -MARK_BEFORE || t > MARK_AFTER)
+            continue;
+        if (!n)
+            n = _snprintf(line, sizeof line, "sounds about the save:");
+        k = e->kind ? _snprintf(line + n, sizeof line - n, " %+.2f v%d%s%luB x%.2f g%.2f;", t / 1000.0, e->slot,
+                                e->kind == 2 ? "~" : " ", (unsigned long)e->bytes, e->speed, e->gain)
+                    : _snprintf(line + n, sizeof line - n, " %+.2f /v%d;", t / 1000.0, e->slot);
+        n = k < 0 ? (int)sizeof line : n + k;
+        if (n > (int)sizeof line - 48) {
+            line[sizeof line - 1] = 0;
+            out(line);
+            n = 0;
+        }
+    }
+    if (n) {
+        line[sizeof line - 1] = 0;
+        out(line);
+    }
+    g_mark = 0;
+}
 static XBOXADPCMWAVEFORMAT g_wfx;
 
 static LONG to_db(float gain) {
@@ -314,6 +401,7 @@ void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t 
     IDirectSoundBuffer_SetCurrentPosition(s->buf, 0);
     IDirectSoundBuffer_Play(s->buf, 0, 0, looped ? DSBPLAY_LOOPING : 0);
     s->playing = 1;
+    note(slot, looped ? 2 : 1, bytes, speed, left > right ? left : right);
 }
 
 void openrac_xbox_sfx_set(int slot, float speed, float left, float right) {
@@ -345,6 +433,7 @@ void openrac_xbox_sfx_stop(int slot) {
     if (s->other)
         IDirectSoundBuffer_SetBufferData(s->other, NULL, 0);
     s->playing = 0;
+    note(slot, 0, 0, 0.0f, 0.0f);
 }
 
 int openrac_xbox_sfx_playing(int slot) {

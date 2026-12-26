@@ -26,6 +26,8 @@ void openrac_xbox_music_end(void);
 int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_start, int looped, void **data,
                             uint32_t *bytes, uint32_t *loop_start_bytes, uint32_t *loop_bytes);
 void openrac_xbox_sfx_free(void *data);
+/* One 36-byte block of it back to its 64 samples. */
+void openrac_xbox_sfx_decode(const uint8_t *in, int16_t *out);
 /* Voice `slot` (one per mixer voice): start a sample, change its speed (1 = 48 kHz) and left/right
  * gain, stop it; _commit hands the changes to the chip. */
 void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t loop_start_bytes, uint32_t loop_bytes,
@@ -37,6 +39,9 @@ int openrac_xbox_sfx_playing(int slot);
 void openrac_xbox_sfx_commit(void);
 /* Every voice playing paused where it is (1), or let go on (0). */
 void openrac_xbox_sfx_hold(int held);
+/* Marks this moment (a save of the game's) for the log: the sounds a few seconds about it are told. */
+void openrac_xbox_sfx_mark(void);
+void openrac_xbox_sfx_told(void (*out)(const char *line));
 #ifdef __cplusplus
 }
 #endif

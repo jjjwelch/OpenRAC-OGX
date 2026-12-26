@@ -199,6 +199,7 @@ DWORD XDeleteSaveGame(const char *root, const WCHAR *name) {
 
 void openrac_xbox_console_line(const char *t, size_t n) { (void)t; }
 void openrac_xbox_log_info(const char *t) { (void)t; }
+void openrac_xbox_sfx_mark(void) {}
 const unsigned openrac_xbox_save_image_bytes = 4096;
 static const unsigned char image[4096] = {1, 2, 3};
 const unsigned char *const openrac_xbox_save_images[5] = {image, image, image, image, image};

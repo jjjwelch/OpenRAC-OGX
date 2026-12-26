@@ -296,6 +296,94 @@ void Voice::sync_hardware(int slot) {
     }
 }
 
+void Voice::send_wet(std::span<std::array<float, 2>> send, bool fresh) {
+    if (!active() || !m_sample || m_sample->xbox == nullptr || m_speed <= 0.0f) {
+        return;
+    }
+    const PcmSample& s = *m_sample;
+    const float level = m_envelope.level();
+    const std::array<float, 2> to{
+        std::isfinite(m_gain[0]) ? m_gain[0] * level : 0.0f, std::isfinite(m_gain[1]) ? m_gain[1] * level : 0.0f
+    };
+
+    // Another key on since the last time: from the sample's start, or, when the reverb comes on in
+    // the middle of it, from where the books are (the chip's copy begins with up to a block of
+    // silence, which puts its loop on a block: sfx_xbox.c).
+    if (fresh || m_wet_generation != m_generation) {
+        const std::size_t silence = s.looped ? (64 - s.loop_start % 64) % 64 : 0;
+        m_wet_position = fresh ? static_cast<double>(silence) + m_position : 0.0;
+        m_wet_generation = m_generation;
+        m_wet_block = ~0u;
+        m_wet_gain = to;
+    }
+
+    const double end = static_cast<double>(s.xbox_bytes / 36 * 64);
+    const double loop = static_cast<double>(s.xbox_loop_bytes / 36 * 64);
+    const double step = 2.0 * static_cast<double>(m_speed);
+    const float each = 1.0f / static_cast<float>(send.size());
+    const std::array<float, 2> by{(to[0] - m_wet_gain[0]) * each, (to[1] - m_wet_gain[1]) * each};
+    std::array<float, 2> gain = m_wet_gain;
+
+    m_wet_gain = to;
+    // Too quiet to be heard in a tail: only the place moves on.
+    if (std::max({gain[0], gain[1], to[0], to[1]}) < 0.0005f) {
+        m_wet_position += step * static_cast<double>(send.size());
+        if (m_wet_position >= end && s.looped && loop > 0.0) {
+            m_wet_position = end - loop + std::fmod(m_wet_position - end, loop);
+        }
+        return;
+    }
+    for (std::array<float, 2>& out : send) {
+        if (m_wet_position >= end) {
+            if (!s.looped || loop <= 0.0) {
+                break;
+            }
+            m_wet_position = end - loop + std::fmod(m_wet_position - end, loop);
+        }
+        const auto at = static_cast<std::uint32_t>(m_wet_position);
+        const std::uint32_t block = at / 64;
+
+        if (block != m_wet_block) {
+            openrac_xbox_sfx_decode(static_cast<const std::uint8_t*>(s.xbox) + block * 36, m_wet_samples.data());
+            m_wet_block = block;
+        }
+        // Between two of the block's samples; at its last, that one (the send is dull anyway).
+        const std::uint32_t k = at % 64;
+        const float t = static_cast<float>(m_wet_position - static_cast<double>(at));
+        const float a = m_wet_samples[k];
+        const float v = (a + (static_cast<float>(m_wet_samples[k < 63 ? k + 1 : k]) - a) * t) * (1.0f / 32768.0f);
+
+        out[0] += v * gain[0];
+        out[1] += v * gain[1];
+        gain[0] += by[0];
+        gain[1] += by[1];
+        m_wet_position += step;
+    }
+}
+
+void Mixer::render_wet(std::span<float> interleaved) {
+    if (!m_reverb.active()) {
+        m_wet_on = false;
+        return;
+    }
+    m_wet_send.assign(interleaved.size() / 4, {0.0f, 0.0f});
+    for (Voice& v : m_voices) {
+        if (v.reverb()) {
+            v.send_wet(m_wet_send, !m_wet_on);
+        }
+    }
+    m_wet_on = true;
+    // One step of the reverb for two frames.
+    for (std::size_t i = 0; i < m_wet_send.size(); ++i) {
+        const auto wet = m_reverb.run(m_wet_send[i]);
+
+        interleaved[i * 4] += wet[0];
+        interleaved[i * 4 + 1] += wet[1];
+        interleaved[i * 4 + 2] += wet[0];
+        interleaved[i * 4 + 3] += wet[1];
+    }
+}
+
 void Mixer::advance(std::size_t frames) {
     for (Voice& v : m_voices) {
         v.advance(frames);

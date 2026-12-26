@@ -163,6 +163,9 @@ public:
     // mixed, then the hardware voice `slot` set from them.
     void advance(std::size_t frames);
     void sync_hardware(int slot);
+    // Adds the voice's next `send.size()` steps of two output frames each to the reverb's send
+    // (left, right), read from the chip's own copy of the sample; `fresh`: the reverb was off till now.
+    void send_wet(std::span<std::array<float, 2>> send, bool fresh);
 #endif
 
     // Returns the voice's envelope.
@@ -191,6 +194,13 @@ private:
     PcmData m_hw_sample;                // The sample it plays: kept until the chip lets it go.
     bool m_hw_on = false;               // True while the hardware voice plays.
     bool m_hw_runs_out = false;         // The books reached the sample's end: the chip plays it out.
+    // The reverb's own reading of the sample (send_wet): the key on it reads, its place in the
+    // chip's copy, the block decoded last and the gains it last had.
+    std::uint32_t m_wet_generation = 0;
+    double m_wet_position = 0.0;
+    std::uint32_t m_wet_block = ~0u;
+    std::array<std::int16_t, 64> m_wet_samples{};
+    std::array<float, 2> m_wet_gain{};
 #endif
 };
 
@@ -221,9 +231,15 @@ public:
     // The Xbox: every voice's books moved on `frames` frames; then the hardware voices set.
     void advance(std::size_t frames);
     void sync_hardware();
+    // The reverb alone, added to `interleaved` (stereo frames): the chip plays the voices dry.
+    void render_wet(std::span<float> interleaved);
 #endif
 
 private:
+#if defined(OPENRAC_XBOX)
+    bool m_wet_on = false;  // The reverb ran in the last render_wet.
+    std::vector<std::array<float, 2>> m_wet_send;
+#endif
     std::vector<Voice> m_voices;  // The voices, a fixed count.
     ReverbEffect m_reverb;        // The reverb the sends go through.
 };

@@ -15,15 +15,24 @@ namespace openrac::audio {
 
 namespace {
 
+#if defined(OPENRAC_XBOX)
+// The Xbox runs it at the hardware's own rate: half the lines' memory and half the work
+// (Mixer::render_wet, one step for two frames of output).
+constexpr int kStepFrames = 2;
+constexpr float kRate = 24000.0f;
+constexpr float kInputPole = 0.0f;
+#else
+constexpr int kStepFrames = 1;
 constexpr float kRate = 48000.0f;
 // The input band limit (the hardware's reverb runs at 24 kHz): a one-pole
 // low-pass at about 11 kHz.
 constexpr float kInputPole = 0.237f;
+#endif
 // The wet scale of the comb sum: four comb taps at about 0.6 over a loop
 // gain of 0.5..0.8 give roughly the send's level back.
 constexpr float kCombOut = 0.5f;
 // Stereo decorrelation: the right channel's lines are this much longer.
-constexpr std::size_t kSpread = 23;
+constexpr std::size_t kSpread = 23 / kStepFrames;
 // The four combs per channel: the same-side loop, the cross-side loop and
 // two in between (mutually detuned): (which loop, scale).
 constexpr std::pair<int, float> kCombs[4] = {{0, 1.0f}, {1, 1.0f}, {0, 0.781f}, {1, 0.853f}};
@@ -143,7 +152,11 @@ std::optional<ReverbPreset> reverb_preset(ReverbMode mode) {
                 std::array<float, 2> ap_gain) {
         // The loop filter y += (x - y) * iir at 24 kHz; the same cut-off at
         // 48 kHz has the square-rooted pole.
+#if defined(OPENRAC_XBOX)
+        return ReverbPreset{{same, cross}, rt60, 1.0f - iir, ap_ms, ap_gain};
+#else
         return ReverbPreset{{same, cross}, rt60, std::sqrt(1.0f - iir), ap_ms, ap_gain};
+#endif
     };
 
     // Each reverb mode is a set of loop lengths and all-pass settings; echo and delay have no
@@ -173,7 +186,7 @@ std::optional<ReverbPreset> reverb_preset(ReverbMode mode) {
 }
 
 std::size_t echo_delay_samples(std::uint8_t delay) {
-    return (static_cast<std::size_t>(std::min<std::uint8_t>(delay, 127)) + 1) * 256;
+    return (static_cast<std::size_t>(std::min<std::uint8_t>(delay, 127)) + 1) * 256 / kStepFrames;
 }
 
 std::unique_ptr<ReverbEffect::Network> ReverbEffect::build_network(
@@ -264,7 +277,7 @@ void ReverbEffect::set(ReverbMode mode, int depth, std::uint8_t delay, std::uint
 
 void ReverbEffect::glide(int depth, int delta) {
     m_target = static_cast<float>(std::clamp(depth, 0, 0x7fff));
-    const auto n = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::max(delta, 0)) * 200, 1);
+    const auto n = std::max<std::uint32_t>(static_cast<std::uint32_t>(std::max(delta, 0)) * 200 / kStepFrames, 1);
 
     m_step = (m_target - m_depth) / static_cast<float>(n);
     m_glide_left = n;

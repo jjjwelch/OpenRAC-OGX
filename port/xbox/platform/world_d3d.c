@@ -248,59 +248,81 @@ static const char kShader[] =
     "add r11.xyz, c87, -r7\n" \
     "mad oD0.xyz, r10.x, r11, r7\n" \
     "mov oD0.w, c86.w\n"
+/* A posed vertex: its place out, its normal in the model's space in r9. */
+#define VSH_POSED \
+    "mad r6, v1.zyxw, c84.x, c84.y\n" \
+    "sge r9, r6, c84.z\n" \
+    "mad r6, r9, c84.w, r6\n" \
+    "add r4.xyz, v3, -c-39.w\n" \
+    "mov a0.x, r6.x\n" \
+    "dp4 r7.x, v0, c[a0.x+0]\n" \
+    "dp4 r7.y, v0, c[a0.x+1]\n" \
+    "dp4 r7.z, v0, c[a0.x+2]\n" \
+    "dp3 r10.x, r4, c[a0.x+0]\n" \
+    "dp3 r10.y, r4, c[a0.x+1]\n" \
+    "dp3 r10.z, r4, c[a0.x+2]\n" \
+    "mul r8.xyz, r7.xyz, v2.z\n" \
+    "mul r9.xyz, r10.xyz, v2.z\n" \
+    "mov a0.x, r6.y\n" \
+    "dp4 r7.x, v0, c[a0.x+0]\n" \
+    "dp4 r7.y, v0, c[a0.x+1]\n" \
+    "dp4 r7.z, v0, c[a0.x+2]\n" \
+    "dp3 r10.x, r4, c[a0.x+0]\n" \
+    "dp3 r10.y, r4, c[a0.x+1]\n" \
+    "dp3 r10.z, r4, c[a0.x+2]\n" \
+    "mad r8.xyz, r7.xyz, v2.y, r8.xyz\n" \
+    "mad r9.xyz, r10.xyz, v2.y, r9.xyz\n" \
+    "mov a0.x, r6.z\n" \
+    "dp4 r7.x, v0, c[a0.x+0]\n" \
+    "dp4 r7.y, v0, c[a0.x+1]\n" \
+    "dp4 r7.z, v0, c[a0.x+2]\n" \
+    "dp3 r10.x, r4, c[a0.x+0]\n" \
+    "dp3 r10.y, r4, c[a0.x+1]\n" \
+    "dp3 r10.z, r4, c[a0.x+2]\n" \
+    "mad r8.xyz, r7.xyz, v2.x, r8.xyz\n" \
+    "mad r9.xyz, r10.xyz, v2.x, r9.xyz\n" \
+    "mov r8.w, c94.x\n" \
+    "dp4 r1.x, r8, c90\n" \
+    "dp4 r1.y, r8, c91\n" \
+    "dp4 r1.z, r8, c92\n" \
+    "dp4 r1.w, r8, c93\n" \
+    "mul r3.x, r1.z, c95.z\n" \
+    "mad r3.x, r1.w, c95.w, r3.x\n" \
+    "max r5.xy, r1.xy, -r1.xy\n" \
+    "mul r5.xy, r5.xy, c95.y\n" \
+    "max r5.x, r5.x, r5.y\n" \
+    "max r5.x, r5.x, c94.y\n" \
+    "slt r2.x, r1.w, r5.x\n" \
+    "mad r2.y, r1.w, c94.w, -r3.x\n" \
+    "mad oPos.z, r2.x, r2.y, r3.x\n" \
+    "mov oPos.xyw, r1\n" \
+    "mad r4.x, r1.w, c85.x, c85.y\n" \
+    "max r4.x, r4.x, c85.z\n" \
+    "min oFog.x, r4.x, c85.w\n"
 static const char kShaderSkin[] =
     "xvs.1.1\n"
-    "mad r6, v1.zyxw, c84.x, c84.y\n"
-    "sge r9, r6, c84.z\n"
-    "mad r6, r9, c84.w, r6\n"
-    "add r4.xyz, v3, -c-39.w\n"
-    "mov a0.x, r6.x\n"
-    "dp4 r7.x, v0, c[a0.x+0]\n"
-    "dp4 r7.y, v0, c[a0.x+1]\n"
-    "dp4 r7.z, v0, c[a0.x+2]\n"
-    "dp3 r10.x, r4, c[a0.x+0]\n"
-    "dp3 r10.y, r4, c[a0.x+1]\n"
-    "dp3 r10.z, r4, c[a0.x+2]\n"
-    "mul r8.xyz, r7.xyz, v2.z\n"
-    "mul r9.xyz, r10.xyz, v2.z\n"
-    "mov a0.x, r6.y\n"
-    "dp4 r7.x, v0, c[a0.x+0]\n"
-    "dp4 r7.y, v0, c[a0.x+1]\n"
-    "dp4 r7.z, v0, c[a0.x+2]\n"
-    "dp3 r10.x, r4, c[a0.x+0]\n"
-    "dp3 r10.y, r4, c[a0.x+1]\n"
-    "dp3 r10.z, r4, c[a0.x+2]\n"
-    "mad r8.xyz, r7.xyz, v2.y, r8.xyz\n"
-    "mad r9.xyz, r10.xyz, v2.y, r9.xyz\n"
-    "mov a0.x, r6.z\n"
-    "dp4 r7.x, v0, c[a0.x+0]\n"
-    "dp4 r7.y, v0, c[a0.x+1]\n"
-    "dp4 r7.z, v0, c[a0.x+2]\n"
-    "dp3 r10.x, r4, c[a0.x+0]\n"
-    "dp3 r10.y, r4, c[a0.x+1]\n"
-    "dp3 r10.z, r4, c[a0.x+2]\n"
-    "mad r8.xyz, r7.xyz, v2.x, r8.xyz\n"
-    "mad r9.xyz, r10.xyz, v2.x, r9.xyz\n"
-    "mov r8.w, c94.x\n"
-    "dp4 r1.x, r8, c90\n"
-    "dp4 r1.y, r8, c91\n"
-    "dp4 r1.z, r8, c92\n"
-    "dp4 r1.w, r8, c93\n"
-    "mul r3.x, r1.z, c95.z\n"
-    "mad r3.x, r1.w, c95.w, r3.x\n"
-    "max r5.xy, r1.xy, -r1.xy\n"
-    "mul r5.xy, r5.xy, c95.y\n"
-    "max r5.x, r5.x, r5.y\n"
-    "max r5.x, r5.x, c94.y\n"
-    "slt r2.x, r1.w, r5.x\n"
-    "mad r2.y, r1.w, c94.w, -r3.x\n"
-    "mad oPos.z, r2.x, r2.y, r3.x\n"
-    "mov oPos.xyw, r1\n"
-    "mad r4.x, r1.w, c85.x, c85.y\n"
-    "max r4.x, r4.x, c85.z\n"
-    "min oFog.x, r4.x, c85.w\n"
+    VSH_POSED
     VSH_LIGHT
     "mov oT0, v9\n";
+/* A moby's shine (draw_shine): posed as above, the normal as the camera sees it for the coordinates
+ * (c-45 and c-44, half the camera's right and up in the model's space, and the half), one colour, c86. */
+static const char kShaderShine[] =
+    "xvs.1.1\n"
+    VSH_POSED
+    "dp3 r4.w, r9, r9\n"
+    "rsq r4.w, r4.w\n"
+    "mul r9.xyz, r9, r4.w\n"
+    "mov r9.w, c94.x\n"
+    "mov r10, r9.w\n"
+    "dp4 r10.x, r9, c-45\n"
+    "dp4 r10.y, r9, c-44\n"
+    "mov oD0, c86\n"
+    "mov oT0, r10\n";
+static DWORD g_shader_shine;
+static const DWORD kDeclShine[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+    D3DVSD_REG(1, D3DVSDT_D3DCOLOR), D3DVSD_REG(2, D3DVSDT_D3DCOLOR),
+    D3DVSD_END()};
 /* A moby in its bind pose: kShader, lit. */
 static const char kShaderMoby[] =
     "xvs.1.1\n"
@@ -348,6 +370,8 @@ static void log_line(const char *fmt, int a, int b, int c) {
 }
 
 static void near_forget(void);
+static void shine_unload(void);
+static void shine_load(int number);
 static void unload(void) {
     uint32_t i;
     near_forget();
@@ -370,6 +394,7 @@ static void unload(void) {
         D3DDevice_SetIndices(NULL, 0);
     }
     PHASE("world: letting a level go, freeing");
+    shine_unload();
     if (g_w.textures) {
         for (i = 0; i < g_w.h.textures.count; ++i)
             if (g_w.textures[i])
@@ -1588,6 +1613,7 @@ static int load(int number) {
         InterlockedExchange(&g_skinned_level, number);
         InterlockedExchange(&g_skinned_count, k);
     }
+    shine_load(number);
     PHASE("world: recording the level's command buffers");
     build_cells();
     PHASE("world: level ready");
@@ -2139,6 +2165,220 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
     return 1;
 }
 
+/* ---- The mobys' shine ----
+ *
+ * The game draws a moby's metal and glass a second time over itself, with the level's chrome or
+ * glass picture as a sphere map: the vendor's ball, Clank, the ships, the weapons' steel. The
+ * meshes and the pictures of every level are in D:\\data\\xbox\\shine.bin (xbox/tools/make_shine.py);
+ * without the file nothing shines. Full to 8 units from the camera, gone at 24 (MobyProc's gate). */
+typedef struct {
+    int32_t class_id;
+    uint32_t first_part, parts;
+} ShineClass;
+typedef struct {
+    uint32_t glass, first_vertex, vertices, first_index, indices, joints;
+    uint8_t list[60];
+} ShinePart;
+static struct {
+    uint8_t *tables; /* the classes, the parts and the indices */
+    const ShineClass *classes;
+    const ShinePart *parts;
+    const uint16_t *indices;
+    uint8_t *vertices; /* 24 bytes each, where the chip reads them */
+    D3DVertexBuffer *streams; /* per part */
+    D3DTexture *maps[2];      /* chrome, glass */
+    uint32_t class_count;
+    int16_t *of; /* per class of the level's: its place in `classes`, or -1 */
+} g_shine;
+volatile int g_shine_on = 1; /* 0 from a debugger: none */
+#define SHINE_REACH 24.0f
+
+static void shine_unload(void) {
+    int i;
+    for (i = 0; i < 2; ++i)
+        if (g_shine.maps[i])
+            D3DResource_Release((D3DResource *)g_shine.maps[i]);
+    if (g_shine.vertices)
+        XPhysicalFree(g_shine.vertices);
+    free(g_shine.tables);
+    free(g_shine.streams);
+    free(g_shine.of);
+    memset(&g_shine, 0, sizeof g_shine);
+}
+
+/* The level's part of the file. Called when nothing of the last one is in use (load). */
+static void shine_load(int number) {
+    static const uint32_t size[2] = {128, 64};
+    HANDLE f = CreateFileA("D:\\data\\xbox\\shine.bin", GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    uint32_t head[3], entry[3] = {0, 0, 0}, h[10], i, k, class_bytes, part_bytes, index_bytes, used = 0;
+    uint8_t *piece = NULL;
+    int ok = 0;
+    if (f == INVALID_HANDLE_VALUE) {
+        static int told;
+        if (!told)
+            log_line("world: no D:\\data\\xbox\\shine.bin: metal and glass drawn without their shine", 0, 0, 0);
+        told = 1;
+        return;
+    }
+    if (read_at(f, 0, head, sizeof head) && head[0] == 0x4853584Fu /* "OXSH" */ && head[1] == 1) {
+        for (i = 0; i < head[2]; ++i)
+            if (read_at(f, 12 + 12 * i, entry, sizeof entry) && (int32_t)entry[0] == number)
+                break;
+        if (i < head[2] && read_at(f, entry[1], h, sizeof h) && h[0] && h[0] < 1024 && h[1] < 4096 && h[2] < 65536 && h[3] < 262144) {
+            class_bytes = h[0] * sizeof(ShineClass);
+            part_bytes = h[1] * sizeof(ShinePart);
+            index_bytes = h[3] * 2;
+            g_shine.tables = (uint8_t *)malloc(class_bytes + part_bytes + index_bytes);
+            g_shine.streams = (D3DVertexBuffer *)calloc(h[1], sizeof(D3DVertexBuffer));
+            g_shine.of = (int16_t *)malloc((g_w.h.moby_classes.count + 1) * 2);
+            g_shine.vertices = (uint8_t *)XPhysicalAlloc(h[2] * 24, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+            piece = (uint8_t *)malloc(32768);
+            ok = g_shine.tables && g_shine.streams && g_shine.of && g_shine.vertices && piece
+                 && read_at(f, entry[1] + h[6], g_shine.tables, class_bytes)
+                 && read_at(f, entry[1] + h[7], g_shine.tables + class_bytes, part_bytes)
+                 && read_at(f, entry[1] + h[9], g_shine.tables + class_bytes + part_bytes, index_bytes);
+            for (i = 0; ok && i < h[2] * 24; i += 32768) {
+                const uint32_t n = h[2] * 24 - i < 32768 ? h[2] * 24 - i : 32768;
+                ok = read_at(f, entry[1] + h[8] + i, piece, n);
+                memcpy(g_shine.vertices + i, piece, n);
+            }
+            for (k = 0; ok && k < 2; ++k) {
+                const uint32_t bytes = size[k] * size[k] * 4;
+                D3DLOCKED_RECT r;
+                if (!h[4 + k])
+                    continue;
+                if (FAILED(D3DDevice_CreateTexture(size[k], size[k], 1, 0, D3DFMT_A8R8G8B8, 0, &g_shine.maps[k]))) {
+                    g_shine.maps[k] = NULL;
+                    ok = 0;
+                    break;
+                }
+                D3DTexture_LockRect(g_shine.maps[k], 0, &r, NULL, 0);
+                for (i = 0; ok && i < bytes; i += 32768) {
+                    const uint32_t n = bytes - i < 32768 ? bytes - i : 32768;
+                    ok = read_at(f, entry[1] + h[4 + k] + i, piece, n);
+                    memcpy((uint8_t *)r.pBits + i, piece, n);
+                }
+            }
+        }
+    }
+    CloseHandle(f);
+    free(piece);
+    if (!ok) {
+        const int empty = i < head[2] && entry[2] != 0 && !g_shine.tables;
+        shine_unload();
+        if (!empty)
+            log_line("world: level %d has no shine: not in shine.bin, or no memory for it", number, 0, 0);
+        return;
+    }
+    g_shine.class_count = h[0];
+    g_shine.classes = (const ShineClass *)g_shine.tables;
+    g_shine.parts = (const ShinePart *)(g_shine.tables + class_bytes);
+    g_shine.indices = (const uint16_t *)(g_shine.tables + class_bytes + part_bytes);
+    for (i = 0; i < h[1]; ++i) {
+        const ShinePart *p = &g_shine.parts[i];
+        XGSetVertexBufferHeader(p->vertices * 24, 0, 0, 0, &g_shine.streams[i], p->first_vertex * 24);
+        D3DResource_Register((D3DResource *)&g_shine.streams[i], g_shine.vertices);
+    }
+    for (k = 0; k < g_w.h.moby_classes.count; ++k) {
+        g_shine.of[k] = -1;
+        for (i = 0; i < h[0]; ++i)
+            if (g_shine.classes[i].class_id == (int32_t)g_w.moby_classes[k].class_id) {
+                g_shine.of[k] = (int16_t)i;
+                ++used;
+            }
+    }
+    log_line("world: shine for %d of the level's classes (%d vertices, %d KB)", (int)used, (int)h[2],
+             (int)((class_bytes + part_bytes + index_bytes + h[2] * 24) / 1024 + 80));
+}
+
+/* How much of its shine a moby shows, 0 to 1, by its depth (g_cam_rows' last row). */
+static float shine_of(uint32_t k, const float *mm) {
+    float depth, part;
+    if (!g_shine_on || !g_shine.tables || !g_shader_shine || k >= g_w.h.moby_classes.count || g_shine.of[k] < 0)
+        return 0.0f;
+    depth = g_cam_rows[12] * mm[12] + g_cam_rows[13] * mm[13] + g_cam_rows[14] * mm[14] + g_cam_rows[15];
+    part = (SHINE_REACH - depth) * (1.0f / 16.0f);
+    return part < 0.0f ? 0.0f : part > 1.0f ? 1.0f : part;
+}
+
+/* What every shine is drawn with: blended over the moby, its depth tested and left as it is. */
+static void shine_begin(void) {
+    /* The depth a little nearer (MobyProc's pull), so that the moby's own surface does not hide it. */
+    static const float pulled[4] = {3.0f, 1.0f / 3.0f, 1.0f, -1.0e-4f};
+    g_fade = 0x80;
+    fade_state();
+    D3DDevice_SetVertexShader(g_shader_shine);
+    D3DDevice_SetVertexShaderConstant(95, pulled, 1);
+    D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
+    D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_DIFFUSE);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_CLAMP);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_CLAMP);
+    D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+    D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+    D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+}
+
+static void shine_end(void) {
+    static const float plain[4] = {3.0f, 1.0f / 3.0f, 1.0f, 0.0f};
+    D3DDevice_SetVertexShaderConstant(95, plain, 1);
+    D3DDevice_SetTexture(0, NULL);
+    D3DDevice_SetVertexShader(g_shader_moby);
+    forget_state();
+}
+
+/* The shine of a moby of the level's class k, `much` of it (0 to 1), posed by its palette (none: its bind
+ * pose), at its matrix; `right` and `up` the camera's. */
+static void draw_shine(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm, const float *right,
+                       const float *up, float much) {
+    static const float still[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0};
+    static float rows[SKIN_JOINTS * 12];
+    const ShineClass *cls = &g_shine.classes[g_shine.of[k]];
+    float mrow[16], uv[8], colour[4] = {112.0f / 255.0f, 112.0f / 255.0f, 112.0f / 255.0f, much * (128.0f / 255.0f)};
+    uint32_t i, j;
+    int r, q;
+    for (r = 0; r < 4; ++r)
+        for (q = 0; q < 4; ++q)
+            mrow[r * 4 + q] = g_cam_rows[r * 4] * mm[q * 4] + g_cam_rows[r * 4 + 1] * mm[q * 4 + 1]
+                              + g_cam_rows[r * 4 + 2] * mm[q * 4 + 2] + (q == 3 ? g_cam_rows[r * 4 + 3] : 0.0f);
+    D3DDevice_SetVertexShaderConstant(90, mrow, 4);
+    for (q = 0; q < 3; ++q) {
+        /* The matrix's columns, their length out: a moby's scale is one number for all three. */
+        const float d = dot3(mm + q * 4, mm + q * 4), n = d > 0.0f ? 0.5f / sqrtf(d) : 0.0f;
+        uv[q] = dot3(right, mm + q * 4) * n;
+        uv[4 + q] = -dot3(up, mm + q * 4) * n;
+    }
+    uv[3] = uv[7] = 0.5f;
+    D3DDevice_SetVertexShaderConstant(-45, uv, 2);
+    D3DDevice_SetVertexShaderConstant(86, colour, 1);
+    for (i = 0; i < cls->parts; ++i) {
+        const ShinePart *p = &g_shine.parts[cls->first_part + i];
+        const uint32_t used = p->joints;
+        if (!g_shine.maps[p->glass & 1] || used == 0 || used > SKIN_JOINTS)
+            continue;
+        for (j = 0; j < used; ++j) {
+            const float *jm = nj == 0 ? still : p->list[j] < nj ? joints[p->list[j]] : joints[0];
+            for (r = 0; r < 3; ++r) {
+                rows[j * 12 + r * 4 + 0] = jm[r];
+                rows[j * 12 + r * 4 + 1] = jm[3 + r];
+                rows[j * 12 + r * 4 + 2] = jm[6 + r];
+                rows[j * 12 + r * 4 + 3] = jm[9 + r];
+            }
+        }
+        D3DDevice_SetVertexShaderConstant(-36, rows, (used < 40 ? used : 40) * 3);
+        if (used > 40)
+            D3DDevice_SetVertexShaderConstant(-96, rows + 40 * 12, (used - 40) * 3);
+        if (used * 3 > 36 + 4)
+            g_shared_lost = 1;
+        D3DDevice_SetTexture(0, (D3DBaseTexture *)g_shine.maps[p->glass & 1]);
+        D3DDevice_SetStreamSource(0, &g_shine.streams[cls->first_part + i], 24);
+        D3DDevice_FlushVertexCache();
+        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, p->indices, g_shine.indices + p->first_index);
+        ++g_draws;
+    }
+}
+
 /* ---- The static level in command buffers ---- */
 
 static const DWORD kDeclOwn[] = {
@@ -2202,6 +2442,23 @@ static int make_shaders(void) {
                       errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
             line[sizeof line - 1] = 0;
             openrac_xbox_log_info(line);
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+        code = errors = NULL;
+        if (g_shader_skin
+            && (FAILED(XGAssembleShader("shine.vsh", kShaderShine, sizeof kShaderShine - 1, 0, NULL, &code, &errors, NULL,
+                                        NULL, NULL, NULL)) || !code
+                || FAILED(D3DDevice_CreateVertexShader(kDeclShine, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                       &g_shader_shine, 0)))) {
+            char line[240];
+            _snprintf(line, sizeof line, "world: the shine's shader did not assemble: %s",
+                      errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+            g_shader_shine = 0;
         }
         if (code)
             XGBuffer_Release(code);
@@ -4098,6 +4355,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     uint32_t drop_from;
     static uint32_t clipped_mobys[OPENRAC_GS_MOBYS];
     uint32_t nclipped = 0;
+    static struct {
+        uint32_t moby, k;
+        float much;
+    } shining[OPENRAC_GS_MOBYS];
+    uint32_t nshining = 0;
     static const float guard_normal[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f},
                        guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f};
     DWORD t0 = GetTickCount();
@@ -4437,6 +4699,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 continue;
         }
         if (shaders) {
+            const float much = shine_of(k, m->matrix);
+            if (much > 0.0f) {
+                shining[nshining].moby = v;
+                shining[nshining].k = k;
+                shining[nshining++].much = much * (float)g_fade * (1.0f / 128.0f);
+            }
             moby_light(c, &m->light, m->matrix);
             moby_light_set();
         }
@@ -4509,6 +4777,18 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0, 0);
         }
         g_clip_lit = 0;
+    }
+
+    /* Their shine, over all of them. */
+    if (nshining) {
+        const float right[3] = {-c->left[0], -c->left[1], -c->left[2]};
+        shine_begin();
+        for (v = 0; v < nshining; ++v) {
+            const uint32_t at = shining[v].moby;
+            draw_shine(shining[v].k, c->palette_joints[at] ? (const float(*)[12])c->joints[c->palette_first[at]] : NULL,
+                       c->palette_joints[at], c->mobys[at].matrix, right, c->up, shining[v].much);
+        }
+        shine_end();
     }
 
     /* The see-through surfaces' solid parts, the game's strips (water, seas), then the see-through
@@ -4701,6 +4981,15 @@ void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, f
     if (!(o->palette_joints && g_w.class_vertices && g_w.class_vertices[k]
           && draw_posed(k, (const float(*)[12])w->joints[o->palette_first], o->palette_joints, o->matrix)))
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
+    {
+        const float much = shine_of(k, o->matrix) * (float)g_fade * (1.0f / 128.0f);
+        if (much > 0.0f) {
+            shine_begin();
+            draw_shine(k, o->palette_joints ? (const float(*)[12])w->joints[o->palette_first] : NULL, o->palette_joints,
+                       o->matrix, r, u, much);
+            shine_end();
+        }
+    }
 }
 
 /* Each frame's end: what it put in the ring kept until the chip is past it. */

@@ -194,6 +194,7 @@ void openrac_xbox_audio_report(void) {
         InterlockedExchange(&g_report_ready, 0);
         openrac_xbox_log_info(line);
     }
+    openrac_xbox_sfx_told(openrac_xbox_log_info);
     if (openrac_sound_take_report(line, sizeof line))
         openrac_xbox_log_info(line);
 }
