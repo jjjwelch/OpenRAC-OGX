@@ -28,8 +28,9 @@ RATE = 44100
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # A phrase: parts (clip, from, to, how much longer than recorded). "|" is where "the" ends and the
-# name begins, for the pitch. The letters are said slowly: B as the insect, a third of a second of
-# vowel. A part with a fifth value begins exactly where it says.
+# name begins, for the pitch (what SHAPES has gives a melody of its own). The letters are said slowly: B as the insect, a third of a second of
+# vowel. A part with a fifth value begins exactly where it says,
+# and with "both" the one before it ends so too.
 THE = (122, 6.185, 6.262, 1.0)                                              # "keep THE Beam"
 PHRASES = {
     "the B": [THE, "|", (122, 6.262, 6.365, 1.0), (122, 6.365, 6.402, 1.3),  # "BEam"
@@ -43,14 +44,30 @@ PHRASES = {
     "the black": [THE, "|", (122, 6.262, 6.320, 1.0), (59, 1.555, 1.830, 1.1)],    # "BLACK market"
     "the white": [(27, 2.365, 2.450, 1.0), "|", (27, 2.450, 2.500, 1.0),
                   (23, 4.130, 4.250, 1.0), (76, 0.788, 0.980, 1.1)],        # "WHIle", "rIGHT"
-    "the left trigger": [(71, 0.330, 0.770, 1.0), "|"],                     # "THE LEFT analog stick"
-    "the right trigger": [(76, 0.490, 0.960, 1.0), "|"],                    # "THE RIGHT analog stick"
+    "the left trigger": [(71, 0.330, 0.725, 1.0), "|"],                     # "THE LEFT analog stick"
+    "the right trigger": [(76, 0.535, 0.925, 1.0), "|"],                    # "THE RIGHT analog stick"
     "button.": [(78, 2.670, 3.000, 1.0)],                                   # at a sentence's end
 }
 # "TRIcks", "bIG", "lonGER", "hardER".
-TRIGGER = [(34, 2.545, 2.720, 1.0), (59, 5.230, 5.300, 1.0), (7, 2.588, 2.660, 1.0, True), (68, 5.632, 5.790, 1.0)]
+TRIGGER = [(34, 2.525, 2.740, 1.0, "both"), (59, 5.230, 5.300, 1.0), (7, 2.600, 2.660, 1.0, True), (68, 5.632, 5.790, 1.0)]
 PHRASES["the left trigger"] += TRIGGER
 PHRASES["the right trigger"] += TRIGGER
+
+# The phrases whose words are not stressed where the ones they replace are: a melody instead of the
+# old words'. Points (part, how far into it, height), 0 the clip's pitch on the old "the", 1 its
+# highest on the old name, "end" its pitch as the old name ended; then where a word or a syllable begins,
+# by its part, and how loud it is beside what came before; and the most the high note may be.
+RIGHT_LEFT = [(1, 0.00, 0.62), (1, 0.75, 0.72), (2, 0.50, 0.70), (3, 0.40, 0.42), (4, 0.30, 0.22), (4, 1.00, "end")]
+SHAPES = {
+    "the left trigger": ([(0, 0.00, 0.0), (0, 0.30, 0.0), (0, 0.62, 0.95), (0, 0.80, 0.90)] + RIGHT_LEFT,
+                         {1: 0.95, 3: 0.60}, 250),
+    "the right trigger": ([(0, 0.00, 0.0), (0, 0.32, 0.0), (0, 0.66, 0.95), (0, 0.88, 0.88)] + RIGHT_LEFT,
+                          {1: 0.95, 3: 0.60}, 250),
+    "the black": ([(0, 0.0, 0.0), (0, 1.0, 0.05), (1, 1.0, 0.45), (2, 0.15, 0.60), (2, 0.50, 1.0), (2, 0.80, 0.80),
+                   (2, 1.0, 0.65)], {1: 1.3}, 240),
+    "the white": ([(0, 0.0, 0.0), (0, 1.0, 0.10), (1, 1.0, 0.35), (2, 0.60, 0.80), (3, 0.25, 1.0), (3, 0.60, 0.72),
+                   (3, 1.0, 0.60)], {1: 1.3}, 255),
+}
 
 # clip: (from, where "the" ends, to, the phrase; None for nothing).
 LINES = {}
@@ -172,6 +189,43 @@ class Voice:
         n = 9
         return at, np.convolve(np.pad(v, n // 2, mode="edge"), np.hanning(n + 2)[1:-1] / np.hanning(n + 2).sum(), "valid")
 
+    def heights(self, a, name, b, top):
+        """Her pitch on "the" from a, at its highest on the name, and as the name ends."""
+        def of(p, q, part, least, most):
+            f = self.f[(self.t >= p) & (self.t <= q) & (self.f > 0)]
+            f = f[(f > least) & (f < most)]
+            return float(np.percentile(f, part)) if len(f) > 3 else None
+        low = of(a, max(name, a + 0.12), 50, 130, 190) or 160.0
+        final = of(b - 0.12, b, 50, 120, 180) or low * 0.93
+        high = of(a + 0.12, b, 95, 150, 330) or low * 1.4
+        return low, max(low * 1.25, min(high * 0.95, top)), final
+
+    def tones(self):
+        """The colour of her voice in the clip as a whole: 26 bands, dB, its level apart."""
+        if not hasattr(self, "kept_tones"):
+            frames = [self.x[i:i + WINDOW] for i in range(0, len(self.x) - WINDOW, WINDOW // 2)]
+            p = [BANK @ np.abs(np.fft.rfft(w * np.hanning(WINDOW)))**2 for w in frames if db(w) > -24]
+            m = 10 * np.log10(np.mean(p, 0) + 1e-9)
+            self.kept_tones = m - m.mean()
+        return self.kept_tones
+
+    def like(self, other):
+        """This clip with most of the difference in colour to `other` taken out: she was not as
+        near the microphone, or as bright, in every one."""
+        made = self.__dict__.setdefault("kept_like", {})
+        if id(other) not in made:
+            d = other.tones() - self.tones()
+            d = np.convolve(np.pad(d, 2, mode="edge"), np.array([1, 2, 3, 2, 1]) / 9, "valid")
+            d = np.clip(0.75 * d, -6, 6)
+            mel = 2595 * np.log10(1 + np.fft.rfftfreq(len(self.x), 1 / RATE) / 700)
+            low, high = (2595 * np.log10(1 + f / 700) for f in (100, 9000))
+            gain = 10**(np.interp(mel, np.linspace(low, high, 28)[1:-1], d) / 20)
+            v = object.__new__(Voice)
+            v.t, v.f = self.t, self.f
+            v.x = np.fft.irfft(np.fft.rfft(self.x) * gain, len(self.x))
+            made[id(other)] = v
+        return made[id(other)]
+
     def voiced(self, a, b):
         near = (self.t >= a) & (self.t <= b)
         return near.any() and (self.f[near] > 0).mean() > 0.7
@@ -257,7 +311,9 @@ def spoken(voices, clip, a, name, b, what, report):
     follow = []
     for p, q in zip(parts, parts[1:]):
         on = p[0] == q[0] and abs(p[2] - q[1]) < 1e-6
-        if not on:
+        if len(q) > 4 and q[4] == "both":
+            pass
+        elif not on:
             p[2], q[1], cost = meet(voices(p[0]), p[2], voices(q[0]), q[1], len(q) > 4)
             report.append((clip, what, f"{p[0]}@{p[2]:.3f}-{q[0]}@{q[1]:.3f}", cost))
         follow.append(on)
@@ -265,6 +321,12 @@ def spoken(voices, clip, a, name, b, what, report):
     whole = sum(lengths)
     head = sum(lengths[:bar]) if bar else 0.0
     tune = None if what.endswith(".") else here.tune(a, b)
+
+    shape, words, top = SHAPES.get(what, (None, {}, 0))
+    if shape:
+        low, high, final = here.heights(a, name, b, top)
+        value = lambda h: final if h == "end" else low + (high - low) * h
+        tune = np.array([(sum(lengths[:i]) + u * lengths[i], value(h)) for i, u, h in shape]).T
 
     def original(t):
         """The clip's time that second t of the phrase stands for."""
@@ -277,15 +339,19 @@ def spoken(voices, clip, a, name, b, what, report):
         t0 = sum(lengths[:i])
         pitch = None
         if tune is not None:
-            pitch = lambda u, t0=t0, l=lengths[i]: np.interp(original(t0 + u * l), *tune)
-        x, lead = sung(voices(n), p0, p1, slower, pitch)
+            at = (lambda t: t) if shape else original
+            pitch = lambda u, t0=t0, l=lengths[i], at=at: np.interp(at(t0 + u * l), *tune)
+        x, lead = sung(voices(n).like(here) if shape else voices(n), p0, p1, slower, pitch)
         stop = len(x) - int(SPARE * RATE)
         if out is None:
             out, first, end = x, lead, stop
             continue
         both = voices(parts[i - 1][0]).voiced(parts[i - 1][2] - 0.012, parts[i - 1][2]) and \
             voices(n).voiced(p0, p0 + 0.012)
-        if not follow[i - 1]:
+        if i in words:
+            # After shut lips or tongue: by the words' own loudness, not the silence's.
+            gain = words[i] * loudness(out[first:end]) / loudness(x[lead:stop])
+        elif not follow[i - 1]:
             # As loud where it comes in as what it follows is there.
             w = int(0.012 * RATE)
             step = db(out[end - w:end + w]) - db(x[lead - w:lead + w])
