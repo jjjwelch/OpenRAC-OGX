@@ -180,6 +180,21 @@ static openrac_gs_world g_snap_world;
 static openrac_gs_strip_vertex *g_snap_sv;
 static uint32_t g_snap_capsv;
 
+/* Room for `need` strip vertices, what was there not kept: by the thousand, not doubled as grow does
+ * (there are four of these, and Gaspar has under a megabyte free). */
+static int strip_room(openrac_gs_strip_vertex **sv, uint32_t *cap, uint32_t need) {
+    if (need <= *cap)
+        return 1;
+    free(*sv);
+    *cap = 0;
+    need = (need + 1023u) & ~1023u;
+    *sv = (openrac_gs_strip_vertex *)malloc(need * sizeof **sv);
+    if (!*sv)
+        return 0;
+    *cap = need;
+    return 1;
+}
+
 /* A world copied: of its long lists (300 KB in all) only what is in use, and its strips' vertices
  * into the copy's own buffer. */
 static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openrac_gs_strip_vertex **sv, uint32_t *cap) {
@@ -204,7 +219,7 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
 #undef COPY_TO
     to->strip_vertices = NULL;
     if (from->strip_count && from->strip_vertices
-        && grow((void **)sv, cap, from->strip_vertex_count, sizeof(openrac_gs_strip_vertex))) {
+        && strip_room(sv, cap, from->strip_vertex_count)) {
         memcpy(*sv, from->strip_vertices, from->strip_vertex_count * sizeof(openrac_gs_strip_vertex));
         to->strip_vertices = *sv;
     } else {
@@ -228,7 +243,7 @@ static void keep_strips(const openrac_gs_world *coming) {
     const openrac_gs_world *last = g_next_fresh ? &g_next.world : &g_now.world;
     ++g_submits;
     if (coming->strip_count || !last->strip_count || !last->strip_vertices || last->world_at < 0
-        || !grow((void **)&g_strips_kept.sv, &g_strips_kept.cap, last->strip_vertex_count, sizeof *g_strips_kept.sv))
+        || !strip_room(&g_strips_kept.sv, &g_strips_kept.cap, last->strip_vertex_count))
         return;
     memcpy(g_strips_kept.sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_strips_kept.sv);
     memcpy(g_strips_kept.strips, last->strips, last->strip_count * sizeof last->strips[0]);
@@ -241,7 +256,7 @@ static void keep_strips(const openrac_gs_world *coming) {
 static void snap_strips(void) {
     if (g_snap_world.strip_count || !g_strips_kept.count || g_strips_kept.level != g_snap_world.level
         || g_submits - g_strips_kept.at > STRIPS_KEPT
-        || !grow((void **)&g_snap_sv, &g_snap_capsv, g_strips_kept.vertices, sizeof *g_snap_sv))
+        || !strip_room(&g_snap_sv, &g_snap_capsv, g_strips_kept.vertices))
         return;
     memcpy(g_snap_sv, g_strips_kept.sv, g_strips_kept.vertices * sizeof *g_snap_sv);
     memcpy(g_snap_world.strips, g_strips_kept.strips, g_strips_kept.count * sizeof g_strips_kept.strips[0]);

@@ -102,7 +102,7 @@ struct StripVertex {
     std::uint32_t rgba;  // R low, 0x80 whole.
     float s, t;
 };
-constexpr std::size_t kStrips = 128, kStripVertices = 16384;  // at most, a frame
+constexpr std::size_t kStrips = 256, kStripVertices = 16384;  // at most, a frame
 struct Strip {
     std::uint32_t first = 0, count = 0;
     DrawState state;

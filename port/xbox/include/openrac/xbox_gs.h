@@ -102,7 +102,7 @@ typedef struct openrac_gs_quad {
     openrac_gs_draw state;
 } openrac_gs_quad;
 
-#define OPENRAC_GS_STRIPS 128
+#define OPENRAC_GS_STRIPS 256
 typedef struct openrac_gs_strip_vertex {
     float x, y, z;
     uint32_t colour; /* 0xAARRGGBB, 0x80 whole */
