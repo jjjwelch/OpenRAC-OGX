@@ -95,6 +95,20 @@ struct Draw {
     std::uint32_t count = 0;   // Vertices: a multiple of 3 (2 for lines).
 };
 
+// A triangle strip in the game's world (func_L00_001FDE48's packets): Frame::strip_vertices from
+// `first`, and the state the GS had for it.
+struct StripVertex {
+    float x, y, z;       // The game's units.
+    std::uint32_t rgba;  // R low, 0x80 whole.
+    float s, t;
+};
+constexpr std::size_t kStrips = 128, kStripVertices = 16384;  // at most, a frame
+struct Strip {
+    std::uint32_t first = 0, count = 0;
+    DrawState state;
+    bool fogged = false;  // PRIM.FGE
+};
+
 // What a frame left out or found, for the log.
 struct FrameStats {
     std::uint32_t gif_qwords = 0;
@@ -122,6 +136,13 @@ struct Frame {
     // draws before this index go under the world (the frame's clear), the rest over it; -1 when
     // the frame has no world.
     int world_at = -1;
+    // The draws before the first VU1 program the frame starts (-1: it starts none): the world is
+    // drawn from there on, so what comes later, however plain, is over it.
+    int first_vu = -1;
+    // The strips the game sent its VU1 strip program (water, seas, lava, overlays with scrolling
+    // textures, trails: docs/engine/systems/WORLD_ANIMATION.md), as they were at that moment.
+    std::vector<Strip> strips;
+    std::vector<StripVertex> strip_vertices;
     FrameStats stats;
 };
 

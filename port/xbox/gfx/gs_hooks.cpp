@@ -613,14 +613,13 @@ void hand_over(State& s, bool submit) {
     place_boot_picture(s.frame);
     // The textures this frame draws with that the render thread has not got in this version.
     drop_evicted(s);
-    for (const Draw& d : s.frame.draws) {
-        const std::uint32_t id = d.state.texture;
+    const auto send = [&s](std::uint32_t id) {
         if (id == 0 || (id & kTargetTexture) != 0) {
-            continue;
+            return;
         }
         const Texture* t = s.translator.texture(id);
         if (t == nullptr || t->rgba.empty()) {
-            continue;
+            return;
         }
         auto it = s.sent.find(id);
         if (it == s.sent.end() || it->second != t->version) {
@@ -628,13 +627,14 @@ void hand_over(State& s, bool submit) {
             s.sent[id] = t->version;
             s.translator.forget_texels(id);  // the picture has its own copy: 256 KB each for a font
         }
+    };
+    for (const Draw& d : s.frame.draws) {
+        send(d.state.texture);
     }
-    g_draws.resize(s.frame.draws.size());
-    for (std::size_t i = 0; i < s.frame.draws.size(); ++i) {
-        const Draw& d = s.frame.draws[i];
-        const DrawState& st = d.state;
-        openrac_gs_draw& o = g_draws[i];
-        o.target = d.target;
+    for (const Strip& d : s.frame.strips) {
+        send(d.state.texture);
+    }
+    const auto state_of = [](openrac_gs_draw& o, const DrawState& st) {
         o.texture = st.texture;
         o.tcc = st.tcc;
         o.tfx = st.tfx;
@@ -653,12 +653,19 @@ void hand_over(State& s, bool submit) {
         o.depth_test = st.depth_test;
         o.ztst = st.ztst;
         o.depth_write = st.depth_write;
-        o.lines = d.lines;
         o.fbmsk = st.fbmsk;
         o.sx0 = st.sx0;
         o.sy0 = st.sy0;
         o.sx1 = st.sx1;
         o.sy1 = st.sy1;
+    };
+    g_draws.resize(s.frame.draws.size());
+    for (std::size_t i = 0; i < s.frame.draws.size(); ++i) {
+        const Draw& d = s.frame.draws[i];
+        openrac_gs_draw& o = g_draws[i];
+        state_of(o, d.state);
+        o.target = d.target;
+        o.lines = d.lines;
         o.first = d.first;
         o.count = d.count;
         o.own = d.own != 0 && d.own < g_own_slot.size() ? g_own_slot[d.own] : 0;
@@ -669,6 +676,25 @@ void hand_over(State& s, bool submit) {
     }
     if (!submit) {
         return;  // the textures above still go; the frame itself would only replace a waiting one
+    }
+    // The world's strips, in the game's units and the render thread's colour order.
+    g_world.strip_count = g_world.valid != 0 ? static_cast<std::uint32_t>(s.frame.strips.size()) : 0;
+    g_world.strip_vertex_count = g_world.strip_count != 0 ? static_cast<std::uint32_t>(s.frame.strip_vertices.size()) : 0;
+    static_assert(sizeof(StripVertex) == sizeof(openrac_gs_strip_vertex) && kStrips == OPENRAC_GS_STRIPS);
+    g_world.strip_vertices = reinterpret_cast<const openrac_gs_strip_vertex*>(s.frame.strip_vertices.data());
+    for (std::uint32_t i = 0; i < g_world.strip_count; ++i) {
+        const Strip& d = s.frame.strips[i];
+        openrac_gs_draw& o = g_world.strips[i];
+        o = {};
+        state_of(o, d.state);
+        o.first = d.first;
+        o.count = d.count;
+        o.own = d.fogged ? 1 : 0;
+        for (std::uint32_t k = 0; k < d.count; ++k) {
+            StripVertex& v = s.frame.strip_vertices[d.first + k];
+            const std::uint32_t c = v.rgba;
+            v.rgba = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+        }
     }
     openrac_xbox_gs_submit(
         s.frame.width, s.frame.height,
@@ -747,8 +773,12 @@ static void place_world(Frame& f) {
     if (f.world_at >= 0) {
         return;
     }
+    // Not past the first VU1 program: a plain fill after it is over the world. The letterbox bars of
+    // the scenes in play are such fills, and went under it in any frame with no picture drawn
+    // before them (boot126: they came and went).
+    const std::size_t end = f.first_vu >= 0 ? static_cast<std::size_t>(f.first_vu) : f.draws.size();
     std::size_t i = 0;
-    while (i < f.draws.size() && f.draws[i].target == 0 && f.draws[i].own == 0 && f.draws[i].state.texture == 0
+    while (i < end && f.draws[i].target == 0 && f.draws[i].own == 0 && f.draws[i].state.texture == 0
            && !f.draws[i].state.blend) {
         ++i;
     }

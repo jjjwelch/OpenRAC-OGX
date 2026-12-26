@@ -33,6 +33,8 @@ typedef struct Frame {
     openrac_gs_target t[16];
     uint32_t nt;
     openrac_gs_world world;
+    openrac_gs_strip_vertex *sv; /* the world's strip vertices: world.strip_vertices points here */
+    uint32_t capsv;
 } Frame;
 
 typedef struct Upload {
@@ -175,6 +177,40 @@ void openrac_xbox_gs_evict(uint32_t id) {
  * the one drawn last is a tick too old: Ratchet, hidden as the vendor opens, was in it. */
 static volatile LONG g_snap_wanted, g_snap_due;
 static openrac_gs_world g_snap_world;
+static openrac_gs_strip_vertex *g_snap_sv;
+static uint32_t g_snap_capsv;
+
+/* A world copied: of its long lists (300 KB in all) only what is in use, and its strips' vertices
+ * into the copy's own buffer. */
+static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openrac_gs_strip_vertex **sv, uint32_t *cap) {
+#define COPY_TO(field) memcpy(at, from_at, (size_t)((const char *)from->field - from_at))
+    char *at = (char *)to;
+    const char *from_at = (const char *)from;
+#define LIST(field, count)                                                                                             \
+    do {                                                                                                               \
+        COPY_TO(field);                                                                                                \
+        memcpy(to->field, from->field, (size_t)(count) * sizeof from->field[0]);                                       \
+        at = (char *)to->field + sizeof from->field;                                                                   \
+        from_at = (const char *)from->field + sizeof from->field;                                                      \
+    } while (0)
+    LIST(mobys, from->moby_count < OPENRAC_GS_MOBYS ? from->moby_count : OPENRAC_GS_MOBYS);
+    LIST(joints, from->joint_count < OPENRAC_GS_JOINTS ? from->joint_count : OPENRAC_GS_JOINTS);
+    LIST(shrub_alpha, from->shrub_count < OPENRAC_GS_SHRUBS ? from->shrub_count : OPENRAC_GS_SHRUBS);
+    LIST(own, from->own_count < OPENRAC_GS_OWN ? from->own_count : OPENRAC_GS_OWN);
+    LIST(quads, from->quad_count < OPENRAC_GS_QUADS ? from->quad_count : OPENRAC_GS_QUADS);
+    LIST(strips, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
+    memcpy(at, from_at, (size_t)((const char *)(from + 1) - from_at));
+#undef LIST
+#undef COPY_TO
+    to->strip_vertices = NULL;
+    if (from->strip_count && from->strip_vertices
+        && grow((void **)sv, cap, from->strip_vertex_count, sizeof(openrac_gs_strip_vertex))) {
+        memcpy(*sv, from->strip_vertices, from->strip_vertex_count * sizeof(openrac_gs_strip_vertex));
+        to->strip_vertices = *sv;
+    } else {
+        to->strip_count = to->strip_vertex_count = 0;
+    }
+}
 
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
@@ -196,7 +232,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         if (g_snap_wanted) {
             static int without;
             if (world && world->valid && world->world_at >= 0) {
-                g_snap_world = *world;
+                world_copy(&g_snap_world, world, &g_snap_sv, &g_snap_capsv);
                 InterlockedExchange(&g_snap_due, 1);
                 InterlockedExchange(&g_snap_wanted, 0);
                 without = 0;
@@ -207,7 +243,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
             }
         }
         if (world)
-            g_next.world = *world;
+            world_copy(&g_next.world, world, &g_next.sv, &g_next.capsv);
         else
             g_next.world.world_at = -1;
         g_next_fresh = 1;
@@ -623,7 +659,7 @@ void openrac_xbox_gs_snapshot_shown(int on) {
         const openrac_gs_world *last = g_next_fresh ? &g_next.world : g_now_p ? &g_now.world : NULL;
         const int whole = last && last->valid && last->world_at >= 0;
         if (whole)
-            g_snap_world = *last;
+            world_copy(&g_snap_world, last, &g_snap_sv, &g_snap_capsv);
         InterlockedExchange(&g_snap_wanted, 0);
         InterlockedExchange(&g_snap_due, whole ? 1 : 2);
     }

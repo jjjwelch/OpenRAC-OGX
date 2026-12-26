@@ -98,7 +98,7 @@ static struct {
     uint16_t *occl;                 /* per instance: its visibility word (PVS_ALWAYS when none) */
     uint32_t *word_list, word_count; /* the static instances drawn directly: those with a word (when
                                       * visible) and the shrubs (when the game draws them) */
-    uint32_t word_shrubs_from;   /* word_list: the terrain and ties first, the shrubs from here */
+    uint32_t word_shrubs_from, word_glass_from;   /* word_list: the terrain and ties first, the shrubs from here */
     struct WordCull *wcull;      /* word_list's instances' culling data, in its order, packed */
     uint32_t *sky_list, sky_list_count; /* the sky's instances */
     uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
@@ -1768,14 +1768,20 @@ static float g_shared_k[7][4];
 static int g_shared_lost;
 static const float g_fog_none[4] = {0.0f, 1.0f, 1.0f, 1.0f};
 
+/* The see-through surfaces' solid texels alone (a window's frame, in the same picture as its panes),
+ * with their depth. */
+static int g_glass_solid;
+
 static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
                           ? g_w.textures[sub->texture] : NULL;
     const int textured = tex != NULL;
     const int shrub_cut = g_shrub_pass && sub->alpha == 1;
-    const int alpha_test = sub->alpha == 1, blend = sub->alpha == 2 || sky || shrub_cut || g_fade < 0x80,
-              zwrite = !sky && sub->alpha != 2,
-              aref = ((shrub_cut ? 0x40 : 0x80) * (int)g_fade) >> 7;
+    const int solid = g_glass_solid && sub->alpha == 2 && !sky;
+    const int alpha_test = sub->alpha == 1 || solid,
+              blend = (sub->alpha == 2 && !solid) || sky || shrub_cut || g_fade < 0x80,
+              zwrite = !sky && (sub->alpha != 2 || solid),
+              aref = ((solid ? 0xE0 : shrub_cut ? 0x40 : 0x80) * (int)g_fade) >> 7;
     fade_state();
 
     if (tex != g_set.tex) {
@@ -2676,7 +2682,7 @@ static void build_cells(void) {
     if (!g_w.word_list)
         g_w.word_count = 0;
     /* The shrubs after the rest (the frame draws them in a pass of their own), in the same order. */
-    g_w.word_shrubs_from = g_w.word_count;
+    g_w.word_shrubs_from = g_w.word_glass_from = g_w.word_count;
     g_w.wcull = (struct WordCull *)malloc((g_w.word_count + 1) * sizeof *g_w.wcull);
     if (g_w.word_list && g_w.wcull) {
         uint32_t *sorted = (uint32_t *)malloc((g_w.word_count + 1) * 4), n = 0, pass;
@@ -2685,6 +2691,8 @@ static void build_cells(void) {
             for (pass = 0; pass < 3; ++pass) {
                 if (pass == 1)
                     g_w.word_shrubs_from = n;
+                if (pass == 2)
+                    g_w.word_glass_from = n;
                 for (i = 0; i < g_w.word_count; ++i)
                     if ((instance_blends(&g_w.instances[g_w.word_list[i]]) ? 2 : g_w.instances[g_w.word_list[i]].kind == 2) == (int)pass)
                         sorted[n++] = g_w.word_list[i];
@@ -3738,6 +3746,59 @@ static void world_quads(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
 }
 
+/* openrac_gs_world's strips: water in two layers of scrolling texture, seas, lava, trails. Whole
+ * through the shader where no corner is one it drops (its fog is the world's, on where the game's
+ * is), else the triangles clipped here. */
+static void clip_shader(void);
+static void world_strips(const openrac_gs_world *c) {
+    Corner at[3];
+    uint32_t i, k;
+    clip_flush(NULL, 0);
+    g_fade = 0x80;
+    fade_state();
+    clip_shader();
+    for (i = 0; i < c->strip_count; ++i) {
+        const openrac_gs_draw *s = &c->strips[i];
+        const openrac_gs_strip_vertex *v = c->strip_vertices + s->first;
+        int all = 31, any = 0;
+        if (s->first + s->count > c->strip_vertex_count)
+            continue;
+        for (k = 0; k < s->count && (all || !any); ++k) {
+            Corner o;
+            int out = 0, plane;
+            memcpy(&o.v, &v[k], sizeof o.v);
+            to_view(&o);
+            for (plane = 0; plane < 5; ++plane)
+                out |= (clip_distance(plane, o.view) < 0.0f) << plane;
+            all &= out;
+            any |= out | dropped(o.view);
+        }
+        if (all || !openrac_xbox_gs_quad_state(s))
+            continue; /* wholly past one side, or its texture is not here yet */
+        D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, s->depth_write);
+        D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on && s->own);
+        if (!any) {
+            D3DDevice_DrawVerticesUP(D3DPT_TRIANGLESTRIP, s->count, v, sizeof *v);
+            ++g_draws;
+            continue;
+        }
+        for (k = 0; k + 2 < s->count; ++k) {
+            int n;
+            for (n = 0; n < 3; ++n) {
+                memcpy(&at[n].v, &v[k + n], sizeof at[n].v);
+                to_view(&at[n]);
+            }
+            clip_corners(at, NULL, 0);
+        }
+        clip_flush(NULL, 0);
+    }
+    forget_state();
+    D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+    D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+    D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+}
+
 static void clip_shader(void) {
     static const float rows[12] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
     D3DDevice_SetVertexShader(g_shader_own);
@@ -3770,6 +3831,253 @@ static void shader_matrix(const float *m, const float *offset) {
     D3DDevice_FlushVertexCache();
 }
 
+/* The static level's instances drawn one by one. Three passes: the terrain and ties; the shrubs,
+ * blended over them as the PS2 draws them after both (RENDER_PIPELINE.md 2); and, after the mobys
+ * and the water, the instances with see-through surfaces, which write no depth: a moby drawn after
+ * them went over them (boot126: the ships of Novalis in front of the window's frame they are
+ * behind). Each pass: those in view (with a visibility word: that the camera's cell sees; the shrubs
+ * the game draws) and within their draw distances, then the triangles the shader dropped, clipped. */
+static uint32_t g_words_drawn, g_words_run;
+static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
+    const uint32_t from = !g_w.wcull || pass == 0 ? 0 : pass == 1 ? g_w.word_shrubs_from : g_w.word_glass_from;
+    const uint32_t to = !g_w.wcull || pass == 2 ? g_w.word_count : pass == 0 ? g_w.word_shrubs_from : g_w.word_glass_from;
+    const int phase = pass == 1;
+    int current_decl, run, ran = 0;
+    uint32_t v;
+    /* The view's sides, once a pass (sphere_in_view's work, per instance before). */
+    const float side_r[3] = {-c->left[0], -c->left[1], -c->left[2]};
+    const float side_hx = sqrtf(1.0f + c->tan_x * c->tan_x), side_hy = sqrtf(1.0f + c->tan_y * c->tan_y);
+    g_shrub_pass = phase;
+    current_decl = -1;
+    for (v = from; v < to; ++v) {
+        const uint32_t ii = g_w.word_list[v];
+        const XlvInstance *in;
+        int own_colours;
+        uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */
+        if (g_w.wcull) {
+            const struct WordCull *w = &g_w.wcull[v];
+            float d[3], z, x, y;
+            /* A shrub the game's shrub renderer decided on this frame (shrub_alpha): drawn
+             * when it does and in view, as the PS2 does; the camera grid's words and the
+             * draw distance are for the rest (boot99's grass and flowers coming and going
+             * at the start where they disagreed with the game). */
+            const int game_decides = phase && g_shrub_alpha && g_w.shrub_of && g_w.shrub_of[ii] != ~0u;
+            if (!game_decides && !g_no_occl && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                continue;
+            }
+            if (phase && shrub_hidden(ii)) {
+                ++g_shrubs_hidden;
+                continue;
+            }
+            d[0] = w->centre[0] - c->eye[0];
+            d[1] = w->centre[1] - c->eye[1];
+            d[2] = w->centre[2] - c->eye[2];
+            z = dot3(d, c->forward);
+            x = dot3(d, side_r);
+            y = dot3(d, c->up);
+            if (z < -w->radius || z > 2000.0f + w->radius
+                || fabsf(x) - z * c->tan_x > w->radius * side_hx || fabsf(y) - z * c->tan_y > w->radius * side_hy) {
+                continue;
+            }
+            if (!game_decides && !g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach) {
+                continue;
+            }
+            in = &g_w.instances[ii];
+            /* ShrubProc's fades (game/rac1/shrub_proc.cpp's judge and fade), from this
+             * view's depth: past its draw distance a shrub is gone; its mesh fades out over
+             * the last 8 units (16 alpha a unit); a class with a billboard draws its mesh
+             * whole nearer than F, crosses over to the billboard from F to F + 8, then
+             * draws the billboard alone, fading at half the rate towards the draw
+             * distance. Across the guard band the mesh is drawn whole. boot99-102 drew
+             * every mesh whole and no billboards. */
+            if (game_decides && g_shrub_static) {
+                const openrac_gs_shrub_static *ss = &g_shrub_static[g_w.shrub_of[ii]];
+                const float dd = ss->draw_distance;
+                if (z > dd) {
+                    ++g_shrub_fades[0];
+                    continue;
+                }
+                if (!leaves_guard(w->centre, w->radius)) {
+                    const float far_fade = (dd - z) * 16.0f;
+                    float mesh = far_fade, bb = -1.0f;
+                    const uint32_t bbm = (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
+                    const int sprite = bbm != 0 && bbm - 1 < g_w.h.meshes.count;
+                    /* A level file with no sprite for it (before version 5): the mesh's
+                     * own fade, as a class with no billboard. */
+                    if (ss->billboard && !sprite)
+                        ++g_shrub_fades[4];
+                    if (ss->billboard && sprite) {
+                        const float f = (float)ss->fade, zz = z > 0.0f ? z : 0.0f;
+                        bb = 128.0f;
+                        if (ss->fade != 0) {
+                            if (zz < f) {
+                                mesh = 128.0f;
+                                bb = -1.0f;
+                            } else {
+                                mesh = 128.0f - (zz - f) * 16.0f;
+                                bb = (zz - f) * 16.0f;
+                            }
+                        }
+                        if (bb >= 128.0f) {
+                            mesh = 0.0f;
+                            bb = far_fade * 0.5f;
+                        }
+                    }
+                    mesh_alpha = mesh >= 128.0f ? 0x80u : mesh <= 0.0f ? 0u : (uint32_t)mesh;
+                    if (bb >= 1.0f) {
+                        {
+                            if (g_bb_count == g_bb_cap) {
+                                const uint32_t cap = g_bb_cap ? g_bb_cap * 2 : 256;
+                                struct Billboard *grown = (struct Billboard *)realloc(g_bb, cap * sizeof *g_bb);
+                                if (grown) {
+                                    g_bb = grown;
+                                    g_bb_cap = cap;
+                                }
+                            }
+                            if (g_bb_count < g_bb_cap) {
+                                /* billboard_matrix: turned about Z towards the eye (the
+                                 * direction normalised in 3D, its x and y kept). */
+                                struct Billboard *b = &g_bb[g_bb_count++];
+                                const float rx = ss->x - c->eye[0], ry = ss->y - c->eye[1], rz = ss->z - c->eye[2];
+                                const float l2 = rx * rx + ry * ry + rz * rz;
+                                const float q = l2 > 1e-12f ? 1.0f / sqrtf(l2) : 0.0f;
+                                const float dx = rx * q, dy = ry * q;
+                                b->m[0] = dx; b->m[1] = dy; b->m[2] = 0.0f; b->m[3] = 0.0f;
+                                b->m[4] = ss->width * dy; b->m[5] = -ss->width * dx; b->m[6] = 0.0f; b->m[7] = 0.0f;
+                                b->m[8] = 0.0f; b->m[9] = 0.0f; b->m[10] = ss->height; b->m[11] = 0.0f;
+                                b->m[12] = ss->x; b->m[13] = ss->y; b->m[14] = ss->z + ss->offset; b->m[15] = 1.0f;
+                                b->mesh = bbm - 1;
+                                b->alpha = bb >= 128.0f ? 0x80u : (uint32_t)bb;
+                                ++g_shrub_fades[3];
+                            }
+                        }
+                    }
+                    if (mesh_alpha == 0)
+                        continue;
+                }
+                ++g_shrub_fades[mesh_alpha < 0x80 ? 1 : 2];
+            }
+        } else {
+            in = &g_w.instances[ii];
+            if ((in->kind == 2) != phase)
+                continue;
+            if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
+                continue;
+            }
+            if (shrub_hidden(ii)) {
+                ++g_shrubs_hidden;
+                continue;
+            }
+            if (!sphere_in_view(c, in->centre, in->radius)) {
+                continue;
+            }
+            if (in->draw_distance > 0.0f) {
+                const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
+                if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
+                    continue;
+                }
+            }
+        }
+        own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
+        /* Its own command buffer, when it has one and stays inside the guard frustum. */
+        run = g_w.inst_pb && g_w.inst_pb[ii] && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80
+              && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
+        if (!run && g_debug == 0)
+            ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
+        if (!run && ran) {
+            /* What the buffers left the device holding, set again directly. */
+            record_start();
+            forget_state();
+            /* The shader and layout sent again: Direct3D believes they are what the last
+             * recording made at load, not what the buffers just left. */
+            D3DDevice_SetVertexShader(own_colours ? g_shader_own : g_shader_inst);
+            current_decl = -1;
+            ran = 0;
+        }
+        if (own_colours != current_decl) {
+            D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
+            current_decl = own_colours;
+        }
+        if (run) {
+            if (g_w.inst_own[ii])
+                shader_matrix(in->matrix, NULL);
+            fade_unset();
+            recording_run(g_w.inst_pb[ii]);
+            ran = 1;
+            ++g_words_run;
+            ++g_words_drawn;
+            continue;
+        }
+        shader_matrix(in->matrix, NULL);
+        g_fade = mesh_alpha;
+        if (leaves_guard(in->centre, in->radius)) {
+            /* Its dropped triangles are kept for the clipping after the pass. */
+            const uint32_t from = g_drop_count;
+            g_drop_full = 0;
+            draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
+            if (g_jobs_count == g_jobs_cap) {
+                const uint32_t cap = g_jobs_cap ? g_jobs_cap * 2 : 512;
+                ClipJob *grown = (ClipJob *)realloc(g_jobs, cap * sizeof *g_jobs);
+                if (grown) {
+                    g_jobs = grown;
+                    g_jobs_cap = cap;
+                }
+            }
+            if (g_jobs_count < g_jobs_cap) {
+                ClipJob *job = &g_jobs[g_jobs_count++];
+                job->ii = ii;
+                job->first = from;
+                job->count = g_drop_count - from;
+                /* Not all recorded (memory), or the debugger's view that clips all of a
+                 * shrub: tested again, triangle by triangle. */
+                job->again = g_drop_full || (g_debug_shrub_cpu && phase);
+            }
+        } else {
+            draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+        }
+        g_fade = 0x80;
+        ++g_words_drawn;
+    }
+    if (ran) {
+        record_start();
+        forget_state();
+        D3DDevice_SetVertexShader(g_shader_own);
+        D3DDevice_SetVertexShader(g_shader_inst);
+        ran = 0;
+    }
+    current_decl = -1;
+
+    /* The shrubs' billboards (the far shrubs' sprites), blended like the shrubs, each at
+     * its alpha, their own colours. */
+    if (phase && g_bb_count && shaders) {
+        uint32_t b;
+        D3DDevice_SetVertexShader(g_shader_own);
+        for (b = 0; b < g_bb_count; ++b) {
+            shader_matrix(g_bb[b].m, NULL);
+            g_fade = g_bb[b].alpha;
+            draw_mesh(&g_w.meshes[g_bb[b].mesh], ~0u, 0);
+        }
+        g_fade = 0x80;
+        g_bb_count = 0;
+    }
+
+    /* The triangles the shader dropped, clipped: of the instances drawn above that reach
+     * past the guard frustum, as draw_mesh_guarded found them. */
+    clip_shader();
+    for (v = 0; v < g_jobs_count; ++v) {
+        const ClipJob *job = &g_jobs[v];
+        const XlvInstance *in = &g_w.instances[job->ii];
+        const DWORD *own = (const DWORD *)g_w.inst_c[in - g_w.instances];
+        if (job->again)
+            clip_mesh(in->matrix, NULL, in->mesh, own, 0, 0);
+        else if (job->count)
+            clip_recorded(in->matrix, in->mesh, own, job->first, job->count);
+    }
+    g_jobs_count = 0;
+    g_drop_count = 0;
+    g_shrub_pass = 0;
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     PHASE("world: drawing");
     static const DWORD decl[] = {
@@ -3784,9 +4092,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The near plane half a unit out: what comes nearer (a ledge the camera brushes past) is cut
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
-    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0, words_drawn = 0, words_run = 0;
-    int run = 0, ran = 0;
-    int phase;
+    uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
     static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders, guarded;
     uint32_t drop_from;
@@ -3940,6 +4246,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             D3DDevice_SetVertexShaderConstant(95, guard_normal, 1);
         }
     }
+    g_words_drawn = g_words_run = 0;
     clip_camera(c);
     pvs_update(c->eye);
     use_cells = g_use_cells && !g_debug && g_w.cells != NULL && shaders;
@@ -4086,246 +4393,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         record_start();
         current_decl = -1;
 
-        /* Twice: the terrain and ties, then the shrubs, blended over them as the PS2 draws
-         * them after both (RENDER_PIPELINE.md 2). Each pass: the instances drawn directly (those
-         * with a visibility word the camera's cell sees; the shrubs the game draws), in view and
-         * within their draw distances, then the triangles the shader dropped, clipped. */
-        /* The view's sides, once a frame (sphere_in_view's work, per instance before). */
-        const float side_r[3] = {-c->left[0], -c->left[1], -c->left[2]};
-        const float side_hx = sqrtf(1.0f + c->tan_x * c->tan_x), side_hy = sqrtf(1.0f + c->tan_y * c->tan_y);
-        for (phase = 0; phase < 2; ++phase) {
-            const uint32_t from = g_w.wcull ? (phase ? g_w.word_shrubs_from : 0) : 0;
-            const uint32_t to = g_w.wcull ? (phase ? g_w.word_count : g_w.word_shrubs_from) : g_w.word_count;
-            g_shrub_pass = phase;
-            current_decl = -1;
-            for (v = from; v < to; ++v) {
-                const uint32_t ii = g_w.word_list[v];
-                const XlvInstance *in;
-                int own_colours;
-                uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */
-                if (g_w.wcull) {
-                    const struct WordCull *w = &g_w.wcull[v];
-                    float d[3], z, x, y;
-                    /* A shrub the game's shrub renderer decided on this frame (shrub_alpha): drawn
-                     * when it does and in view, as the PS2 does; the camera grid's words and the
-                     * draw distance are for the rest (boot99's grass and flowers coming and going
-                     * at the start where they disagreed with the game). */
-                    const int game_decides = phase && g_shrub_alpha && g_w.shrub_of && g_w.shrub_of[ii] != ~0u;
-                    if (!game_decides && !g_no_occl && g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
-                        continue;
-                    }
-                    if (phase && shrub_hidden(ii)) {
-                        ++g_shrubs_hidden;
-                        continue;
-                    }
-                    d[0] = w->centre[0] - c->eye[0];
-                    d[1] = w->centre[1] - c->eye[1];
-                    d[2] = w->centre[2] - c->eye[2];
-                    z = dot3(d, c->forward);
-                    x = dot3(d, side_r);
-                    y = dot3(d, c->up);
-                    if (z < -w->radius || z > 2000.0f + w->radius
-                        || fabsf(x) - z * c->tan_x > w->radius * side_hx || fabsf(y) - z * c->tan_y > w->radius * side_hy) {
-                        continue;
-                    }
-                    if (!game_decides && !g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach) {
-                        continue;
-                    }
-                    in = &g_w.instances[ii];
-                    /* ShrubProc's fades (game/rac1/shrub_proc.cpp's judge and fade), from this
-                     * view's depth: past its draw distance a shrub is gone; its mesh fades out over
-                     * the last 8 units (16 alpha a unit); a class with a billboard draws its mesh
-                     * whole nearer than F, crosses over to the billboard from F to F + 8, then
-                     * draws the billboard alone, fading at half the rate towards the draw
-                     * distance. Across the guard band the mesh is drawn whole. boot99-102 drew
-                     * every mesh whole and no billboards. */
-                    if (game_decides && g_shrub_static) {
-                        const openrac_gs_shrub_static *ss = &g_shrub_static[g_w.shrub_of[ii]];
-                        const float dd = ss->draw_distance;
-                        if (z > dd) {
-                            ++g_shrub_fades[0];
-                            continue;
-                        }
-                        if (!leaves_guard(w->centre, w->radius)) {
-                            const float far_fade = (dd - z) * 16.0f;
-                            float mesh = far_fade, bb = -1.0f;
-                            const uint32_t bbm = (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
-                            const int sprite = bbm != 0 && bbm - 1 < g_w.h.meshes.count;
-                            /* A level file with no sprite for it (before version 5): the mesh's
-                             * own fade, as a class with no billboard. */
-                            if (ss->billboard && !sprite)
-                                ++g_shrub_fades[4];
-                            if (ss->billboard && sprite) {
-                                const float f = (float)ss->fade, zz = z > 0.0f ? z : 0.0f;
-                                bb = 128.0f;
-                                if (ss->fade != 0) {
-                                    if (zz < f) {
-                                        mesh = 128.0f;
-                                        bb = -1.0f;
-                                    } else {
-                                        mesh = 128.0f - (zz - f) * 16.0f;
-                                        bb = (zz - f) * 16.0f;
-                                    }
-                                }
-                                if (bb >= 128.0f) {
-                                    mesh = 0.0f;
-                                    bb = far_fade * 0.5f;
-                                }
-                            }
-                            mesh_alpha = mesh >= 128.0f ? 0x80u : mesh <= 0.0f ? 0u : (uint32_t)mesh;
-                            if (bb >= 1.0f) {
-                                {
-                                    if (g_bb_count == g_bb_cap) {
-                                        const uint32_t cap = g_bb_cap ? g_bb_cap * 2 : 256;
-                                        struct Billboard *grown = (struct Billboard *)realloc(g_bb, cap * sizeof *g_bb);
-                                        if (grown) {
-                                            g_bb = grown;
-                                            g_bb_cap = cap;
-                                        }
-                                    }
-                                    if (g_bb_count < g_bb_cap) {
-                                        /* billboard_matrix: turned about Z towards the eye (the
-                                         * direction normalised in 3D, its x and y kept). */
-                                        struct Billboard *b = &g_bb[g_bb_count++];
-                                        const float rx = ss->x - c->eye[0], ry = ss->y - c->eye[1], rz = ss->z - c->eye[2];
-                                        const float l2 = rx * rx + ry * ry + rz * rz;
-                                        const float q = l2 > 1e-12f ? 1.0f / sqrtf(l2) : 0.0f;
-                                        const float dx = rx * q, dy = ry * q;
-                                        b->m[0] = dx; b->m[1] = dy; b->m[2] = 0.0f; b->m[3] = 0.0f;
-                                        b->m[4] = ss->width * dy; b->m[5] = -ss->width * dx; b->m[6] = 0.0f; b->m[7] = 0.0f;
-                                        b->m[8] = 0.0f; b->m[9] = 0.0f; b->m[10] = ss->height; b->m[11] = 0.0f;
-                                        b->m[12] = ss->x; b->m[13] = ss->y; b->m[14] = ss->z + ss->offset; b->m[15] = 1.0f;
-                                        b->mesh = bbm - 1;
-                                        b->alpha = bb >= 128.0f ? 0x80u : (uint32_t)bb;
-                                        ++g_shrub_fades[3];
-                                    }
-                                }
-                            }
-                            if (mesh_alpha == 0)
-                                continue;
-                        }
-                        ++g_shrub_fades[mesh_alpha < 0x80 ? 1 : 2];
-                    }
-                } else {
-                    in = &g_w.instances[ii];
-                    if ((in->kind == 2) != phase)
-                        continue;
-                    if (g_w.occl && g_w.occl[ii] != PVS_ALWAYS && !pvs_visible(g_w.occl[ii])) {
-                        continue;
-                    }
-                    if (shrub_hidden(ii)) {
-                        ++g_shrubs_hidden;
-                        continue;
-                    }
-                    if (!sphere_in_view(c, in->centre, in->radius)) {
-                        continue;
-                    }
-                    if (in->draw_distance > 0.0f) {
-                        const float d[3] = {in->centre[0] - c->eye[0], in->centre[1] - c->eye[1], in->centre[2] - c->eye[2]};
-                        if (dot3(d, d) > (in->draw_distance + in->radius) * (in->draw_distance + in->radius)) {
-                            continue;
-                        }
-                    }
-                }
-                own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
-                /* Its own command buffer, when it has one and stays inside the guard frustum. */
-                run = g_w.inst_pb && g_w.inst_pb[ii] && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80
-                      && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
-                if (!run && g_debug == 0)
-                    ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
-                if (!run && ran) {
-                    /* What the buffers left the device holding, set again directly. */
-                    record_start();
-                    forget_state();
-                    /* The shader and layout sent again: Direct3D believes they are what the last
-                     * recording made at load, not what the buffers just left. */
-                    D3DDevice_SetVertexShader(own_colours ? g_shader_own : g_shader_inst);
-                    current_decl = -1;
-                    ran = 0;
-                }
-                if (own_colours != current_decl) {
-                    D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
-                    current_decl = own_colours;
-                }
-                if (run) {
-                    if (g_w.inst_own[ii])
-                        shader_matrix(in->matrix, NULL);
-                    fade_unset();
-                    recording_run(g_w.inst_pb[ii]);
-                    ran = 1;
-                    ++words_run;
-                    ++words_drawn;
-                    continue;
-                }
-                shader_matrix(in->matrix, NULL);
-                g_fade = mesh_alpha;
-                if (leaves_guard(in->centre, in->radius)) {
-                    /* Its dropped triangles are kept for the clipping after the pass. */
-                    const uint32_t from = g_drop_count;
-                    g_drop_full = 0;
-                    draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
-                    if (g_jobs_count == g_jobs_cap) {
-                        const uint32_t cap = g_jobs_cap ? g_jobs_cap * 2 : 512;
-                        ClipJob *grown = (ClipJob *)realloc(g_jobs, cap * sizeof *g_jobs);
-                        if (grown) {
-                            g_jobs = grown;
-                            g_jobs_cap = cap;
-                        }
-                    }
-                    if (g_jobs_count < g_jobs_cap) {
-                        ClipJob *job = &g_jobs[g_jobs_count++];
-                        job->ii = ii;
-                        job->first = from;
-                        job->count = g_drop_count - from;
-                        /* Not all recorded (memory), or the debugger's view that clips all of a
-                         * shrub: tested again, triangle by triangle. */
-                        job->again = g_drop_full || (g_debug_shrub_cpu && phase);
-                    }
-                } else {
-                    draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
-                }
-                g_fade = 0x80;
-                ++words_drawn;
-            }
-            if (ran) {
-                record_start();
-                forget_state();
-                D3DDevice_SetVertexShader(g_shader_own);
-                D3DDevice_SetVertexShader(g_shader_inst);
-                ran = 0;
-            }
-            current_decl = -1;
-
-            /* The shrubs' billboards (the far shrubs' sprites), blended like the shrubs, each at
-             * its alpha, their own colours. */
-            if (phase && g_bb_count && shaders) {
-                uint32_t b;
-                D3DDevice_SetVertexShader(g_shader_own);
-                for (b = 0; b < g_bb_count; ++b) {
-                    shader_matrix(g_bb[b].m, NULL);
-                    g_fade = g_bb[b].alpha;
-                    draw_mesh(&g_w.meshes[g_bb[b].mesh], ~0u, 0);
-                }
-                g_fade = 0x80;
-                g_bb_count = 0;
-            }
-
-            /* The triangles the shader dropped, clipped: of the instances drawn above that reach
-             * past the guard frustum, as draw_mesh_guarded found them. */
-            clip_shader();
-            for (v = 0; v < g_jobs_count; ++v) {
-                const ClipJob *job = &g_jobs[v];
-                const XlvInstance *in = &g_w.instances[job->ii];
-                const DWORD *own = (const DWORD *)g_w.inst_c[in - g_w.instances];
-                if (job->again)
-                    clip_mesh(in->matrix, NULL, in->mesh, own, 0, 0);
-                else if (job->count)
-                    clip_recorded(in->matrix, in->mesh, own, job->first, job->count);
-            }
-            g_jobs_count = 0;
-            g_drop_count = 0;
-        }
-        g_shrub_pass = 0;
+        draw_words(c, 0, shaders);
+        draw_words(c, 1, shaders);
     }
 
     PART(2);
@@ -4442,6 +4511,26 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         g_clip_lit = 0;
     }
 
+    /* The see-through surfaces' solid parts, the game's strips (water, seas), then the see-through
+     * parts over all of those. The solid ones keep their depth: the ships' trails, drawn last, went
+     * over the frame of Novalis's window. */
+    if (use_cells && g_w.wcull && g_w.word_glass_from < g_w.word_count) {
+        int k;
+        for (k = 0; k < 2; ++k) {
+            if (k && c->strip_count && c->strip_vertices)
+                world_strips(c);
+            record_start();
+            forget_state();
+            D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+            g_glass_solid = k == 0;
+            draw_words(c, 2, shaders);
+            g_glass_solid = 0;
+        }
+        D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    } else if (c->strip_count && c->strip_vertices && shaders) {
+        world_strips(c);
+    }
+
     /* The pictures the game's callbacks put in the world, in its order. */
     if (c->quad_count && shaders)
         world_quads(c);
@@ -4463,7 +4552,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)(frames * 1000 / span), (unsigned long)(spent / frames), (unsigned long)nvis,
                   (unsigned long)g_w.h.instances.count, (unsigned long)g_draws, (unsigned long)mobys_drawn,
                   (unsigned long)c->moby_count, (unsigned long)mobys_posed, (unsigned long)(g_posed_vertices / frames),
-                  (unsigned long)cells_run, (unsigned long)words_drawn, (unsigned long)words_run, (unsigned long)g_shrubs_hidden,
+                  (unsigned long)cells_run, (unsigned long)g_words_drawn, (unsigned long)g_words_run, (unsigned long)g_shrubs_hidden,
                   (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);

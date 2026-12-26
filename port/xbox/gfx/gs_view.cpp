@@ -1876,7 +1876,82 @@ struct Translator::Impl {
         out->stats.chain_broken = true;
     }
 
+    // The strip being unpacked for VU1: its GIF tag at address 0, then ST (V2-32) at 1, colours
+    // (V4-8) at 2, positions (V3-32) at 3, drawn by the next MSCAL. Read as the desktop port's
+    // ListDecoder does (game/common/frontend/frame.cpp, note_strip_unpack and unpacked_strip).
+    struct {
+        bool tag = false;
+        std::uint32_t prim = 0, count = 0;
+        const std::uint32_t *st = nullptr, *rgba = nullptr, *xyz = nullptr;
+    } strip;
+
+    void strip_unpack(std::uint32_t at, std::uint32_t vn, std::uint32_t vl, std::uint32_t count, const std::uint32_t* w) {
+        if (at == 0 && vn == 3 && vl == 0 && count == 1) {
+            // The colours and positions of the strip just drawn are still in VU1's memory: water's
+            // second layer sends its ST alone.
+            const std::uint32_t was = strip.count;
+            strip.count = w[0] & 0x7FFF;
+            strip.st = nullptr;
+            if (strip.count != was) {
+                strip.rgba = strip.xyz = nullptr;
+            }
+            const std::uint32_t pre = (w[1] >> 14) & 1;
+            strip.prim = pre != 0 ? (w[1] >> 15) & 0x7FF : static_cast<std::uint32_t>(prim);
+            strip.tag = pre != 0 && (strip.prim & 7) == 4 && strip.count >= 3;
+        } else if (strip.tag && count == strip.count) {
+            if (at == 1 && vn == 1 && vl == 0) {
+                strip.st = w;
+            } else if (at == 2 && vn == 3 && vl == 2) {
+                strip.rgba = w;
+            } else if (at == 3 && vn == 2 && vl == 0) {
+                strip.xyz = w;
+            }
+        }
+    }
+
+    void strip_draw() {
+        const bool whole = strip.tag && strip.st != nullptr && strip.rgba != nullptr && strip.xyz != nullptr;
+        strip.tag = false;
+        if (!whole || unseen || out->strip_vertices.size() + strip.count > kStripVertices || out->strips.size() >= kStrips) {
+            return;
+        }
+        const u64 prim_was = prim;
+        const std::uint32_t target_was = target_now;
+        prim = strip.prim;
+        bool skip = false;
+        Strip s;
+        s.state = state_now(skip);
+        const auto te = gs::Test::decode(context().test);
+        const auto zb = gs::Zbuf::decode(context().zbuf);
+        const auto al = gs::Alpha::decode(context().alpha);
+        const bool screen = target_now == 0;
+        s.fogged = prim_attr(5);
+        prim = prim_was;
+        target_now = target_was;
+        if (skip || !screen || (s.state.texture & kTargetTexture) != 0) {
+            return;
+        }
+        // Its depth: not written where the alpha test always fails and then keeps the colour alone
+        // (the pools), written by a sea (blended by a FIX past three quarters: effects.cpp's
+        // liquid_strip) or an unblended strip.
+        const bool colour_only = te.ate && static_cast<int>(te.atst) == 0
+                                 && (static_cast<int>(te.afail) == 1 || static_cast<int>(te.afail) == 3);
+        const bool sea = al.a == 0 && al.b == 1 && al.c == 2 && al.d == 1 && al.fix > 0x60;
+        s.state.depth_write = !colour_only && !zb.zmsk && (sea || !s.state.blend);
+        s.first = static_cast<std::uint32_t>(out->strip_vertices.size());
+        s.count = strip.count;
+        out->strip_vertices.resize(s.first + s.count);
+        StripVertex* v = &out->strip_vertices[s.first];
+        for (std::uint32_t k = 0; k < s.count; ++k) {
+            std::memcpy(&v[k].x, strip.xyz + k * 3, 12);
+            v[k].rgba = strip.rgba[k];
+            std::memcpy(&v[k].s, strip.st + k * 2, 8);
+        }
+        out->strips.push_back(s);
+    }
+
     void run_vif() {
+        strip = {};
         std::size_t i = 0;
         std::uint32_t cl = 1, wl = 1;
         const std::size_t n = words.size();
@@ -1901,6 +1976,9 @@ struct Translator::Impl {
                 const std::uint32_t count = num == 0 ? 256 : num;
                 const std::uint32_t read = wl <= cl ? count : cl * (count / wl) + std::min(count % wl, cl);
                 const std::uint32_t bits = (32u >> vl) * (vn + 1) * read;
+                if ((imm & 0x3FF) <= 3 && i + (bits + 31) / 32 <= n) {
+                    strip_unpack(imm & 0x3FF, vn, vl, count, &words[i]);
+                }
                 i += (bits + 31) / 32;
                 continue;
             }
@@ -1912,6 +1990,15 @@ struct Translator::Impl {
                 case 0x14:
                 case 0x15:
                 case 0x17:
+                    if (out->first_vu < 0) {
+                        out->first_vu = static_cast<int>(out->draws.size());
+                        split_next = true;
+                    }
+                    if (strip.tag) {
+                        strip_draw();
+                    } else {
+                        strip = {};
+                    }
                     ++out->stats.vu_calls;
                     break;
                 case 0x20:
@@ -2009,6 +2096,9 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     out.draws.clear();
     out.targets.clear();
     out.world_at = -1;
+    out.first_vu = -1;
+    out.strips.clear();
+    out.strip_vertices.clear();
     out.stats = FrameStats{};
     ++m->frame_no;
     m->forget_screens();

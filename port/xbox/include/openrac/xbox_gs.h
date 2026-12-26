@@ -102,6 +102,13 @@ typedef struct openrac_gs_quad {
     openrac_gs_draw state;
 } openrac_gs_quad;
 
+#define OPENRAC_GS_STRIPS 128
+typedef struct openrac_gs_strip_vertex {
+    float x, y, z;
+    uint32_t colour; /* 0xAARRGGBB, 0x80 whole */
+    float u, v;
+} openrac_gs_strip_vertex;
+
 typedef struct openrac_gs_world {
     int32_t level, world_at, valid;
     float eye[3], forward[3], left[3], up[3];
@@ -137,6 +144,12 @@ typedef struct openrac_gs_world {
     openrac_gs_own own[OPENRAC_GS_OWN];
     uint32_t quad_count;
     openrac_gs_quad quads[OPENRAC_GS_QUADS];
+    /* The game's own triangle strips in its world: water, seas, lava, overlays with scrolling
+     * textures (gfx/gs_view.h's Strip). Each its state, `count` vertices from `first`, own 1 when
+     * the GS's fog is on it. The vertices are the frame's own copy (gs_d3d.c). */
+    uint32_t strip_count, strip_vertex_count;
+    openrac_gs_draw strips[OPENRAC_GS_STRIPS];
+    const openrac_gs_strip_vertex *strip_vertices;
     uint32_t fog_colour;
     float fog_near, fog_far, fog_near_f, fog_far_f;
 } openrac_gs_world;
