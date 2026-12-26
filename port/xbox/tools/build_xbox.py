@@ -26,6 +26,8 @@ PORT = ROOT / "port"
 GEN = ROOT / "build/hostgen/rac1-pal"
 GENERATED = PORT / "build/headless/generated"
 OUT = ROOT / "build/xbox/rac1-pal"
+# The picture for the XBE's icon, if you have put one there (make_title_image.py); not in git.
+ICON = ROOT / "build/xbox/icon/title.png"
 
 LLVM = Path(os.environ.get("RXDK_LLVM", "/opt/rxdk/llvm/xbox-linux-x64"))
 SDK = Path(os.environ.get("RXDK_SDK", Path.home() / ".local/share/rxdk/sdk"))
@@ -210,7 +212,13 @@ def main():
     print(f"linked {exe} ({exe.stat().st_size // 1024} KB)")
 
     ib = OUT / "imagebuild.json"
-    ib.write_text(json.dumps({"stackSize": 0x100000, "debug": False, "noLogo": True, "noLibWarn": True}))
+    options = {"stackSize": 0x100000, "debug": False, "noLogo": True, "noLibWarn": True}
+    if ICON.exists():
+        title = OUT / "titleimage.xbx"
+        subprocess.run([sys.executable, str(PORT / "xbox/tools/make_title_image.py"), str(ICON), str(title)],
+                       check=True)
+        options["titleImage"] = str(title)
+    ib.write_text(json.dumps(options))
     xbe = OUT / "default.xbe"
     env = dict(os.environ, DOTNET_ROOT=os.environ.get("DOTNET_ROOT", "/opt/dotnet"))
     r = subprocess.run([str(TOOLS / "Rxdk.Cli"), "make-xbe", "--exe", str(exe), "--image-build", str(ib),

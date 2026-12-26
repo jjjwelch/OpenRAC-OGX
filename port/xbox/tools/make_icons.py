@@ -170,6 +170,7 @@ def draw_disk(c):
 # The game's text prints the button cells at about 1.45 times their colour (the grey of its text
 # colour over 0x80), so the cells are written that much darker.
 TEXT_LIGHT = 0.69
+Y_CELL = 2  # written as drawn (main)
 
 
 def texels(s, light=1.0):
@@ -436,7 +437,9 @@ def main():
     cells = [
         round_button("A", (0.10, 0.34, 0.04), (0.24, 0.60, 0.10), (0.50, 0.82, 0.28), (1, 1, 1, 1)),
         round_button("X", (0.05, 0.14, 0.45), (0.12, 0.30, 0.74), (0.38, 0.58, 0.95), (1, 1, 1, 1)),
-        round_button("Y", (0.50, 0.34, 0.00), (0.80, 0.60, 0.04), (0.98, 0.84, 0.30), (1, 1, 1, 1)),
+        # Brighter than the rest: the prompts in play ("Go to ...") print the cells as they are, and
+        # it looked dull there. Its middle is flatter, for the letter to show in the menus.
+        round_button("Y", (0.48, 0.33, 0.00), (0.72, 0.53, 0.03), (0.80, 0.62, 0.10), (1, 1, 1, 1)),
         round_button("B", (0.42, 0.03, 0.03), (0.72, 0.10, 0.08), (0.94, 0.38, 0.32), (1, 1, 1, 1)),
         trigger("L"),
         small_button((0.04, 0.04, 0.04), (0.50, 0.50, 0.50)),
@@ -447,7 +450,8 @@ def main():
     lines = ["// Written by port/xbox/tools/make_icons.py: do not edit. Texels 0xAABBGGRR, alpha 255 opaque."]
     for name, surfaces in pictures:
         light = TEXT_LIGHT if name == "kButtonCells" else 1.0
-        t = [v for s in surfaces for v in texels(s, light)]
+        t = [v for i, s in enumerate(surfaces)
+             for v in texels(s, 1.0 if name == "kButtonCells" and i == Y_CELL else light)]
         lines.append(f"static const std::uint32_t {name}[{len(t)}] = {{")
         lines += ["    " + ",".join("0x%Xu" % v for v in t[i:i + 12]) + "," for i in range(0, len(t), 12)]
         lines.append("};")
