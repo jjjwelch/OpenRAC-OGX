@@ -43,7 +43,9 @@ COMMON = [
     # Floats in SSE, not x87: single precision as on the EE and the port's other hosts, the
     # game thread's SSE rounding toward zero (openrac_ee_float_mode), and faster.
     "-target", "i686-pc-windows-gnu", "-march=pentium3", "-mfpmath=sse", "-mlong-double-64",
-    "-O2", "-g0",
+    # Globals are read directly: MinGW's default goes through a pointer to each (.refptr), in case
+    # it is another DLL's, and the game's code reads the runtime's all the time.
+    "-O2", "-g0", "-fno-auto-import",
     # Not -ffreestanding / -fno-builtin (RXDK's recipe has them): with them every small memcpy
     # (the port reads game memory through 4-byte ones), memset and sqrtf is a call into picolibc's
     # byte-at-a-time routines; the compiler's builtins are what the port is written for.
@@ -69,6 +71,10 @@ C = ["-std=gnu11"]
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Replaced by xbox/game/picture_blend.c, which calls it for what it leaves.
          "gen/overlays/shared/vu0_entity_transforms.c": ["-Dfunc_L02_00250C78=func_L02_00250C78__game"],
+         # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
+         "gen/overlays/shared/level_runtime_and_menus.c": [
+             "-Dfunc_L00_00299250=openrac_xbox_level_play", "-Dfunc_L00_0029A300=openrac_xbox_level_scene",
+             "-Dfunc_L00_001F91B0=openrac_xbox_level_play_draw", "-Dfunc_001F45F0=openrac_xbox_level_scene_draw"],
          # Platform C that includes <xtl.h> sees the SDK's Windows (and links its device libraries).
          "xbox/platform/console.c": ["-D_WIN32=1"],
          "xbox/platform/pad_xbox.c": ["-D_WIN32=1"],

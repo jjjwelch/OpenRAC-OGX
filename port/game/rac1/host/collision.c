@@ -1632,7 +1632,12 @@ typedef struct {
 } LineCell;
 
 #define DDA_MAX 256
+#if defined(OPENRAC_XBOX)
+/* No expanded arena there, and the lists here are 2.7 MB with it. */
+#define EXTENDED_DDA_MAX DDA_MAX
+#else
 #define EXTENDED_DDA_MAX 32768
+#endif
 /* The line's cells in walk order, sized for an expanded arena's longer walk. Only the game
  * thread uses it. */
 static LineCell g_list[3 * EXTENDED_DDA_MAX + 2];

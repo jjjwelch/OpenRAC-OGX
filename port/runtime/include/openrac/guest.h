@@ -130,7 +130,14 @@ __extension__ typedef unsigned __int128 openrac_u128;
 
 /* Where game memory starts in the host's address space. Set once by the
  * runtime before any game code runs. */
+#if defined(OPENRAC_XBOX)
+/* The original Xbox: always the same place (memory.cpp, which says so if it cannot be had), so it
+ * is written into the code instead of read for each access. */
+#define OPENRAC_XBOX_GUEST_BASE 0x08000000u
+#define openrac_guest_base ((uint8_t*)OPENRAC_XBOX_GUEST_BASE)
+#else
 extern OPENRAC_GUEST_GLOBAL uint8_t* openrac_guest_base;
+#endif
 /* Active guest RAM size: 32 MiB normally, larger only for an expanded-level mount. */
 extern OPENRAC_GUEST_GLOBAL uint32_t openrac_guest_ram_size;
 
@@ -225,6 +232,21 @@ extern OPENRAC_GUEST_GLOBAL gaddr openrac_guest_sp;
 /* Reserves `size` bytes on the game stack, aligned to 16, and returns their address. Ends the
  * program when the stack is full. */
 gaddr openrac_guest_frame(uint32_t size);
+#if defined(OPENRAC_XBOX) && !defined(OPENRAC_GUEST_FRAME_FUNCTION)
+/* In place, a few instructions; the function above for the full stack and its report. */
+static inline gaddr openrac_guest_frame_here_(uint32_t size) {
+    const gaddr sp = (openrac_guest_sp - size) & ~0xFu;
+
+    if (__builtin_expect(sp - GUEST_STACK_BOTTOM > GUEST_STACK_TOP - GUEST_STACK_BOTTOM, 0)) {
+        return openrac_guest_frame(size);
+    }
+
+    openrac_guest_sp = sp;
+
+    return sp;
+}
+#define openrac_guest_frame(size) openrac_guest_frame_here_(size)
+#endif
 
 /* Gives a frame back: puts the stack pointer at `*saved`, its value before the frame. GFRAME's
  * cleanup calls it. */

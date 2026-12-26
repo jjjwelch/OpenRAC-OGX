@@ -194,6 +194,11 @@ uint32_t openrac_xbox_gs_drawn(void);
 /* Whether the last frame submitted is still waiting for the picture to take it: a new one would
  * only replace it, so the producer can skip the work of making one. */
 int openrac_xbox_gs_waiting(void);
+/* Whether it waits because the picture is still busy with an earlier one: 0 once the picture will
+ * take it as soon as it gets the processor. */
+int openrac_xbox_gs_behind(void);
+/* Gives the processor to the picture's thread for `ms`. */
+void openrac_xbox_yield_ms(unsigned ms);
 
 /* Memory for `bytes` could not be had: some of the level's drawing lists are let go. Whether any
  * memory came back. */

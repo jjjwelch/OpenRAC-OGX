@@ -54,65 +54,38 @@ int openrac_ps2_eq(float a, float b);
 float openrac_ps2_itof(int32_t i);
 int32_t openrac_ps2_ftoi(float x);
 
-/* On the Xbox, the common cases of add, sub and mul inline in the hardware's own arithmetic:
-   the game thread's SSE runs toward zero with denormal results flushed
-   (openrac_ee_float_mode), which gives the EE's result exactly when both operands are ordinary
-   numbers (exponents 1 to 254), the result cannot reach exponent 255 (an ordinary number on the
-   EE, an overflow on the host), and the adder's dropped bits are dropped first. Anything else
-   takes the functions above. Checked against them bit for bit (tests/ps2float_fast.c). */
+/* On the Xbox, add, sub and mul are the hardware's own: the game thread's SSE runs toward zero with
+   denormal results flushed (openrac_ee_float_mode), so a result is the EE's but for the bits its
+   adder drops before it adds (the last binary digit, now and then). A result out of the ordinary
+   (the EE has no infinity or NaN), or from such an operand, is the functions' above. Exact until
+   boot129, which tested each operand's exponent and masked the dropped bits: the game's vector and
+   collision code spent more on that than on the sums, and took the functions for every zero. */
 #if defined(OPENRAC_XBOX) && defined(__SSE_MATH__) && !defined(OPENRAC_PS2FLOAT_NO_FAST)
-static inline uint32_t openrac_ps2_bits_(float f) {
-    uint32_t u;
-    __builtin_memcpy(&u, &f, 4);
-    return u;
-}
-
-static inline float openrac_ps2_float_(uint32_t u) {
-    float f;
-    __builtin_memcpy(&f, &u, 4);
-    return f;
-}
-
 static inline float openrac_ps2_add_fast_(float a, float b) {
-    const uint32_t ua = openrac_ps2_bits_(a), ub = openrac_ps2_bits_(b);
-    const uint32_t ea = (ua >> 23) & 0xFF, eb = (ub >> 23) & 0xFF;
-    /* Both ordinary, and the larger below 254 so that a carry cannot reach 255. */
-    if (__builtin_expect(ea - 1u < 253u && eb - 1u < 253u, 1)) {
-        uint32_t d, lo;
-        float hi;
-        if (ea >= eb) {
-            d = ea - eb;
-            hi = a;
-            lo = ub;
-        } else {
-            d = eb - ea;
-            hi = b;
-            lo = ua;
-        }
-        if (d >= 25) {
-            return hi;
-        }
-        if (d >= 2) {
-            lo &= ~((1u << (d - 1)) - 1u);
-        }
-        return hi + openrac_ps2_float_(lo);
-    }
-    return (openrac_ps2_add)(a, b);
+    const float r = a + b;
+    return __builtin_expect(__builtin_fabsf(r) < 1e38f, 1) ? r : (openrac_ps2_add)(a, b);
 }
 
 static inline float openrac_ps2_sub_fast_(float a, float b) {
-    return openrac_ps2_add_fast_(a, openrac_ps2_float_(openrac_ps2_bits_(b) ^ 0x80000000u));
+    const float r = a - b;
+    return __builtin_expect(__builtin_fabsf(r) < 1e38f, 1) ? r : (openrac_ps2_sub)(a, b);
 }
 
 static inline float openrac_ps2_mul_fast_(float a, float b) {
-    const uint32_t ea = (openrac_ps2_bits_(a) >> 23) & 0xFF, eb = (openrac_ps2_bits_(b) >> 23) & 0xFF;
-    /* Both ordinary, and the product's exponent (ea + eb - 127, or one more) within 1 to 254. */
-    if (__builtin_expect(ea - 1u < 254u && eb - 1u < 254u && ea + eb - 128u <= 252u, 1)) {
-        return a * b;
-    }
-    return (openrac_ps2_mul)(a, b);
+    const float r = a * b;
+    return __builtin_expect(__builtin_fabsf(r) < 1e38f, 1) ? r : (openrac_ps2_mul)(a, b);
 }
 
+static inline float openrac_ps2_itof_fast_(int32_t i) {
+    return (float)i;
+}
+
+static inline int32_t openrac_ps2_ftoi_fast_(float x) {
+    return __builtin_expect(__builtin_fabsf(x) < 2147483000.0f, 1) ? (int32_t)x : (openrac_ps2_ftoi)(x);
+}
+
+#define openrac_ps2_itof(i) openrac_ps2_itof_fast_(i)
+#define openrac_ps2_ftoi(x) openrac_ps2_ftoi_fast_(x)
 #define openrac_ps2_add(a, b) openrac_ps2_add_fast_((a), (b))
 #define openrac_ps2_sub(a, b) openrac_ps2_sub_fast_((a), (b))
 #define openrac_ps2_mul(a, b) openrac_ps2_mul_fast_((a), (b))

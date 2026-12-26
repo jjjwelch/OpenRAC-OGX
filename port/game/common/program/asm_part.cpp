@@ -153,6 +153,10 @@ extern "C" void* openrac_asm_external(void* fn, const char* name) {
 // Where the runtime's globals are, for a part on Android, where they are the game's own
 // (guest.h OPENRAC_PART_GLOBALS).
 extern "C" void* openrac_asm_global(const char* name) {
+#if defined(OPENRAC_XBOX)
+    // No parts there, and game memory's base is a constant.
+    (void)name;
+#else
 // One check a global: its name with the openrac_ prefix gives its address.
 #define OPENRAC_PART_ADDRESS(type, field)                                                          \
     if (std::strcmp(name, "openrac_" #field) == 0) {                                               \
@@ -160,6 +164,7 @@ extern "C" void* openrac_asm_global(const char* name) {
     }
     OPENRAC_PART_GLOBALS(OPENRAC_PART_ADDRESS)
 #undef OPENRAC_PART_ADDRESS
+#endif
 
     return nullptr;
 }

@@ -316,7 +316,13 @@ int openrac_lib_sceSifDmaStat(unsigned int id) {
  * (IOP_stash_daemon, RPC server 0x11) keeps data the game sends with
  * sceSifSetDma and fetches back by RPC. Nothing else of the IOP is modelled. */
 #define IOP_BYTES (2u * 1024 * 1024)
+#if defined(OPENRAC_XBOX)
+/* In the port's region for imported worlds, which that console never has: its pages come as they
+ * are first touched (memory.cpp), and the game touches few of these. */
+#define iop_memory ((uint8_t*)G(GUEST_PORT_WORLDS + 0x00C00000u))
+#else
 static uint8_t iop_memory[IOP_BYTES];
+#endif
 
 /* sceSifSetDma(transfers, count): each transfer is {source, destination,
  * size, attributes}, the destination an address in the IOP's memory. */
@@ -366,7 +372,7 @@ typedef struct {
     handler intc[MAX_HANDLERS];
     handler dmac[MAX_HANDLERS];
     gaddr vsync_callback;
-    uint8_t iop_memory[IOP_BYTES];
+    uint8_t iop_bytes[IOP_BYTES];
     gaddr rpc_client[RPC_CLIENTS];
     unsigned int rpc_server[RPC_CLIENTS];
     unsigned int sif_bind_calls;
@@ -396,7 +402,7 @@ int openrac_game_snapshot_extra_save(void* out, size_t capacity) {
     memcpy(state->intc, intc, sizeof(intc));
     memcpy(state->dmac, dmac, sizeof(dmac));
     state->vsync_callback = vsync_callback;
-    memcpy(state->iop_memory, iop_memory, sizeof(iop_memory));
+    memcpy(state->iop_bytes, iop_memory, IOP_BYTES);
     memcpy(state->rpc_client, rpc_client, sizeof(rpc_client));
     memcpy(state->rpc_server, rpc_server, sizeof(rpc_server));
     state->sif_bind_calls = sif_bind_calls;
@@ -444,7 +450,7 @@ int openrac_game_snapshot_extra_load(const void* in, size_t size) {
     memcpy(intc, state->intc, sizeof(intc));
     memcpy(dmac, state->dmac, sizeof(dmac));
     vsync_callback = state->vsync_callback;
-    memcpy(iop_memory, state->iop_memory, sizeof(iop_memory));
+    memcpy(iop_memory, state->iop_bytes, IOP_BYTES);
     memcpy(rpc_client, state->rpc_client, sizeof(rpc_client));
     memcpy(rpc_server, state->rpc_server, sizeof(rpc_server));
     sif_bind_calls = state->sif_bind_calls;

@@ -56,6 +56,11 @@ static Frame *g_next_p = &g_frame_a, *g_now_p = &g_frame_b;
 #define g_next (*g_next_p)
 #define g_now (*g_now_p)
 static int g_next_fresh;
+/* The picture has nothing to draw: it waits for a frame (fresh_wait). */
+static volatile LONG g_idle;
+/* When it took its frame, and how long one takes it (from one to where it looks for the next). */
+static volatile DWORD g_busy_since, g_busy_ms;
+static HANDLE g_fresh_event;
 static DWORD g_last_submit;
 static Upload *g_uploads;
 static uint32_t g_nup, g_capup;
@@ -66,6 +71,7 @@ static uint32_t g_nev, g_capev;
 static void box_init(void) {
     if (InterlockedCompareExchange((LONG *)&g_box_ready, 2, 0) == 0) {
         InitializeCriticalSection(&g_box);
+        g_fresh_event = CreateEvent(NULL, FALSE, FALSE, NULL);
         InterlockedExchange((LONG *)&g_box_ready, 1);
     }
     while (g_box_ready != 1)
@@ -146,6 +152,21 @@ int openrac_xbox_gs_waiting(void) {
         g_last_submit = GetTickCount();
     LeaveCriticalSection(&g_box);
     return waiting;
+}
+
+/* A drawn tick's frame is sent a tick from now: it is worth drawing when the picture will have
+ * taken the one waiting by then, going by how long its last few frames took. */
+int openrac_xbox_gs_behind(void) {
+    DWORD spent, left;
+    if (!openrac_xbox_gs_waiting() || g_idle)
+        return 0;
+    spent = GetTickCount() - g_busy_since;
+    left = spent < g_busy_ms ? g_busy_ms - spent : g_busy_ms / 4;
+    return left > 12;
+}
+
+void openrac_xbox_yield_ms(unsigned ms) {
+    Sleep(ms);
 }
 
 uint32_t openrac_xbox_gs_drawn(void) {
@@ -306,6 +327,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         g_last_submit = GetTickCount();
     }
     LeaveCriticalSection(&g_box);
+    SetEvent(g_fresh_event);
 }
 
 /* The game is loading another level: the one drawn is let go, its memory back before the next
@@ -1082,6 +1104,24 @@ static void drop_textures(uint32_t *ids, uint32_t n) {
     free(ids);
 }
 
+/* Nothing new to draw: the last picture stays on the screen, and is not drawn again. Until boot129 it
+ * was, over and over, in time the game's thread did not need just then and the next picture might
+ * have had. A tenth of a second at most, for the log over the picture and the checks below. */
+static void fresh_wait(void) {
+    const DWORD t0 = GetTickCount();
+    if (g_busy_since != 0) {
+        const DWORD took = t0 - g_busy_since;
+        g_busy_ms = took > 250 ? 250 : (3 * g_busy_ms + took + 2) / 4;
+    }
+    g_busy_since = 0;
+    if (g_last_submit == 0 || t0 - g_last_submit > 500)
+        return;
+    InterlockedExchange(&g_idle, 1);
+    while (!g_next_fresh && !g_release_wanted && !g_snap_wanted && !g_snap_due && GetTickCount() - t0 < 100)
+        WaitForSingleObject(g_fresh_event, 10);
+    InterlockedExchange(&g_idle, 0);
+}
+
 int openrac_xbox_gs_render(void *device) {
     uint32_t nup = 0, nev = 0, i;
     Upload *ups = NULL;
@@ -1105,6 +1145,7 @@ int openrac_xbox_gs_render(void *device) {
         openrac_xbox_world_release();
         InterlockedExchange(&g_release_wanted, 0);
     }
+    fresh_wait();
     /* The last world drawn: before the next frame takes its place. */
     if (InterlockedCompareExchange(&g_snap_due, 0, 2) == 2)
         snapshot_draw(g_now_p ? &g_now.world : NULL);
@@ -1125,6 +1166,7 @@ int openrac_xbox_gs_render(void *device) {
         g_now_p = g_next_p;
         g_next_p = t;
         g_next_fresh = 0;
+        g_busy_since = GetTickCount();
     }
     ups = g_uploads;
     nup = g_nup;

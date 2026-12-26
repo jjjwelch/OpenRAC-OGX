@@ -9,6 +9,7 @@
 // Sources: the MIPS instruction encodings it decodes are the R5900's (documented: the MIPS IV
 // instruction set).
 
+#define OPENRAC_GUEST_FRAME_FUNCTION 1  // openrac_guest_frame itself is here
 #include "openrac/guest.h"
 
 #include <algorithm>
@@ -1027,6 +1028,23 @@ uint64_t openrac_guest_call_regs(
     const openrac_host_fn fn = openrac_guest_function(address);
 
     *result = 0.0f;
+
+#if defined(OPENRAC_XBOX)
+    // The thunks found here, by function: the look-up below is a hash table's.
+    struct KeptThunk {
+        openrac_host_fn fn;
+        openrac_regs_thunk thunk;
+    };
+    static KeptThunk kept[256];
+    KeptThunk& k = kept[(reinterpret_cast<std::uintptr_t>(fn) >> 4) & 255];
+    if (k.fn == fn) {
+        return k.thunk(ints, floats, result);
+    }
+    if (auto it = g_functions.thunks.find(fn); it != g_functions.thunks.end()) {
+        k = KeptThunk{fn, it->second};
+        return it->second(ints, floats, result);
+    }
+#endif
 
     // A game function has a thunk that loads its arguments from the registers.
     if (auto it = g_functions.thunks.find(fn); it != g_functions.thunks.end()) {

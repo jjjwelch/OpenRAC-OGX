@@ -45,7 +45,9 @@
 // guest.h's globals for C: the reservation's base and main RAM's size, set once by Memory::create
 // before the game runs.
 extern "C" {
+#if !defined(OPENRAC_XBOX)
 std::uint8_t* openrac_guest_base = nullptr;
+#endif
 std::uint32_t openrac_guest_ram_size = GUEST_RAM_SIZE;
 }
 
@@ -116,7 +118,7 @@ std::uint32_t round_up(std::uint32_t size, std::uint32_t page) {
 // spent, and a write through one view is read through the others. The kernel uses 4 MB pages for
 // its own memory, so the processor has them turned on.
 namespace {
-constexpr std::uintptr_t kXboxGuestBase = 0x08000000u;
+constexpr std::uintptr_t kXboxGuestBase = OPENRAC_XBOX_GUEST_BASE;
 // The page directory as the Xbox kernel maps it (ntos/i386.h, PDE_BASE).
 constexpr std::uintptr_t kXboxPdeBase = 0xC0300000u;
 constexpr std::uint32_t kLargePage = 0x400000u;
@@ -725,7 +727,9 @@ Memory& Memory::create(std::uint32_t ram_size) {
     g_memory = new Memory();
     g_memory->m_ram_size = ram_size;
     g_memory->map_all();
+#if !defined(OPENRAC_XBOX)
     openrac_guest_base = g_memory->m_base;
+#endif
     openrac_guest_ram_size = ram_size;
     g_memory->clear();
 

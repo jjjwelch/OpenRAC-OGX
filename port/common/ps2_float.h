@@ -129,7 +129,7 @@ inline u32 pack32(u32 sign, u32 mag, int lsb_exp) {
 
 }  // namespace detail
 
-inline u32 mul(u32 a, u32 b) {
+inline u32 mul_exact(u32 a, u32 b) {
     const u32 sign = (a ^ b) & kSign;
     const int ea = static_cast<int>((a >> 23) & 0xff);
     const int eb = static_cast<int>((b >> 23) & 0xff);
@@ -161,7 +161,7 @@ inline u32 mul(u32 a, u32 b) {
     return sign | static_cast<u32>(e) << 23 | (m & 0x7f'ffff);
 }
 
-inline u32 add(u32 a, u32 b) {
+inline u32 add_exact(u32 a, u32 b) {
     const int ea = static_cast<int>((a >> 23) & 0xff);
     const int eb = static_cast<int>((b >> 23) & 0xff);
 
@@ -199,6 +199,28 @@ inline u32 add(u32 a, u32 b) {
     return detail::pack32(sum < 0 ? kSign : 0, magnitude, (ea >= eb ? eb : ea) + s);
 }
 
+#if defined(OPENRAC_XBOX) && defined(__SSE_MATH__)
+// The original Xbox: the hardware's, but for a result out of the ordinary (openrac/ps2float.h's
+// note). The last binary digit may differ.
+inline u32 mul(u32 a, u32 b) {
+    const f32 r = to_float(a) * to_float(b);
+    return __builtin_fabsf(r) < 1e38f ? bits(r) : mul_exact(a, b);
+}
+
+inline u32 add(u32 a, u32 b) {
+    const f32 r = to_float(a) + to_float(b);
+    return __builtin_fabsf(r) < 1e38f ? bits(r) : add_exact(a, b);
+}
+#else
+inline u32 mul(u32 a, u32 b) {
+    return mul_exact(a, b);
+}
+
+inline u32 add(u32 a, u32 b) {
+    return add_exact(a, b);
+}
+#endif
+
 inline u32 sub(u32 a, u32 b) {
     return add(a, b ^ kSign);
 }
@@ -218,7 +240,13 @@ inline u32 rsqrt(u32 a, u32 b) {
 u32 itof12(s32 i);
 
 // Returns the signed integer `i` as a float (ITOF0); integers wider than 24 bits truncate.
+#if defined(OPENRAC_XBOX) && defined(__SSE_MATH__)
+inline u32 itof0(s32 i) {
+    return bits(static_cast<f32>(i));
+}
+#else
 u32 itof0(s32 i);
+#endif
 
 // Returns the larger of a and b (MAX), comparing sign and magnitude as the units do.
 u32 max(u32 a, u32 b);

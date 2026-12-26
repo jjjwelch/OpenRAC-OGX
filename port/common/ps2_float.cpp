@@ -97,6 +97,7 @@ u32 itof12(s32 i) {
     return pack(i < 0 ? kSign : 0, magnitude, 127 + 23 - 12);
 }
 
+#if !(defined(OPENRAC_XBOX) && defined(__SSE_MATH__))
 u32 itof0(s32 i) {
     // Zero has no top bit for pack(); it is +0.
     if (i == 0) {
@@ -110,6 +111,7 @@ u32 itof0(s32 i) {
     // Bit 23 of the magnitude is worth 2^23, biased by 127.
     return pack(i < 0 ? kSign : 0, magnitude, 127 + 23);
 }
+#endif
 
 f32 to_host(u32 x) {
     // Exponent 255 is an ordinary number on the console (documented); the host would read it as

@@ -15,13 +15,18 @@
 
 /* Who copies how much: each call's return address and bytes, in a small table that the profile
  * line reads every 10 s (openrac_xbox_copy_report). Racy between threads; it only counts. */
+#ifdef OPENRAC_COUNT_COPIES
 #define COPY_SLOTS 512
+#else
+#define COPY_SLOTS 1
+#endif
 static struct {
     uintptr_t at;
     uint32_t bytes, calls;
 } g_copies[COPY_SLOTS];
 static uint32_t g_copy_total;
 
+#ifdef OPENRAC_COUNT_COPIES /* 1.3% of the game thread's time */
 static void count_copy(uintptr_t at, size_t n) {
     unsigned h = (unsigned)((at * 2654435761u) >> 23) & (COPY_SLOTS - 1), i;
     g_copy_total += (uint32_t)n;
@@ -35,6 +40,10 @@ static void count_copy(uintptr_t at, size_t n) {
         }
     }
 }
+
+#else
+#define count_copy(at, n) ((void)0)
+#endif
 
 /* The biggest copiers since the last report, as text; the counts start again. */
 int openrac_xbox_copy_report(char *out, size_t size, unsigned frames) {
