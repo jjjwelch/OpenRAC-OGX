@@ -58,6 +58,7 @@
 
 #if defined(OPENRAC_XBOX)
 void openrac_xbox_log_info(const char* text); /* xbox/platform/xbox_main.cpp */
+#include "openrac/xbox_storage.h"
 #endif
 
 /* The command numbers sceMcSync reports. */
@@ -82,6 +83,7 @@ enum {
 #define MC_NOT_FOUND (-4)
 #define MC_EXISTS (-4)
 #define MC_FAILED (-5)
+#define MC_FULL (-3)
 /* A missing or empty name: the library refuses it before it starts a command
  * (sceMcOpen func_001238B0, and through it sceMcMkdir, sceMcGetDir
  * func_001241F0, sceMcDelete func_00124410 test it once they hold the
@@ -1198,6 +1200,110 @@ static void keep_folder_before_delete(const char* path) {
     }
 }
 
+#if defined(OPENRAC_XBOX)
+/* ---- The saves as the Xbox keeps them ----
+ *
+ * On the Xbox each of the player's saves is a save game of its own that the dashboard lists
+ * (xbox/platform/storage.c), and the card's folder holds only empty slots. A slot's file opened to
+ * read is its save's, when it has one; one opened to write is gathered here, in memory, and goes to
+ * its place whole at the close: a player's game to its save game, an empty slot to the card's folder. */
+typedef struct {
+    uint8_t* bytes; /* The file as it will be; NULL when this descriptor is no such file. */
+    long size;      /* Its length, `room` bytes at most; `at` is the place in it. */
+    long room, at;
+    int created; /* Opened to be created: the game makes its whole folder anew. */
+} gathered;
+
+static gathered gathers[MAX_FILES];
+
+/* The slot whose save the file at `path` is, when the slots are save games of their own; else -1. */
+static int apart_slot(int port, int foreign, const char* path) {
+    return port == 0 && !foreign && openrac_xbox_saves_apart() ? save_slot_of(base_name(path)) : -1;
+}
+
+/* Starts gathering slot `slot`'s file, `path` on the card, in descriptor `fd`; the open's result. */
+static int gather(int fd, int slot, const char* path, int mode) {
+    const char* apart = openrac_xbox_save_path(slot);
+    gathered* g = &gathers[fd];
+    long size = 0;
+    uint8_t* now = read_whole(apart != NULL ? apart : path, &size);
+
+    /* A folder made anew never takes a save's place: its slots are the card's own. */
+    if (now == NULL && (mode & 0x200) == 0) {
+        return MC_NOT_FOUND;
+    }
+
+    /* No room for a save: told now, as the console's card tells it. */
+    if (!openrac_xbox_save_room()) {
+        free(now);
+        return MC_FULL;
+    }
+
+    memset(g, 0, sizeof *g);
+    g->room = size > 0x10000 ? size : 0x10000;
+    g->bytes = (uint8_t*)calloc(1, (size_t)g->room);
+
+    if (g->bytes == NULL) {
+        free(now);
+        return MC_FAILED;
+    }
+
+    if (now != NULL) {
+        memcpy(g->bytes, now, (size_t)size);
+        free(now);
+    }
+
+    g->size = size;
+    g->created = (mode & 0x200) != 0;
+    snprintf(file_paths[fd], sizeof file_paths[fd], "%s", path);
+    file_written[fd] = 0;
+    file_fate[fd] = FATE_ASKED;
+    file_foreign[fd] = 0;
+    file_before[fd] = NULL;
+
+    return fd;
+}
+
+/* Ends descriptor `fd`'s gathering: what was written goes to its place. The close's result. */
+static int gathered_close(int fd) {
+    gathered* g = &gathers[fd];
+    const int slot = save_slot_of(base_name(file_paths[fd]));
+    int32_t level = 0, bolts = 0, gold_bolts = 0, seconds = 0;
+    int result = MC_OK;
+
+    /* Only written files change anything. */
+    if (file_written[fd]) {
+        if (openrac_game_play_host->save_info(
+                g->bytes, (uint32_t)g->size, &level, &bolts, &gold_bolts, &seconds
+            )) {
+            if (openrac_xbox_save_put(slot, g->bytes, (unsigned)g->size)) {
+                openrac_game_save_in_use = slot;
+                openrac_game_save_in_use_seconds = seconds;
+            } else {
+                result = MC_FAILED;
+            }
+        } else {
+            /* An empty slot. In a folder made anew the saves stay as they are; otherwise a new
+             * game begins in the slot, and its save shows no more. */
+            FILE* f = fopen(file_paths[fd], "wb");
+            const int whole = f != NULL && fwrite(g->bytes, 1, (size_t)g->size, f) == (size_t)g->size;
+
+            if (f == NULL || fclose(f) != 0 || !whole) {
+                result = MC_FAILED;
+            } else if (!g->created) {
+                openrac_xbox_save_emptied(slot);
+            }
+        }
+    }
+
+    free(g->bytes);
+    memset(g, 0, sizeof *g);
+    file_written[fd] = 0;
+
+    return result;
+}
+#endif
+
 /* What the filter makes of opening `path` with `mode`. */
 static int fate_of(const char* path, int mode) {
     /* Without the filter, or for an open that reads only, the open goes as asked. */
@@ -1245,7 +1351,11 @@ int openrac_lib_sceMcOpen(int port, int slot, gaddr name, int mode) {
     /* The first free descriptor is the file's. */
     for (int i = 0; i < MAX_FILES; i++) {
         /* A free one is taken. */
-        if (files[i] == NULL) {
+        if (files[i] == NULL
+#if defined(OPENRAC_XBOX)
+            && gathers[i].bytes == NULL
+#endif
+        ) {
             fd = i;
             break;
         }
@@ -1255,6 +1365,21 @@ int openrac_lib_sceMcOpen(int port, int slot, gaddr name, int mode) {
     if (fd < 0) {
         return finish(MC_OPEN, -7);
     }
+
+#if defined(OPENRAC_XBOX)
+    {
+        const int apart = apart_slot(port, foreign, path);
+
+        /* A save written is gathered; one read is its save game's, when the slot has one. */
+        if (apart >= 0 && (mode & (2 | 0x200)) != 0) {
+            return finish(MC_OPEN, gather(fd, apart, path, mode));
+        }
+
+        if (apart >= 0 && openrac_xbox_save_path(apart) != NULL) {
+            snprintf(path, sizeof path, "%s", openrac_xbox_save_path(apart));
+        }
+    }
+#endif
 
     FILE* f = NULL;
     int fate = foreign ? FATE_ASKED : fate_of(path, mode);
@@ -1328,6 +1453,12 @@ int openrac_lib_sceMcOpen(int port, int slot, gaddr name, int mode) {
 /* sceMcClose(fd) */
 int openrac_lib_sceMcClose(int fd) {
     trace(fd >= 0 && fd < MAX_FILES ? file_paths[fd] : "", fd);
+
+#if defined(OPENRAC_XBOX)
+    if (fd >= 0 && fd < MAX_FILES && gathers[fd].bytes != NULL) {
+        return finish(MC_CLOSE, gathered_close(fd));
+    }
+#endif
 
     /* A descriptor out of range or not open fails. */
     if (fd < 0 || fd >= MAX_FILES || files[fd] == NULL) {
@@ -1414,6 +1545,21 @@ int openrac_lib_sceMcClose(int fd) {
 
 /* sceMcSeek(fd, offset, whence) */
 int openrac_lib_sceMcSeek(int fd, int offset, int whence) {
+#if defined(OPENRAC_XBOX)
+    if (fd >= 0 && fd < MAX_FILES && gathers[fd].bytes != NULL) {
+        gathered* g = &gathers[fd];
+        const long to = offset + (whence == SEEK_CUR ? g->at : whence == SEEK_END ? g->size : 0);
+
+        /* A place before the start, or past what a save can be, is refused. */
+        if (to < 0 || to > g->room) {
+            return finish(MC_SEEK, MC_FAILED);
+        }
+
+        g->at = to;
+        return finish(MC_SEEK, (int)to);
+    }
+#endif
+
     /* A bad descriptor, or a seek that fails, fails the command. */
     if (fd < 0 || fd >= MAX_FILES || files[fd] == NULL || fseek(files[fd], offset, whence) != 0) {
         return finish(MC_SEEK, MC_FAILED);
@@ -1425,6 +1571,18 @@ int openrac_lib_sceMcSeek(int fd, int offset, int whence) {
 /* sceMcRead(fd, buffer, size) */
 int openrac_lib_sceMcRead(int fd, gaddr buffer, int size) {
     trace(fd >= 0 && fd < MAX_FILES ? file_paths[fd] : "", size);
+
+#if defined(OPENRAC_XBOX)
+    if (fd >= 0 && fd < MAX_FILES && gathers[fd].bytes != NULL) {
+        gathered* g = &gathers[fd];
+        const long left = g->size > g->at ? g->size - g->at : 0;
+        const long n = size < left ? size : left;
+
+        memcpy(G(buffer), g->bytes + g->at, (size_t)(n > 0 ? n : 0));
+        g->at += n > 0 ? n : 0;
+        return finish(MC_READ, (int)(n > 0 ? n : 0));
+    }
+#endif
 
     /* A descriptor out of range or not open fails. */
     if (fd < 0 || fd >= MAX_FILES || files[fd] == NULL) {
@@ -1441,6 +1599,23 @@ int openrac_lib_sceMcRead(int fd, gaddr buffer, int size) {
 /* sceMcWrite(fd, buffer, size) */
 int openrac_lib_sceMcWrite(int fd, gaddr buffer, int size) {
     trace(fd >= 0 && fd < MAX_FILES ? file_paths[fd] : "", size);
+
+#if defined(OPENRAC_XBOX)
+    if (fd >= 0 && fd < MAX_FILES && gathers[fd].bytes != NULL) {
+        gathered* g = &gathers[fd];
+
+        /* More than a save can be: refused. */
+        if (size < 0 || size > g->room - g->at) {
+            return finish(MC_WRITE, MC_FAILED);
+        }
+
+        memcpy(g->bytes + g->at, G(buffer), (size_t)size);
+        g->at += size;
+        g->size = g->at > g->size ? g->at : g->size;
+        file_written[fd] = 1;
+        return finish(MC_WRITE, size);
+    }
+#endif
 
     /* A descriptor out of range or not open fails. */
     if (fd < 0 || fd >= MAX_FILES || files[fd] == NULL) {

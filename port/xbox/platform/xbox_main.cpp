@@ -59,10 +59,11 @@ int main() {
     static const char hello[] = "openrac-xbox: starting Ratchet & Clank (PAL), data in D:\\data";
     openrac_xbox_console_line(hello, sizeof hello - 1);
 
-    // Saves in U: as a save game the dashboard lists; settings and logs in T: (storage.c).
+    // The saves in U:, each a save game the dashboard lists; the game's own folder, settings and logs in T:
+    // (storage.c).
     const bool save_game = openrac_xbox_cards_dir(cards_dir, sizeof cards_dir) != 0;
     char where[320];
-    std::snprintf(where, sizeof where, "openrac-xbox: saves in %s%s, settings and logs in T:\\", cards_dir,
+    std::snprintf(where, sizeof where, "openrac-xbox: the game's save folder in %s%s, settings and logs in T:\\", cards_dir,
                   save_game ? "" : " (no save game could be made)");
     openrac_xbox_console_line(where, std::strlen(where));
     openrac_xbox_sampler_start();

@@ -98,9 +98,15 @@ aliases, and plays level 1 as the 64-bit build does.
 
 ## The player's files on the console
 
-As every Xbox title: the memory cards are one save game, "Memory Card", in U: (E:\UDATA\<title id>),
-which the dashboard's memory manager lists; settings, logs and crash reports are in T:
-(E:\TDATA\<title id>). The title ID is 0x4F524331 (`build_xbox.py`).
+As every Xbox title: each of the player's saves is a save game of its own, "Save 1" to "Save 5", in U:
+(E:\UDATA\<title id>), which the dashboard lists with its own picture and can copy or delete alone;
+settings, logs, crash reports and the game's own save folder with its empty slots (T:\memcard) are in
+T: (E:\TDATA\<title id>). A slot becomes a save game when a game is first saved in it. The single
+"Memory Card" save game of earlier builds is split at the first start, and a copy of it stays in
+T:\memcard_before (`port/xbox/platform/storage.c`).
+
+The pictures come from `build/xbox/icon/save0.png` to `save4.png`, yours to supply (they are not in
+the repository); without them the dashboard shows the title's own. The title ID is 0x4F524331 (`build_xbox.py`).
 
 ## Data on the console
 

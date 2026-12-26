@@ -28,6 +28,9 @@ GENERATED = PORT / "build/headless/generated"
 OUT = ROOT / "build/xbox/rac1-pal"
 # The picture for the XBE's icon, if you have put one there (make_title_image.py); not in git.
 ICON = ROOT / "build/xbox/icon/title.png"
+# The save games' pictures beside it, save0.png to save4.png (make_save_images.py), as the C file the
+# storage takes them from; not in git either.
+SAVE_IMAGES = OUT / "save_images.c"
 
 LLVM = Path(os.environ.get("RXDK_LLVM", "/opt/rxdk/llvm/xbox-linux-x64"))
 SDK = Path(os.environ.get("RXDK_SDK", Path.home() / ".local/share/rxdk/sdk"))
@@ -173,7 +176,10 @@ def main():
         if not need.exists():
             sys.exit(f"missing {need}: run hostgen / the headless configure first (docs/port/XBOX.md)")
 
-    srcs = sources()
+    OUT.mkdir(parents=True, exist_ok=True)
+    subprocess.run([sys.executable, str(PORT / "xbox/tools/make_save_images.py"), str(ICON.parent), str(SAVE_IMAGES)],
+                   check=True)
+    srcs = sources() + [(SAVE_IMAGES, "made/save_images.c")]
     objs, errors = [], []
     with cf.ThreadPoolExecutor(args.jobs) as pool:
         for obj, err in pool.map(lambda s: compile_one(*s), srcs):
