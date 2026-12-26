@@ -212,6 +212,44 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
     }
 }
 
+/* The game's strips (water, seas) are sent by its objects' updates. The pause menu stops those some
+ * frames before it reads the picture it keeps: the last strips there were are put aside as they stop
+ * coming, and go into that picture, or its sea is missing. */
+static struct {
+    openrac_gs_strip_vertex *sv;
+    uint32_t cap, count, vertices, at;
+    int level;
+    openrac_gs_draw strips[OPENRAC_GS_STRIPS];
+} g_strips_kept;
+static uint32_t g_submits;
+#define STRIPS_KEPT 30 /* frames */
+
+static void keep_strips(const openrac_gs_world *coming) {
+    const openrac_gs_world *last = g_next_fresh ? &g_next.world : &g_now.world;
+    ++g_submits;
+    if (coming->strip_count || !last->strip_count || !last->strip_vertices || last->world_at < 0
+        || !grow((void **)&g_strips_kept.sv, &g_strips_kept.cap, last->strip_vertex_count, sizeof *g_strips_kept.sv))
+        return;
+    memcpy(g_strips_kept.sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_strips_kept.sv);
+    memcpy(g_strips_kept.strips, last->strips, last->strip_count * sizeof last->strips[0]);
+    g_strips_kept.count = last->strip_count;
+    g_strips_kept.vertices = last->strip_vertex_count;
+    g_strips_kept.level = last->level;
+    g_strips_kept.at = g_submits;
+}
+
+static void snap_strips(void) {
+    if (g_snap_world.strip_count || !g_strips_kept.count || g_strips_kept.level != g_snap_world.level
+        || g_submits - g_strips_kept.at > STRIPS_KEPT
+        || !grow((void **)&g_snap_sv, &g_snap_capsv, g_strips_kept.vertices, sizeof *g_snap_sv))
+        return;
+    memcpy(g_snap_sv, g_strips_kept.sv, g_strips_kept.vertices * sizeof *g_snap_sv);
+    memcpy(g_snap_world.strips, g_strips_kept.strips, g_strips_kept.count * sizeof g_strips_kept.strips[0]);
+    g_snap_world.strip_count = g_strips_kept.count;
+    g_snap_world.strip_vertex_count = g_strips_kept.vertices;
+    g_snap_world.strip_vertices = g_snap_sv;
+}
+
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
                             const openrac_gs_target *targets, uint32_t target_count,
@@ -228,24 +266,14 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         g_next.nd = draw_count;
         g_next.nt = target_count < 16 ? target_count : 16;
         memcpy(g_next.t, targets, g_next.nt * sizeof(openrac_gs_target));
+        if (world)
+            keep_strips(world);
         /* The game read its frame back: the first world after that is the one it read. */
         if (g_snap_wanted) {
             static int without;
             if (world && world->valid && world->world_at >= 0) {
                 world_copy(&g_snap_world, world, &g_snap_sv, &g_snap_capsv);
-                /* The game's strips are sent by its objects' updates, which have stopped by now (the
-                 * pause menu): the last frame's, or the sea is missing from the picture kept. */
-                if (g_snap_world.strip_count == 0) {
-                    const openrac_gs_world *last = g_next_fresh ? &g_next.world : &g_now.world;
-                    if (last->strip_count && last->level == world->level && last->strip_vertices
-                        && grow((void **)&g_snap_sv, &g_snap_capsv, last->strip_vertex_count, sizeof *g_snap_sv)) {
-                        memcpy(g_snap_sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_snap_sv);
-                        memcpy(g_snap_world.strips, last->strips, last->strip_count * sizeof last->strips[0]);
-                        g_snap_world.strip_count = last->strip_count;
-                        g_snap_world.strip_vertex_count = last->strip_vertex_count;
-                        g_snap_world.strip_vertices = g_snap_sv;
-                    }
-                }
+                snap_strips();
                 InterlockedExchange(&g_snap_due, 1);
                 InterlockedExchange(&g_snap_wanted, 0);
                 without = 0;
@@ -671,8 +699,10 @@ void openrac_xbox_gs_snapshot_shown(int on) {
     {
         const openrac_gs_world *last = g_next_fresh ? &g_next.world : g_now_p ? &g_now.world : NULL;
         const int whole = last && last->valid && last->world_at >= 0;
-        if (whole)
+        if (whole) {
             world_copy(&g_snap_world, last, &g_snap_sv, &g_snap_capsv);
+            snap_strips();
+        }
         InterlockedExchange(&g_snap_wanted, 0);
         InterlockedExchange(&g_snap_due, whole ? 1 : 2);
     }
@@ -997,6 +1027,46 @@ static void upload_again(Upload *u) {
     u->rgba = NULL;
 }
 
+/* The game read its frame buffer back since the last frame: the last frame's world drawn again
+ * on its own and kept, as the PS2's buffer held it before the counters and the health went over
+ * it (boot105 and before kept what the screen showed, those with it). No world: the screen. */
+static void snapshot_draw(const openrac_gs_world *kept) {
+    D3DSurface *back, *depth;
+    snapshot_make();
+    if (g_snap && kept && kept->valid && kept->world_at >= 0) {
+        back = D3DDevice_GetBackBuffer2(0);
+        depth = D3DDevice_GetDepthStencilSurface2();
+        D3DDevice_SetRenderTarget(back, depth);
+        D3DDevice_SetScissors(0, FALSE, NULL);
+        D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
+        D3DDevice_BeginScene();
+        D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        D3DDevice_SetRenderState(D3DRS_LIGHTING, FALSE);
+        D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+        D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
+        D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
+        openrac_xbox_world_render(kept);
+        D3DDevice_EndScene();
+        D3DDevice_CopyRects(back, NULL, 0, g_snap_surf, NULL);
+        D3DSurface_Release(back);
+        if (depth)
+            D3DSurface_Release(depth);
+    } else {
+        snapshot_take();
+    }
+}
+
+static void drop_textures(uint32_t *ids, uint32_t n) {
+    uint32_t i;
+    for (i = 0; i < n; ++i) {
+        if (ids[i] == g_picture_id)
+            g_picture_id = 0;
+        else if (g_tex_cap)
+            tex_remove(ids[i]);
+    }
+    free(ids);
+}
+
 int openrac_xbox_gs_render(void *device) {
     uint32_t nup = 0, nev = 0, i;
     Upload *ups = NULL;
@@ -1020,35 +1090,9 @@ int openrac_xbox_gs_render(void *device) {
         openrac_xbox_world_release();
         InterlockedExchange(&g_release_wanted, 0);
     }
-    /* The game read its frame buffer back since the last frame: the last frame's world drawn again
-     * on its own and kept, as the PS2's buffer held it before the counters and the health went over
-     * it (boot105 and before kept what the screen showed, those with it). No world: the screen. */
-    const LONG snap_due = InterlockedExchange(&g_snap_due, 0);
-    if (snap_due) {
-        const openrac_gs_world *kept = snap_due == 1 ? &g_snap_world : g_now_p ? &g_now.world : NULL;
-        snapshot_make();
-        if (g_snap && kept && kept->valid && kept->world_at >= 0) {
-            back = D3DDevice_GetBackBuffer2(0);
-            depth = D3DDevice_GetDepthStencilSurface2();
-            D3DDevice_SetRenderTarget(back, depth);
-            D3DDevice_SetScissors(0, FALSE, NULL);
-            D3DDevice_Clear(0, NULL, D3DCLEAR_TARGET | D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 0.0f, 0);
-            D3DDevice_BeginScene();
-            D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
-            D3DDevice_SetRenderState(D3DRS_LIGHTING, FALSE);
-            D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
-            D3DDevice_SetTextureStageState(1, D3DTSS_COLOROP, D3DTOP_DISABLE);
-            D3DDevice_SetTextureStageState(1, D3DTSS_ALPHAOP, D3DTOP_DISABLE);
-            openrac_xbox_world_render(kept);
-            D3DDevice_EndScene();
-            D3DDevice_CopyRects(back, NULL, 0, g_snap_surf, NULL);
-            D3DSurface_Release(back);
-            if (depth)
-                D3DSurface_Release(depth);
-        } else {
-            snapshot_take();
-        }
-    }
+    /* The last world drawn: before the next frame takes its place. */
+    if (InterlockedCompareExchange(&g_snap_due, 0, 2) == 2)
+        snapshot_draw(g_now_p ? &g_now.world : NULL);
     EnterCriticalSection(&g_box);
     if (g_last_submit == 0 || GetTickCount() - g_last_submit > 30000) {
         LeaveCriticalSection(&g_box);
@@ -1080,13 +1124,11 @@ int openrac_xbox_gs_render(void *device) {
     snapshot_make();
     pool_make();
     pool_settle(0);
-    for (i = 0; i < nev; ++i) {
-        if (evs[i] == g_picture_id)
-            g_picture_id = 0;
-        else if (g_tex_cap)
-            tex_remove(evs[i]);
-    }
-    free(evs);
+    /* A picture of the world to keep is drawn before the textures let go go: the game may be a frame
+     * past that world (Aridia's sand sea, a new texture each frame, was missing from it). */
+    const int keep = InterlockedCompareExchange(&g_snap_due, 0, 1) == 1;
+    if (!keep)
+        drop_textures(evs, nev);
     for (i = 0; i < nup; ++i) {
         if (!tex_upload(&ups[i])) {
             static uint32_t told;
@@ -1117,6 +1159,11 @@ int openrac_xbox_gs_render(void *device) {
             line[sizeof line - 1] = 0;
             openrac_xbox_log_info(line);
         }
+    }
+
+    if (keep) {
+        snapshot_draw(&g_snap_world);
+        drop_textures(evs, nev);
     }
 
     ++g_frame_no;
