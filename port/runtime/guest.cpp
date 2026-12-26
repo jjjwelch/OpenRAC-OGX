@@ -2127,6 +2127,12 @@ struct Relocation {
     std::map<int, LevelMap> level_maps;
     // The level programs loaded so far, by level.
     std::map<int, std::vector<Chunk>> level_programs;
+#if defined(OPENRAC_XBOX)
+    // When each was last asked for, and the last one asked for (let_programs_go).
+    std::map<int, std::uint32_t> program_used;
+    std::uint32_t program_clock = 0;
+    int program_last = INT32_MIN;
+#endif
     std::map<std::pair<int, int>, LevelMap> pair_maps;  // each pair of levels' map, (from, loaded)
     std::vector<openrac_level_copy> level_copies;       // openrac_guest_add_level_copies
 };
@@ -3004,10 +3010,54 @@ LevelMap& level_map(int overlay) {
 // (read from the player's data, through openrac_guest_set_level_programs) with its copy in the
 // level loaded.
 
+#if defined(OPENRAC_XBOX)
+// Keeps of the other levels' programs, 1.6 MB each, the two used last. A program is read to build
+// its address map, once, and now and then for a place not asked for before; the last planet's
+// functions come from eight levels, and with all their programs kept its world did not fit in
+// memory. The one let go is read again if it is needed.
+void let_programs_go() {
+    constexpr std::size_t kOthers = 2;
+    const int loaded = current_overlay();
+
+    for (;;) {
+        std::size_t others = 0;
+        int oldest = INT32_MIN;
+        std::uint32_t age = 0;
+
+        for (const auto& [level, chunks] : g_relocation.level_programs) {
+            if (level == loaded || chunks.empty()) {
+                continue;
+            }
+
+            ++others;
+            const std::uint32_t since = g_relocation.program_clock - g_relocation.program_used[level];
+
+            if (oldest == INT32_MIN || since > age) {
+                oldest = level;
+                age = since;
+            }
+        }
+
+        if (others <= kOthers) {
+            return;
+        }
+
+        g_relocation.level_programs.erase(oldest);
+    }
+}
+#endif
+
 // Returns level `level`'s program, loading it the first time it is asked for; empty when it cannot
 // be loaded.
 const std::vector<Chunk>& level_program(int level) {
     auto found = g_relocation.level_programs.find(level);
+
+#if defined(OPENRAC_XBOX)
+    if (level != g_relocation.program_last) {
+        g_relocation.program_last = level;
+        g_relocation.program_used[level] = ++g_relocation.program_clock;
+    }
+#endif
 
     // Not loaded yet: ask for it once, and keep an empty one if it cannot be.
     if (found == g_relocation.level_programs.end()) {
@@ -3017,6 +3067,9 @@ const std::vector<Chunk>& level_program(int level) {
         if (g_relocation.program_source != nullptr) {
             g_relocation.program_source(level);  // fills g_relocation.level_programs[level]
         }
+#if defined(OPENRAC_XBOX)
+        let_programs_go();
+#endif
 
         found = g_relocation.level_programs.find(level);
     }

@@ -230,8 +230,10 @@ BODY = (0.43, 0.43, 0.44)
 # The callouts' colour on the Controls page.
 CALLOUT = (0.62, 0.42, 0.13)
 PAD_W, PAD_H = 224, 132
-# The gap between the shoulders, where the page's labels hang: nothing is drawn or cleared there.
-GAP = (48, 168, 21)
+# The gap between the shoulders (from x, to x, down to y), where the page's labels hang: nothing is
+# drawn or cleared there. No wider than the labels of the five languages' pages: the PlayStation
+# pad's own shoulders reach in as far as 72 and, below row 13, back from 152.
+GAP = (74, 157, 13)
 
 
 def controller():
@@ -437,9 +439,9 @@ def main():
         round_button("Y", (0.50, 0.34, 0.00), (0.80, 0.60, 0.04), (0.98, 0.84, 0.30), (1, 1, 1, 1)),
         round_button("B", (0.42, 0.03, 0.03), (0.72, 0.10, 0.08), (0.94, 0.38, 0.32), (1, 1, 1, 1)),
         trigger("L"),
-        small_button((0.70, 0.70, 0.70), (0.20, 0.20, 0.20)),
-        trigger("R"),
         small_button((0.04, 0.04, 0.04), (0.50, 0.50, 0.50)),
+        trigger("R"),
+        small_button((0.70, 0.70, 0.70), (0.20, 0.20, 0.20)),
     ]
     pictures = [("kButtonCells", cells), ("kDiskIcon", [hard_disk()])]
     lines = ["// Written by port/xbox/tools/make_icons.py: do not edit. Texels 0xAABBGGRR, alpha 255 opaque."]

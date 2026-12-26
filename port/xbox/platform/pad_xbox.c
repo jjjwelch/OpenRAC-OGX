@@ -7,7 +7,7 @@
  *
  *   A Cross    B Circle    X Square    Y Triangle
  *   left trigger L1        right trigger R1
- *   White L2               Black R2
+ *   Black L2               White R2
  *   Back Select            Start Start
  *   D-pad, stick clicks (L3, R3) as they are
  *
@@ -102,8 +102,8 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) held |= 1u << 5;
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_DOWN) held |= 1u << 6;
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_LEFT) held |= 1u << 7;
-    if (PRESSED(XINPUT_GAMEPAD_WHITE)) held |= 1u << 8;            /* L2 */
-    if (PRESSED(XINPUT_GAMEPAD_BLACK)) held |= 1u << 9;            /* R2 */
+    if (PRESSED(XINPUT_GAMEPAD_BLACK)) held |= 1u << 8;            /* L2 */
+    if (PRESSED(XINPUT_GAMEPAD_WHITE)) held |= 1u << 9;            /* R2 */
     if (PRESSED(XINPUT_GAMEPAD_LEFT_TRIGGER)) held |= 1u << 10;    /* L1 */
     if (PRESSED(XINPUT_GAMEPAD_RIGHT_TRIGGER)) held |= 1u << 11;   /* R1 */
     if (PRESSED(XINPUT_GAMEPAD_Y)) held |= 1u << 12;               /* Triangle */

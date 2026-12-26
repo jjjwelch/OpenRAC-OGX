@@ -174,11 +174,11 @@ static const message k_messages[] = {
      {"the Y button", "la touche Y", "die Y-Taste", "el botón Y", "il tasto Y"}},
     {0x4E39, /* R1 */
      {"the right trigger", "la gachette droite", "die rechte Schultertaste", "el gatillo derecho", "il grilletto destro"}},
-    {0x4E3A, /* R2 */
+    {0x4E3C, /* L2 */
      {"the Black button", "la touche noire", "die schwarze Taste", "el botón negro", "il tasto nero"}},
     {0x4E3B, /* L1 */
      {"the left trigger", "la gachette gauche", "die linke Schultertaste", "el gatillo izquierdo", "il grilletto sinistro"}},
-    {0x4E3C, /* L2 */
+    {0x4E3A, /* R2 */
      {"the White button", "la touche blanche", "die weisse Taste", "el botón blanco", "il tasto bianco"}},
     {0x4E3D, /* Select */
      {"the BACK button", "la touche BACK", "die BACK-Taste", "el botón BACK", "il tasto BACK"}},
