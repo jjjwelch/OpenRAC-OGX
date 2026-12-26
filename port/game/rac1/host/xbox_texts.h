@@ -12,9 +12,9 @@
 #if defined(OPENRAC_XBOX)
 /* The Xbox's text of message `id` in the game's language, 0 when the game's own is right. */
 gaddr rac1_xbox_text(int id);
-/* The game's `text` of message `id`, with its Circle made Square when it is a menu's prompt. */
+/* The game's `text` of message `id`, with the Xbox's button when it is a menu's prompt. */
 gaddr rac1_xbox_prompt(int id, gaddr text);
-/* A pad report on its way to the game: in the menus Square and Circle change places. */
+/* A pad report on its way to the game: in the menus X is Circle and B Triangle. */
 void rac1_xbox_menu_buttons(uint8_t* report);
 #else
 #define rac1_xbox_text(id) ((void)(id), (gaddr)0)

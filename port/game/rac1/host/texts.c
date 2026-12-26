@@ -60,9 +60,13 @@ static void point_help_shown(void) {
     const gaddr entry = table + (uint32_t)shown * HELP_ENTRY_SIZE;
     gaddr text = openrac_game_mod_text(OPENRAC_GAME_TEXT_ID, GREF(uint32_t, entry + HELP_ID));
 
-    /* Without a mod's, the Xbox's for a message about the memory card (xbox_texts.c). */
+    /* Without a mod's, the Xbox's for a message about the memory card or its buttons
+     * (xbox_texts.c). */
     if (text == 0) {
         text = rac1_xbox_text(GREF(int32_t, entry + HELP_ID));
+    }
+    if (text == 0) {
+        text = rac1_xbox_prompt(GREF(int32_t, entry + HELP_ID), GREF(uint32_t, entry + HELP_TEXT));
     }
 
     /* Neither has a text of this id: the game's stays. */

@@ -7,6 +7,9 @@
 
 #include "openrac/host_env.h"
 #include "rac1.h"
+#if defined(OPENRAC_XBOX)
+#include "openrac/xbox_gs.h"
+#endif
 
 /* The level being played, or -1 (docs/port/RAC1_PAL_SURVEY.md). */
 #define CURRENT_LEVEL RAC1_ADDR(0x0015EE84u)
@@ -173,6 +176,10 @@ RAC1_TYPE_func_0012DA38_result func_0012DA38(void) {
     if (openrac_game_loaded_overlay() == OPENRAC_OVERLAY_EXE) {
         openrac_guest_restore_executable(RAC1_ADDR(0x0015F000u), 0x250000u);
     }
+
+#if defined(OPENRAC_XBOX)
+    openrac_xbox_gs_expect_level(openrac_game_loaded_overlay());
+#endif
 
     return entry;
 }

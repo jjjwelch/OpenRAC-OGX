@@ -26,6 +26,7 @@ void openrac_sound_hold_hardware(int held);                      /* lib/sound_en
 int openrac_sound_take_report(char *out, size_t size);           /* lib/sound_engine.cpp */
 void openrac_xbox_log_info(const char *text);                     /* xbox_main.cpp */
 
+void openrac_xbox_gs_expect_check(void); /* xbox_gs.h */
 extern volatile LONG openrac_xbox_sound_hold; /* gs_d3d.c: the game waits for a level's picture */
 
 #define FRAMES 960 /* 20 ms at 48 kHz */
@@ -97,6 +98,7 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
             sfx_due += gap * 48000.0;
             if (sfx_due > 4800.0)
                 sfx_due = 4800.0;
+            openrac_xbox_gs_expect_check();
             if (held != (openrac_xbox_sound_hold != 0)) {
                 held = !held;
                 openrac_sound_hold_hardware(held);

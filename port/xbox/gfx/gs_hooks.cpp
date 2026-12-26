@@ -997,17 +997,15 @@ extern "C" void openrac_gsview_frame(
     // The title screen draws a world with no level program loaded: its own scene, which the
     // level export numbers 99 (D:\data\xbox\level_99.xlv). Its mobys and camera are the boot
     // program's (rac1_addresses: a number outside the levels' table).
-    // Only before the first level: between a level and the next (the intro movies, a load) the
-    // boot program's addresses no longer describe the mobys, and level 99 would be loaded and
-    // dropped again for nothing.
-    static bool played;
+    // The boot program is back after Quit Game, and the title with it (boot.c, func_0012DA38):
+    // until boot124 the scene was drawn before the first level only, and the menus had a black
+    // ground from there on. Between a level and the next the last one's number stays.
+    const bool title = openrac_game_loaded_overlay() < 0;
     g_world.level = openrac_game_loaded_overlay();
     if (flight) {
         g_world.level = 98;  // the ships and the stars (make_levels.py)
     }
-    if (g_world.level >= 0) {
-        played = true;
-    } else if (!played && s.frame.world_at >= 0) {
+    if (g_world.level < 0 && s.frame.world_at >= 0) {
         g_world.level = 99;
     }
     // Whose copy of the camera and the mobys: a flight's are where the level it left has its own.
@@ -1163,9 +1161,9 @@ extern "C" void openrac_gsview_frame(
     const std::uint64_t t2 = cycles();
     g_spent_world += t2 - t1;
     // Setting up the title, the game clears its frame buffers to green, a frame the PS2 does not
-    // show; here it stayed up while the title's scene loaded. Before the first level, a frame of
+    // show; here it stayed up while the title's scene loaded. At the title, a frame of
     // plain fills alone is black.
-    if (!played && s.frame.world_at < 0
+    if (title && s.frame.world_at < 0
         && std::all_of(s.frame.draws.begin(), s.frame.draws.end(), [](const Draw& d) {
                return d.target == 0 && d.own == 0 && d.state.texture == 0 && !d.state.blend;
            })) {

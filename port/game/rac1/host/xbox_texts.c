@@ -2,13 +2,15 @@
  * Copyright (c) 2026 the OpenRAC contributors
  *
  * Ratchet & Clank on the Xbox: what the game says about memory cards, said about the hard disk the
- * saves are on, in the five languages of the PAL disc; and the menus' Circle, which is Square here
- * (the pad's blue X, beside the green A), in the prompts and on the pad.
+ * saves are on, in the five languages of the PAL disc, and the buttons' names; and the menus'
+ * buttons, in the prompts and on the pad: X says yes in place of Circle, and B goes back as Y does.
  *
  * rac1_xbox_text answers msg_string (options.c) and the help window (texts.c) by the message's id.
  * The sentences are the port's. The font has the accented letters at codes of its own (0x80 up);
  * they are written here as UTF-8 and turned into the font's as a text is put into game memory.
  */
+#include <string.h>
+
 #include "rac1.h"
 #include "xbox_texts.h"
 
@@ -161,15 +163,60 @@ static const message k_messages[] = {
     {0x4FC1,
      {"Reading Hard Disk", "Lecture du disque dur en cours", "Festplatte wird gelesen.", "Leyendo el disco duro",
       "Lettura disco rigido in corso..."}},
+    /* The buttons' names in words. */
+    {0x4E35, /* circle */
+     {"the B button", "la touche B", "die B-Taste", "el botón B", "il tasto B"}},
+    {0x4E36, /* square */
+     {"the X button", "la touche X", "die X-Taste", "el botón X", "il tasto X"}},
+    {0x4E37, /* cross */
+     {"the A button", "la touche A", "die A-Taste", "el botón A", "il tasto A"}},
+    {0x4E38, /* triangle */
+     {"the Y button", "la touche Y", "die Y-Taste", "el botón Y", "il tasto Y"}},
+    {0x4E39, /* R1 */
+     {"the right trigger", "la gachette droite", "die rechte Schultertaste", "el gatillo derecho", "il grilletto destro"}},
+    {0x4E3A, /* R2 */
+     {"the Black button", "la touche noire", "die schwarze Taste", "el botón negro", "il tasto nero"}},
+    {0x4E3B, /* L1 */
+     {"the left trigger", "la gachette gauche", "die linke Schultertaste", "el gatillo izquierdo", "il grilletto sinistro"}},
+    {0x4E3C, /* L2 */
+     {"the White button", "la touche blanche", "die weisse Taste", "el botón blanco", "il tasto bianco"}},
+    {0x4E3D, /* Select */
+     {"the BACK button", "la touche BACK", "die BACK-Taste", "el botón BACK", "il tasto BACK"}},
+    {0x7DD, /* the map (as the help desk says it, tools/helpdesk) */
+     {"Press the BACK button to bring up the map.  This may help you locate where you are.",
+      "Appuie sur la touche BACK pour afficher la carte. Celle-ci t'aidera à te repérer.",
+      "Drücke die BACK-Taste, um die Karte aufzurufen. So findest du dich leichter zurecht.",
+      "Pulsa el botón BACK para que aparezca el mapa. Esto te puede ayudar a localizar tu posición.",
+      "Premi il tasto BACK per attivare la mappa. Con questa saprai sempre dove ti trovi."}},
+    {0x52EB, /* the quick switch's option */
+     {"Double-tap Y", "Appuyer deux fois sur Y", "Y zweimal drücken", "Pulsar dos veces Y", "Premi due volte Y"}},
 };
 #define MESSAGES (sizeof(k_messages) / sizeof(k_messages[0]))
 
-/* The menus' prompts that begin with Circle: play the infobot, previous, a new game with the
- * weapons, go on without saving, continue, no, yes. */
-static const int k_prompts[] = {0x4EEF, 0x508B, 0x5189, 0x5237, 0x524E, 0x5251, 0x5254};
-#define PROMPTS (sizeof(k_prompts) / sizeof(k_prompts[0]))
+/* The buttons in the game's texts: the Xbox's B, X and Y (gfx/icons.h draws them so). */
 #define CIRCLE 0x11
+#define TRIANGLE 0x12
 #define SQUARE 0x13
+
+/* The menus' prompts whose button is another here. Circle, which says yes, is Square (X); and
+ * Triangle, which goes back, is Circle (B), though Triangle still does it too. */
+static const struct {
+    int id;
+    unsigned char from, to;
+} k_prompts[] = {
+    {0x4EEF, CIRCLE, SQUARE},   /* play the infobot */
+    {0x508B, CIRCLE, SQUARE},   /* previous */
+    {0x5189, CIRCLE, SQUARE},   /* a new game with the weapons */
+    {0x5237, CIRCLE, SQUARE},   /* go on without saving */
+    {0x524E, CIRCLE, SQUARE},   /* continue */
+    {0x5251, CIRCLE, SQUARE},   /* no */
+    {0x5254, CIRCLE, SQUARE},   /* yes */
+    {0x4EE0, TRIANGLE, CIRCLE}, /* exit */
+    {0x4FA8, TRIANGLE, CIRCLE}, /* go back? */
+    {0x5238, TRIANGLE, CIRCLE}, /* back */
+    {0x5250, TRIANGLE, CIRCLE}, /* no */
+};
+#define PROMPTS (sizeof(k_prompts) / sizeof(k_prompts[0]))
 
 /* The font's code of a letter past ASCII. */
 static unsigned char font_code(unsigned letter) {
@@ -178,7 +225,7 @@ static unsigned char font_code(unsigned letter) {
         unsigned char code;
     } codes[] = {
         {0xC9, 0x88}, {0xE0, 0x85}, {0xE1, 0x84}, {0xE4, 0x87}, {0xE8, 0x8D}, {0xE9, 0x8C}, {0xEA, 0x8E},
-        {0xEE, 0x96}, {0xF3, 0x9C}, {0xF6, 0x9F}, {0xFC, 0xA7}, {0xBF, 0xAF}, {0xA1, 0xAE},
+        {0xED, 0x94}, {0xEE, 0x96}, {0xF3, 0x9C}, {0xF6, 0x9F}, {0xFC, 0xA7}, {0xBF, 0xAF}, {0xA1, 0xAE},
     };
     unsigned i;
 
@@ -245,6 +292,87 @@ gaddr rac1_xbox_text(int id) {
     return 0;
 }
 
+/* The game's messages that name a button in words: the words changed, the rest as it is. In the
+ * font's codes, the first of a pair found in a text is the one changed; every text is gone through
+ * once for each pair. */
+static const int k_worded[] = {0x5,    0x3E8,  0x3EA,  0x3EF,  0xBBC,  0x1393, 0x138E,
+                               0x2B00, 0x4650, 0x4651, 0x4E2E, 0x4EED, 0x4F76};
+#define WORDED (sizeof(k_worded) / sizeof(k_worded[0]))
+#define WORDED_MAX 480u
+static const char* const k_words[][2] = {
+    {" or the R3 button", ""},
+    {" ou sur la touche R3", ""},
+    {" oder durch Drücken der R3-Taste", ""},
+    {" o pulsa el botón R3", ""},
+    {" o il tasto R3", ""},
+    {"SELECT", "BACK"},
+    {"the  square button", "\x13"},
+    {"der R1-Taste", "von \x15"},
+    {"der L1-Taste", "\x14"},
+    {"sur R1 ", "sur \x15 "},
+};
+#define WORDS (sizeof(k_words) / sizeof(k_words[0]))
+
+/* `from`, UTF-8, in the font's codes at `out` (`room` bytes). Returns its length. */
+static unsigned in_font(unsigned char* out, unsigned room, const char* from) {
+    unsigned n = 0;
+
+    while (*from != '\0' && n + 1 < room) {
+        const unsigned char c = (unsigned char)*from++;
+
+        out[n++] = c < 0x80 ? c : font_code((c & 0x1Fu) << 6 | ((unsigned char)*from & 0x3Fu));
+        from += c >= 0x80;
+    }
+    out[n] = 0;
+    return n;
+}
+
+/* The game's `text`, its button words changed, at `to`. */
+static void put_worded(gaddr to, gaddr text) {
+    char* out = (char*)G(to);
+    unsigned i;
+
+    strncpy(out, (const char*)G(text), WORDED_MAX - 1);
+    out[WORDED_MAX - 1] = 0;
+    for (i = 0; i < WORDS; ++i) {
+        unsigned char from[48], with[48];
+        const unsigned cut = in_font(from, sizeof from, k_words[i][0]);
+        const unsigned put = in_font(with, sizeof with, k_words[i][1]);
+        char* at = strstr(out, (const char*)from);
+
+        if (at != NULL && strlen(out) - cut + put < WORDED_MAX) {
+            memmove(at + put, at + cut, strlen(at + cut) + 1);
+            memcpy(at, with, put);
+        }
+    }
+}
+
+static gaddr worded(int id, gaddr text) {
+    static gaddr kept[WORDED];
+    static int kept_column[WORDED];
+    unsigned i;
+
+    for (i = 0; i < WORDED; ++i) {
+        const int now = column();
+
+        if (k_worded[i] != id || text == 0) {
+            continue;
+        }
+        if (kept[i] == 0) {
+            kept[i] = openrac_guest_static(WORDED_MAX);
+            kept_column[i] = -1;
+        }
+        /* The help window keeps the text it is given in the game's own table: ours comes back. */
+        if (text != kept[i] && kept_column[i] != now) {
+            kept_column[i] = now;
+            put_worded(kept[i], text);
+        }
+        return kept[i];
+    }
+
+    return text;
+}
+
 gaddr rac1_xbox_prompt(int id, gaddr text) {
     static gaddr kept[PROMPTS];
     unsigned i;
@@ -254,11 +382,11 @@ gaddr rac1_xbox_prompt(int id, gaddr text) {
         const unsigned char* in;
         unsigned n = 0;
 
-        if (k_prompts[i] != id) {
+        if (k_prompts[i].id != id) {
             continue;
         }
         in = (const unsigned char*)G(text);
-        if (text == 0 || in[0] != CIRCLE) {
+        if (text == 0 || in[0] != k_prompts[i].from) {
             return text;
         }
         if (kept[i] == 0) {
@@ -269,22 +397,24 @@ gaddr rac1_xbox_prompt(int id, gaddr text) {
             out[n] = in[n];
         }
         out[n] = 0;
-        out[0] = SQUARE;
+        out[0] = k_prompts[i].to;
         return kept[i];
     }
 
-    return text;
+    return worded(id, text);
 }
 
-/* The report's Circle and Square (pad_report.h): bits 5 and 7 of its second byte, 0 pressed, and
- * their pressures. */
+/* The report's face buttons (pad_report.h): bits of its second byte, 0 pressed, and where their
+ * pressures are. */
+#define REPORT_TRIANGLE 0x10u
 #define REPORT_CIRCLE 0x20u
 #define REPORT_SQUARE 0x80u
+#define REPORT_TRIANGLE_PRESSURE 10
 #define REPORT_CIRCLE_PRESSURE 11
 #define REPORT_SQUARE_PRESSURE 13
 
 void rac1_xbox_menu_buttons(uint8_t* report) {
-    static int swapped;
+    static int in_menu;
     const uint8_t buttons = report[1];
 
     /* The paused menus, the message boxes and the vendor. Changed only with both buttons up, so
@@ -292,17 +422,21 @@ void rac1_xbox_menu_buttons(uint8_t* report) {
     if ((buttons & REPORT_CIRCLE) && (buttons & REPORT_SQUARE)) {
         const int mode = GREF(int, GAME_MODE);
 
-        swapped = mode >= 3 && mode <= 5;
+        in_menu = mode >= 3 && mode <= 5;
     }
 
-    if (swapped) {
-        const uint8_t pressure = report[REPORT_CIRCLE_PRESSURE];
-
-        report[1] = (uint8_t)(buttons & ~(REPORT_CIRCLE | REPORT_SQUARE));
-        report[1] |= (buttons & REPORT_CIRCLE) ? REPORT_SQUARE : 0;
-        report[1] |= (buttons & REPORT_SQUARE) ? REPORT_CIRCLE : 0;
+    /* X (Square) is the menus' Circle there, B (Circle) their Triangle, as Y is. */
+    if (in_menu) {
+        report[1] |= REPORT_CIRCLE | REPORT_SQUARE;
+        if (!(buttons & REPORT_CIRCLE)) {
+            report[1] &= (uint8_t)~REPORT_TRIANGLE;
+            report[REPORT_TRIANGLE_PRESSURE] = report[REPORT_CIRCLE_PRESSURE];
+        }
+        if (!(buttons & REPORT_SQUARE)) {
+            report[1] &= (uint8_t)~REPORT_CIRCLE;
+        }
         report[REPORT_CIRCLE_PRESSURE] = report[REPORT_SQUARE_PRESSURE];
-        report[REPORT_SQUARE_PRESSURE] = pressure;
+        report[REPORT_SQUARE_PRESSURE] = 0;
     }
 }
 

@@ -188,6 +188,12 @@ int openrac_xbox_gs_make_room(size_t bytes);
 
 /* Waits, the sound held, until `level` is loaded and its first picture drawn. */
 void openrac_xbox_gs_await_level(int level);
+/* The program of `level` is in: the sound is held from here until openrac_xbox_gs_await_level has
+ * its picture up. expect_nothing lets it go (a movie comes first); expect_check, called by the
+ * sound's thread, after some seconds with no picture. */
+void openrac_xbox_gs_expect_level(int level);
+void openrac_xbox_gs_expect_nothing(const char* why);
+void openrac_xbox_gs_expect_check(void);
 /* The game thread: a texture no frame uses any more. */
 void openrac_xbox_gs_evict(uint32_t id);
 /* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */

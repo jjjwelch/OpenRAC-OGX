@@ -269,11 +269,47 @@ static void memory_keep(void) {
  * picture is up, the sound with it. The game went on meanwhile (over a second for Kerwan): the ship
  * came down to its music behind a black screen (boot116). At most 10 s. */
 volatile LONG openrac_xbox_sound_hold;
+/* The hold starts with the level's program, not with its first frame: the ticks between the two
+ * begin the landing's sounds, heard for a moment and cut (boot124). Nothing to be drawn after all
+ * (a movie comes first, or the picture never does): let go by the movie or after EXPECT_MS. */
+#define EXPECT_MS 8000
+void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
+static volatile LONG g_expected;
+static DWORD g_expected_at;
+void openrac_xbox_gs_expect_level(int level) {
+    if (level < 0 || openrac_xbox_world_number() == level)
+        return;
+    g_expected_at = GetTickCount();
+    InterlockedExchange(&g_expected, 1);
+    InterlockedExchange(&openrac_xbox_sound_hold, 1);
+    openrac_xbox_log_info("sound: held for the level's first picture");
+}
+
+void openrac_xbox_gs_expect_nothing(const char *why) {
+    char text[96];
+    if (!InterlockedExchange(&g_expected, 0))
+        return;
+    InterlockedExchange(&openrac_xbox_sound_hold, 0);
+    snprintf(text, sizeof text, "sound: let go after %u ms (%s)", (unsigned)(GetTickCount() - g_expected_at), why);
+    openrac_xbox_log_info(text);
+}
+
+void openrac_xbox_gs_expect_check(void) {
+    if (g_expected && GetTickCount() - g_expected_at > EXPECT_MS)
+        openrac_xbox_gs_expect_nothing("no picture came");
+}
+
 void openrac_xbox_gs_await_level(int level) {
     const DWORD t0 = GetTickCount();
     LONG drawn;
-    if (level < 0 || openrac_xbox_world_ready(level))
+    if (level < 0)
         return;
+    if (openrac_xbox_world_ready(level)) {
+        openrac_xbox_gs_expect_nothing("the picture was there");
+        return;
+    }
+    if (InterlockedExchange(&g_expected, 0))
+        openrac_xbox_log_info("sound: the level's first frame handed over");
     InterlockedExchange(&openrac_xbox_sound_hold, 1);
     while (!openrac_xbox_world_ready(level) && GetTickCount() - t0 < 10000)
         Sleep(2);
