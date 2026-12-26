@@ -48,8 +48,8 @@ PHRASES = {
     "the right trigger": [(76, 0.535, 0.925, 1.0), "|"],                    # "THE RIGHT analog stick"
     "button.": [(78, 2.670, 3.000, 1.0)],                                   # at a sentence's end
 }
-# "TRIcks", "bIG", "lonGER", "hardER".
-TRIGGER = [(34, 2.525, 2.740, 1.0, "both"), (59, 5.230, 5.300, 1.0), (7, 2.600, 2.660, 1.0, True), (68, 5.632, 5.790, 1.0)]
+# "TRIcks", "sIGnals", "lonGER", "hardER".
+TRIGGER = [(34, 2.525, 2.720, 1.0, "both"), (142, 9.411, 9.500, 1.0, "both"), (7, 2.600, 2.660, 1.0, True), (68, 5.632, 5.790, 1.0)]
 PHRASES["the left trigger"] += TRIGGER
 PHRASES["the right trigger"] += TRIGGER
 
@@ -57,7 +57,7 @@ PHRASES["the right trigger"] += TRIGGER
 # old words'. Points (part, how far into it, height), 0 the clip's pitch on the old "the", 1 its
 # highest on the old name, "end" its pitch as the old name ended; then where a word or a syllable begins,
 # by its part, and how loud it is beside what came before; and the most the high note may be.
-RIGHT_LEFT = [(1, 0.00, 0.62), (1, 0.75, 0.72), (2, 0.50, 0.70), (3, 0.40, 0.42), (4, 0.30, 0.22), (4, 1.00, "end")]
+RIGHT_LEFT = [(1, 0.00, 0.62), (1, 0.75, 0.72), (2, 0.50, 0.70), (3, 0.40, 0.30), (4, 0.30, 0.12), (4, 1.00, "end")]
 SHAPES = {
     "the left trigger": ([(0, 0.00, 0.0), (0, 0.30, 0.0), (0, 0.62, 0.95), (0, 0.80, 0.90)] + RIGHT_LEFT,
                          {1: 0.95, 3: 0.60}, 250),
