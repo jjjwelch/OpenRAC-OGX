@@ -327,9 +327,10 @@ static unsigned in_font(unsigned char* out, unsigned room, const char* from) {
     return n;
 }
 
-/* The game's `text`, its button words changed, at `to`. */
-static void put_worded(gaddr to, gaddr text) {
+/* The game's `text`, its button words changed, at `to`. Returns whether there were any. */
+static int put_worded(gaddr to, gaddr text) {
     char* out = (char*)G(to);
+    int changed = 0;
     unsigned i;
 
     strncpy(out, (const char*)G(text), WORDED_MAX - 1);
@@ -343,8 +344,11 @@ static void put_worded(gaddr to, gaddr text) {
         if (at != NULL && strlen(out) - cut + put < WORDED_MAX) {
             memmove(at + put, at + cut, strlen(at + cut) + 1);
             memcpy(at, with, put);
+            changed = 1;
         }
     }
+
+    return changed;
 }
 
 static gaddr worded(int id, gaddr text) {
@@ -362,10 +366,14 @@ static gaddr worded(int id, gaddr text) {
             kept[i] = openrac_guest_static(WORDED_MAX);
             kept_column[i] = -1;
         }
-        /* The help window keeps the text it is given in the game's own table: ours comes back. */
+        /* The help window keeps the text it is given in the game's own table: ours comes back.
+         * One with none of the words is given back as it is and not kept: on a planet without
+         * the message the game answers with another ("This message does not exist"). */
         if (text != kept[i] && kept_column[i] != now) {
+            if (!put_worded(kept[i], text)) {
+                return text;
+            }
             kept_column[i] = now;
-            put_worded(kept[i], text);
         }
         return kept[i];
     }
