@@ -1336,12 +1336,19 @@ openrac_host_fn openrac_guest_function(gaddr address) {
         int overlay;
         unsigned generation;
         openrac_host_fn fn;
+        gaddr entry;  // the place follow_wrappers settled on
     };
     OPENRAC_GUEST_TLS Kept kept[512];
     const int overlay = g_functions.overlay_source != nullptr ? g_functions.overlay_source() : g_functions.overlay;
     const unsigned generation = g_answer_generation.load(std::memory_order_relaxed) + 1;
     Kept& k = kept[(address >> 2) & 511];
     if (k.generation == generation && k.address == address && k.overlay == overlay) {
+        // Noted as follow_wrappers does: a function that stands for several places asks which it
+        // was called at (openrac_guest_entry). Left stale here, each call but an address's first
+        // ran as the place its C is written for (Aridia's sand sea scaled its texture by 0 where
+        // it should have put the view back).
+        openrac_guest_last_entry = k.entry;
+        openrac_guest_last_fn = k.fn;
         return k.fn;
     }
 
@@ -1353,7 +1360,7 @@ openrac_host_fn openrac_guest_function(gaddr address) {
         }
 
         const openrac_host_fn fn = follow_wrappers(address, e);
-        k = Kept{address, overlay, generation, fn};
+        k = Kept{address, overlay, generation, fn, openrac_guest_last_entry};
         return fn;
     }
 
