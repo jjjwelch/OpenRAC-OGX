@@ -202,8 +202,8 @@ void openrac_xbox_gs_release_world(void);
 void openrac_xbox_d3d_wait_install(void);
 /* Switches the world between its recorded cells and drawing each instance directly. */
 void openrac_xbox_world_toggle(void);
-/* The next way of smoothing the textures; its name. */
-const char *openrac_xbox_world_look(void);
+/* The next way of smoothing the textures (1) or the one before (-1); its name. */
+const char *openrac_xbox_world_look(int by);
 
 /* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);
