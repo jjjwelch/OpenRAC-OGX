@@ -564,6 +564,17 @@ void read_track(std::uint32_t sector, std::shared_ptr<Track> track) {
 
 // Adds the streams to `out`. A part not decoded yet holds its stream silent; an ended part gives
 // way to the next, the position's fraction carried over.
+#if defined(OPENRAC_XBOX)
+// The library plays every stream (music, voices, the movies' sound) on voices keyed with the envelope
+// 0x000F 0x1FC0: at full in one step, then one step of the fastest decay before the sustain level
+// (full) is looked at, and held there: half. Its effects' envelopes end within a hair of full. Heard
+// in the console's mix (PCSX2, Veldin: the music's voices at 0.489 and in the mix at 0.244; the
+// movies' at 1 and 0.5), and without it the streams were 6 dB too loud beside the effects.
+constexpr double kStreamEnvelope = 0.5;
+#else
+constexpr double kStreamEnvelope = 1.0;
+#endif
+
 void mix_streams(std::span<float> out) {
     const std::size_t frames = out.size() / 2;
     // Each group's eased gain at the buffer's start and end, a straight line between.
@@ -596,7 +607,7 @@ void mix_streams(std::span<float> out) {
             static_cast<double>(g_master[static_cast<std::size_t>(s.group)]) / audio::kFullVolume;
         // The master is squared, and 32768 takes a 16-bit sample to the range -1 to 1.
         const double gain =
-            static_cast<double>(s.volume) / audio::kFullVolume * master * master / 32768.0;
+            static_cast<double>(s.volume) / audio::kFullVolume * master * master * kStreamEnvelope / 32768.0;
         const auto group = static_cast<std::size_t>(s.group);
         const double eased_from = gain_from[group];
         // An empty buffer has no frame to ease over.
@@ -727,7 +738,7 @@ void mix_streams(std::span<float> out) {
         const double master =
             static_cast<double>(g_master[static_cast<std::size_t>(st.group)]) / audio::kFullVolume;
         const double gain = static_cast<double>(st.volume) / audio::kFullVolume * master * master
-                            * gain_to[static_cast<std::size_t>(st.group)];
+                            * gain_to[static_cast<std::size_t>(st.group)] * kStreamEnvelope;
         const bool loops = st.parts.front().loop && st.parts.size() == 1;
         openrac_xbox_music_want(&st, &t, t.hardware_sector, st.position, loops ? 1 : 0, gain,
                                 (st.paused || st.group_paused || (g_music_held && st.group == 1)) ? 1 : 0);
@@ -1376,6 +1387,20 @@ void openrac_sound_set_master_volume(int32_t group, int32_t volume) {
 
     g_master[static_cast<std::size_t>(group)] = volume;
     player().set_master_volume(static_cast<std::size_t>(group), volume);
+}
+
+void openrac_sound_set_mono(int32_t mono) {
+    std::lock_guard lock(g_lock);
+
+    player().set_mono(mono != 0);
+}
+
+float openrac_sound_movie_gain(void) {
+    std::lock_guard lock(g_lock);
+    const double master = static_cast<double>(g_master[5]) / audio::kFullVolume;
+
+    // The master is squared, as the other streams' (mix_streams).
+    return static_cast<float>(std::clamp(master * master * kStreamEnvelope, 0.0, 1.0));
 }
 
 void openrac_sound_set_stream_gain(int32_t group, float gain) {

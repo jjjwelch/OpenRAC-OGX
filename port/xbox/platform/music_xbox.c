@@ -164,6 +164,7 @@ static int voice_start(Voice *v, const void *stream, const void *track, uint32_t
         voice_stop(v);
         return 0;
     }
+    IDirectSoundStream_SetHeadroom(v->ds, 0); /* audio_xbox.c, openrac_xbox_audio_levels */
     v->stream = stream;
     v->track = track;
     v->sector = sector;

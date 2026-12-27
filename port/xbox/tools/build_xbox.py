@@ -238,7 +238,7 @@ def main():
     xbe = OUT / "default.xbe"
     env = dict(os.environ, DOTNET_ROOT=os.environ.get("DOTNET_ROOT", "/opt/dotnet"))
     r = subprocess.run([str(TOOLS / "Rxdk.Cli"), "make-xbe", "--exe", str(exe), "--image-build", str(ib),
-                        "--title-name", "Ratchet & Clank (OpenRAC)", "--title-id", "0x4F524331",
+                        "--title-name", "Ratchet & Clank", "--title-id", "0x4F524331",
                         ], capture_output=True, text=True, env=env)
     built = exe.with_suffix(".xbe")
     if r.returncode != 0 or not built.exists():

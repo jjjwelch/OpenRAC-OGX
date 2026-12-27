@@ -103,6 +103,12 @@ std::array<std::int16_t, 2> make_volume(
     return place_on_curve(vol, wrap_degrees(pan1 + pan2 + pan3));
 }
 
+std::array<std::int16_t, 2> make_volume_mono(int vol1, int vol2, int vol3) {
+    const auto v = static_cast<std::int16_t>(vol1 * 258 * vol2 / 0x7f * vol3 / 0x7f);
+
+    return {v, v};
+}
+
 std::int16_t group_volume(std::int16_t volume, std::int32_t master) {
     std::int32_t v = std::min<std::int32_t>(volume, 0x7ffe);
 
@@ -551,6 +557,32 @@ void SoundPlayer::set_master_volume(std::size_t group, std::int32_t volume) {
     }
 }
 
+void SoundPlayer::set_mono(bool mono) {
+    // The game says it again each time the option's page is left.
+    if (mono == m_mono) {
+        return;
+    }
+
+    m_mono = mono;
+
+    for (auto& [h, s] : m_scripts) {
+        for (const std::size_t v : voices_of(*s)) {
+            Slot& slot = m_slots[v];
+
+            slot.base = m_mono ? make_volume_mono(127, s->volume, slot.tone_volume)
+                               : make_volume(127, 0, s->volume, s->pan, slot.tone_volume, slot.tone_pan);
+
+            // A paused sound stays silent until it continues.
+            if (!s->paused) {
+                const std::int32_t master =
+                    s->group < static_cast<int>(kVolumeGroups) ? m_master[s->group] : kFullVolume;
+
+                m_mixer.voice(v).set_gain(slot_gain(slot.base, master));
+            }
+        }
+    }
+}
+
 void SoundPlayer::pause_groups(std::uint32_t mask) {
     // Pausing silences every sound of the groups in the mask.
     for (auto& [h, s] : m_scripts) {
@@ -824,7 +856,7 @@ void SoundPlayer::start_tone(Script& s, const assets::Tone& tone) {
     slot.tone = tone;
     slot.tone_volume = vol;
     slot.tone_pan = pan;
-    slot.base = make_volume(127, 0, s.volume, s.pan, vol, pan);
+    slot.base = m_mono ? make_volume_mono(127, s.volume, vol) : make_volume(127, 0, s.volume, s.pan, vol, pan);
     Voice& voice = m_mixer.voice(*v);
     const auto pcm = s.bank->pcm.find(tone.sample_offset);
 
@@ -880,7 +912,8 @@ void SoundPlayer::apply_volume(Script& s, std::int32_t volume, std::int32_t pan)
     for (const std::size_t v : voices_of(s)) {
         Slot& slot = m_slots[v];
 
-        slot.base = make_volume(127, 0, s.volume, s.pan, slot.tone_volume, slot.tone_pan);
+        slot.base = m_mono ? make_volume_mono(127, s.volume, slot.tone_volume)
+                           : make_volume(127, 0, s.volume, s.pan, slot.tone_volume, slot.tone_pan);
 
         // Paused sounds stay silent: they get the volume when they continue.
         if (!s.paused) {

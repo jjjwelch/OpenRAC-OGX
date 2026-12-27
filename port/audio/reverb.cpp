@@ -92,6 +92,7 @@ struct ReverbEffect::Network {
     std::vector<Allpass> allpass;  // 2 per channel
     std::vector<Line> lines;       // echo: one per channel
     float feedback = 0;
+    float level = 1.0f;  // on what comes out (kXboxLevels)
 
     std::array<float, 2> run(std::array<float, 2> x) {
         std::array<float, 2> out{};
@@ -219,6 +220,18 @@ std::unique_ptr<ReverbEffect::Network> ReverbEffect::build_network(
         );
     };
 
+#if defined(OPENRAC_XBOX)
+    // As loud as the console's: its own sends (PCSX2, in the reverb boxes of Novalis and Orxon) went
+    // through this network at 24 kHz and came out this much quieter than from its chip.
+    if (mode == ReverbMode::Pipe) {
+        net->level = 1.47f;  // 3.4 dB
+    } else if (mode == ReverbMode::StudioC) {
+        net->level = 1.19f;  // 1.5 dB
+    } else {
+        net->level = 1.14f;  // 1.1 dB: studio A 1.0, studio B 1.3
+    }
+#endif
+
     // Both channels get the same comb layout, the right channel's lines longer by the stereo
     // spread.
     for (std::size_t ch = 0; ch < 2; ++ch) {
@@ -310,7 +323,7 @@ std::array<float, 2> ReverbEffect::run(std::array<float, 2> send) {
     }
 
     const std::array<float, 2> y = m_network->run(x);
-    const float g = m_depth / 32768.0f;
+    const float g = m_depth / 32768.0f * m_network->level;
 
     return {y[0] * g, y[1] * g};
 }

@@ -358,6 +358,7 @@ static LPDIRECTSOUNDBUFFER make_buffer(void) {
     desc.lpMixBins = &bins;
     if (FAILED(DirectSoundCreateBuffer(&desc, &buf)))
         return NULL;
+    IDirectSoundBuffer_SetHeadroom(buf, 0); /* audio_xbox.c, openrac_xbox_audio_levels */
     return buf;
 }
 

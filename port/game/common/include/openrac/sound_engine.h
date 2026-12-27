@@ -49,6 +49,10 @@ void openrac_sound_auto_reverb(int32_t core, int32_t depth, int32_t delta);
 void openrac_sound_stop(uint32_t sound);
 void openrac_sound_stop_all(void);
 void openrac_sound_set_master_volume(int32_t group, int32_t volume);
+/* The library's playback mode: not 0 for mono (snd_SetPlaybackMode). */
+void openrac_sound_set_mono(int32_t mono);
+/* The gain the library plays a movie's sound at: its group's (5, the sound effects' option) volume. */
+float openrac_sound_movie_gain(void);
 void openrac_sound_pause_groups(uint32_t mask);
 void openrac_sound_continue_groups(uint32_t mask);
 /* A gain of the port's own on the streams of volume group `group` (0 to 1; a mod's scene ducking

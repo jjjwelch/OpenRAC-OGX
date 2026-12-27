@@ -40,6 +40,24 @@ static int16_t g_buffers[SLOTS][FRAMES * 2];
 static DWORD g_status[SLOTS];
 static volatile LONG g_started;
 
+/* The PS2's levels. Its chip adds its voices up at the volumes the game gives them, and stops at
+ * full scale; the sound library here takes 6 dB off every voice (its headroom) and 6 dB more off
+ * what the voices add up to (the mix bins'). Every buffer and stream gives up the first as it is
+ * made; the second goes here, for the two bins the port plays into. */
+void openrac_xbox_audio_levels(void) {
+    static volatile LONG done;
+    LPDIRECTSOUND ds = NULL;
+    if (InterlockedExchange(&done, 1))
+        return;
+    if (FAILED(DirectSoundCreate(NULL, &ds, NULL)) || !ds) {
+        openrac_xbox_log_info("audio: the mix bins' headroom stays (12 dB under the PS2)");
+        return;
+    }
+    IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_LEFT, 0);
+    IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_RIGHT, 0);
+    /* Not released: the settings are the object's, which lives as long as someone holds it. */
+}
+
 static DWORD WINAPI audio_thread(LPVOID unused) {
     WAVEFORMATEX wfx;
     DSSTREAMDESC desc;
@@ -82,6 +100,7 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
         openrac_xbox_log_info("audio: no DirectSound stream; the Xbox stays silent");
         return 0;
     }
+    IDirectSoundStream_SetHeadroom(stream, 0);
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&last_pass);
     for (;;) {
@@ -203,6 +222,7 @@ void openrac_xbox_audio_start(void) {
     HANDLE t;
     if (InterlockedExchange(&g_started, 1))
         return;
+    openrac_xbox_audio_levels();
     openrac_xbox_music_start();
     t = CreateThread(NULL, 64 * 1024, audio_thread, NULL, 0, NULL);
     if (t) {

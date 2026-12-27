@@ -9,6 +9,7 @@
  */
 #include <xtl.h>
 #include <dsound.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -71,6 +72,8 @@ static int read_exact(HANDLE f, void *to, uint32_t bytes) {
     return 1;
 }
 
+float openrac_sound_movie_gain(void); /* lib/sound_engine.cpp */
+
 static void audio_open(XmvMovie *m) {
     DSSTREAMDESC desc;
     if (m->tracks == 0 || m->audio_format != WAVE_FORMAT_XBOX_ADPCM)
@@ -87,8 +90,19 @@ static void audio_open(XmvMovie *m) {
     memset(&desc, 0, sizeof desc);
     desc.dwMaxAttachedPackets = AUDIO_SLOTS;
     desc.lpwfxFormat = (LPWAVEFORMATEX)&m->wfx;
-    if (FAILED(DirectSoundCreateStream(&desc, &m->stream)))
+    if (FAILED(DirectSoundCreateStream(&desc, &m->stream))) {
         m->stream = NULL;
+        return;
+    }
+    /* As loud as on the PS2 (audio_xbox.c), where the sound effects' volume option acts on it. */
+    {
+        const float gain = openrac_sound_movie_gain();
+        LONG volume = gain > 0.00001f ? (LONG)(2000.0f * log10f(gain)) : DSBVOLUME_MIN;
+        if (volume < DSBVOLUME_MIN)
+            volume = DSBVOLUME_MIN;
+        IDirectSoundStream_SetHeadroom(m->stream, 0);
+        IDirectSoundStream_SetVolume(m->stream, volume > 0 ? 0 : volume);
+    }
 }
 
 /* Frees the sound of packets the stream has finished with. */

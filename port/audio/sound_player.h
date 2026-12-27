@@ -85,6 +85,8 @@ struct PlayRequest {
 // MakeVolume (three volumes 0..127 multiplied, three pans in degrees added,
 // the sum placed on a constant-power curve).
 std::array<std::int16_t, 2> make_volume(int vol1, int pan1, int vol2, int pan2, int vol3, int pan3);
+// The same with no pan, for the library's mono mode: the whole volume on both sides.
+std::array<std::int16_t, 2> make_volume_mono(int vol1, int vol2, int vol3);
 
 // A volume scaled by a group's master volume (square law, as the library).
 std::int16_t group_volume(std::int16_t volume, std::int32_t master);
@@ -152,6 +154,9 @@ public:
     // Sets a group's master volume (kFullVolume = full) and applies it to the group's sounds now;
     // a paused sound gets it when it continues. A group past kVolumeGroups is ignored.
     void set_master_volume(std::size_t group, std::int32_t volume);
+    // The library's playback mode: with `mono` every sound is as loud on both sides, whatever its
+    // pan (the game's own stereo/mono option); those playing change at once.
+    void set_mono(bool mono);
     // Pauses the sounds of the groups in `mask` (bit g = group g): their voices go silent and hold
     // their place.
     void pause_groups(std::uint32_t mask);
@@ -286,6 +291,7 @@ private:
     std::vector<Slot> m_slots;
     // The master volume of each group, kFullVolume when never set.
     std::array<std::int32_t, kVolumeGroups> m_master{};
+    bool m_mono = false;  // set_mono
     // The registers every sound shares (negative selectors of the register grains).
     std::array<std::int8_t, 32> m_global_registers{};
     // What unsupported() returns.
