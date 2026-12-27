@@ -196,6 +196,14 @@ static DWORD WINAPI watchdog_thread(LPVOID unused) {
     }
 }
 
+/* A line over the picture for a few seconds, for what a button has just changed. */
+static const char *volatile g_said;
+static volatile DWORD g_said_until;
+void openrac_xbox_console_say(const char *text) {
+    g_said = text;
+    g_said_until = GetTickCount() + 4000;
+}
+
 static DWORD WINAPI render_thread(LPVOID unused) {
     D3DPRESENT_PARAMETERS pp;
     D3DDevice *dev = NULL;
@@ -211,7 +219,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     pp.BackBufferFormat = D3DFMT_A8R8G8B8;
     pp.EnableAutoDepthStencil = TRUE;
     pp.AutoDepthStencilFormat = D3DFMT_D24S8;
-    pp.BackBufferCount = 1;
+    pp.BackBufferCount = 2; /* one waits for its blank while the next is drawn: pace.c */
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
     openrac_xbox_d3d_wait_install();
@@ -298,15 +306,25 @@ static DWORD WINAPI render_thread(LPVOID unused) {
             LeaveCriticalSection(&g_lock);
             D3DSurface_Release(bb);
         }
+        if (font && g_said && (LONG)(g_said_until - GetTickCount()) > 0) {
+            D3DDevice_GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &bb);
+            to_wide(wide, g_said, CAPACITY + 1);
+            XFONT_SetTextColor(font, 0xFF000000u);
+            XFONT_TextOut(font, bb, wide, (unsigned)-1, 62, 422);
+            XFONT_SetTextColor(font, 0xFFFFD060u);
+            XFONT_TextOut(font, bb, wide, (unsigned)-1, 60, 420);
+            D3DSurface_Release(bb);
+        }
         D3DDevice_EndScene();
         if (picture) {
             D3DDevice_KickPushBuffer(); /* the chip goes on with it meanwhile */
             long show;
             const long blank = openrac_xbox_gs_blank(&show);
             openrac_xbox_pace_present(blank, show);
+        } else {
+            openrac_xbox_pace_present(0, 0);
         }
-        D3DDevice_Swap(0);
-        /* The picture follows the TV: Swap waits for its blank. */
+        D3DDevice_Swap(0); /* queued for the blank pace.c chose */
         if (!picture)
             Sleep(g_finished ? 30 : 150);
     }

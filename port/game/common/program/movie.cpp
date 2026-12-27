@@ -8,6 +8,7 @@
 // The player follows ReRAC's movie mode (ISC License): the comment above play_movie credits it.
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -498,6 +499,13 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         if (left > 0.002) {
             std::this_thread::sleep_for(std::chrono::duration<double>(left - 0.001));
         }
+    }
+    float loudest = 0.0f;
+    int again = 0;
+    if (openrac_xmv_sound_report(movie, &loudest, &again)) {
+        log::info("movie at sector {}: its sound came out at {:.1f} dBFS at most{}", lsn,
+                  loudest > 0.0f ? 20.0f * std::log10(loudest) : -144.0f,
+                  again ? ", begun again after a silence" : "");
     }
     openrac_xmv_close(movie);
     const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();

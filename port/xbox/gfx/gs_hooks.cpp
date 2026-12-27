@@ -382,6 +382,61 @@ bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
     return true;
 }
 
+// A glint on a bolt (openrac_gsview_glint: xbox/game/glints.c), as the game's table has it.
+struct Glint {
+    float place[3], turn, size;
+    int bright;
+    openrac_game_quad q;
+};
+std::vector<Glint> g_glints;
+
+// The glints as quads facing g_world's camera: as many pixels of the console's screen across as its
+// strips had, which grow as they brighten and shrink with the distance up to 18 units.
+void take_glints(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
+    const auto& w = g_world;
+    for (const Glint& g : g_glints) {
+        if (g_world.quad_count == OPENRAC_GS_QUADS) {
+            break;
+        }
+        const float d[3] = {g.place[0] - w.eye[0], g.place[1] - w.eye[1], g.place[2] - w.eye[2]};
+        const float z = d[0] * w.forward[0] + d[1] * w.forward[1] + d[2] * w.forward[2];
+        const float distance = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+        if (!(z > 0.05f && z < 500.0f) || !std::isfinite(g.turn) || !std::isfinite(g.size)) {
+            continue;
+        }
+        const float pixels = g.size * (static_cast<float>(g.bright + 16) / 64.0f)
+                             * (24.0f - std::clamp(distance, 2.0f, 18.0f));
+        // 256 pixels from the middle of the screen to its side; a line is 1.0625 times as high.
+        const float half = pixels * z * w.tan_x / 256.0f;
+        const float sine = std::sin(g.turn) * half, cosine = std::cos(g.turn) * half;
+        const float across[4] = {sine, cosine, -cosine, -sine}, down[4] = {cosine, -sine, sine, -cosine};
+        openrac_gs_quad& o = g_world.quads[g_world.quad_count];
+        o.state = {};
+        o.state.texture = quad_texture(s, ram, ram_size, g.q);
+        if (o.state.texture == 0) {
+            continue;
+        }
+        for (int k = 0; k < 4; ++k) {
+            for (int i = 0; i < 3; ++i) {
+                o.corner[k][i] = g.place[i] - w.left[i] * across[k] - w.up[i] * down[k] * 1.0625f;
+            }
+            o.colour[k] = (static_cast<std::uint32_t>(g.bright) & 0xFFu) << 24 | 0x808080u;
+            o.st[k][0] = static_cast<float>(k & 1);
+            o.st[k][1] = static_cast<float>(k >> 1);
+        }
+        o.state.tcc = (g.q.tex0 >> 34) & 1;
+        o.state.tfx = (g.q.tex0 >> 35) & 3;
+        o.state.linear = 1;
+        o.state.clamp_u = o.state.clamp_v = 1;
+        o.state.blend = 1;  // The colour times its alpha, added: 0x48.
+        o.state.a = 0;
+        o.state.b = 2;
+        o.state.c = 0;
+        o.state.d = 1;
+        ++g_world.quad_count;
+    }
+}
+
 // The particles seen, after the frame's other quads, back to front; with more than there is room
 // for, the nearest.
 void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
@@ -478,6 +533,7 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
             ++g_world.quad_count;
         }
         if (g_world.valid != 0) {
+            take_glints(s, ram, ram_size);
             take_particles(s, ram, ram_size);
         }
         std::erase_if(g_quad_textures, [&](const auto& e) {
@@ -496,6 +552,7 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
         });
     }
     g_quads.clear();
+    g_glints.clear();
     g_particles.clear();
 }
 
@@ -919,6 +976,24 @@ extern "C" void openrac_gsview_particle(
         p.pixels = pixels;
         p.clut = clut;
         p.log2_side = log2_side;
+    }
+}
+
+extern "C" void openrac_gsview_glint(
+    const float* place, int bright, float turn, float size, std::uint64_t tex0, std::uint32_t source, std::uint32_t pixels,
+    std::uint32_t clut
+) {
+    if (g_glints.size() < 16) {
+        Glint& g = g_glints.emplace_back();
+        std::memcpy(g.place, place, sizeof g.place);
+        g.turn = turn;
+        g.size = size;
+        g.bright = bright;
+        g.q = {};
+        g.q.tex0 = tex0;
+        g.q.source = source;
+        g.q.pixels = pixels;
+        g.q.clut = clut;
     }
 }
 

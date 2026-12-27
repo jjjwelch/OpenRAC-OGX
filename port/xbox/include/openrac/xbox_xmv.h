@@ -14,6 +14,9 @@ int openrac_xmv_next_frame(XmvMovie *m, uint32_t *argb, int pitch);
 /* The next frame decoded but not converted (catching up): as above. */
 int openrac_xmv_skip_frame(XmvMovie *m);
 int openrac_xmv_has_sound(const XmvMovie *m);
+/* The loudest the console put out during it (0 to 1, from two seconds in), and whether the sound had to
+ * be begun again; 0 if it has none. */
+int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again);
 void openrac_xmv_close(XmvMovie *m);
 #ifdef __cplusplus
 }

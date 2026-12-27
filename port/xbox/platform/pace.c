@@ -9,7 +9,8 @@
  *  - the game's ticks keep step with the TV's blanks (59.94 a second, not 60: they slid past each
  *    other, and every few seconds a tick came just before a blank instead of just after);
  *  - a picture goes up a set number of blanks after the tick it shows, the same for all, as many as
- *    the pictures of late have taken (openrac_xbox_pace_present, before the swap);
+ *    the pictures of late have taken (openrac_xbox_pace_present, before the swap), waiting in the
+ *    queue for it while the next is drawn;
  *  - in the scenes, which nobody steers, every picture shows as many ticks as the last
  *    (openrac_xbox_pace_every, for xbox/game/level_ticks.c).
  */
@@ -40,14 +41,60 @@ static __inline uint64_t cycles(void) {
 }
 
 static void __cdecl on_blank(D3DVBLANKDATA *data) {
-    (void)data;
     g_blank_at = cycles();
-    ++g_blanks;
+    g_blanks = (LONG)data->VBlank;
+}
+
+/* The pictures queued for the TV. The screen has three buffers (console.c): one on the TV, one done
+ * and waiting for its blank, one being drawn, so that nothing waits for a picture to go up. With
+ * two, the picture's thread waited here for the blank and the next picture began only then: 3 of
+ * Kerwan's 23 pictures a second went that way (boot133). Direct3D puts each picture up a number of
+ * blanks after the one before; it takes that number from the device as it was made and has no call
+ * to change it, so it is set where it is kept. */
+extern uint8_t *g_device __asm__("__ZN3D3D9g_pDeviceE");
+#define DEVICE_INTERVAL 0x20E4      /* as asked for: D3DPRESENT_INTERVAL_ONE */
+#define DEVICE_BLANKS_BETWEEN 0x24F0 /* what D3DDevice_Swap sends along with the picture */
+static volatile uint32_t *g_between; /* NULL: not where it is thought to be; pictures wait here, as they did */
+static volatile LONG g_swaps_done, g_swap_blank; /* pictures the chip has finished, and the last one's blank */
+static LONG g_swaps, g_queued;                   /* pictures handed over, and the last one's blank */
+
+static void __cdecl on_swap(D3DSWAPDATA *data) {
+    g_swap_blank = (LONG)data->SwapVBlank;
+    ++g_swaps_done;
 }
 
 /* On the picture's thread, once the device is made. */
 void openrac_xbox_pace_start(void) {
+    if (g_device && *(uint32_t *)(g_device + DEVICE_INTERVAL) == D3DPRESENT_INTERVAL_ONE
+        && *(uint32_t *)(g_device + DEVICE_BLANKS_BETWEEN) == 1)
+        g_between = (volatile uint32_t *)(g_device + DEVICE_BLANKS_BETWEEN);
+    openrac_xbox_log_info(g_between ? "pace: three buffers, pictures queued for their blanks"
+                                    : "pace: pictures wait for their blanks");
     D3DDevice_SetVerticalBlankCallback(on_blank);
+    D3DDevice_SetSwapCallback(on_swap);
+}
+
+/* The next swap's picture is to go up at blank `due` (0: as soon as it is done). Returns the blank it
+ * should be at. */
+static LONG queue(LONG due) {
+    /* The last one's own blank, once the chip has done it; else where it was sent. */
+    const LONG last = g_swaps_done >= g_swaps && g_swaps ? g_swap_blank : g_queued;
+    const LONG soonest = g_blanks + 1 > last + 1 ? g_blanks + 1 : last + 1;
+    LONG at = due > soonest ? due : soonest, between = at - last;
+    if (between > 7) { /* as many as it can be told: wait for the rest */
+        int i;
+        for (i = 0; i < 90 && g_blanks + 7 < at; ++i)
+            Sleep(1);
+        between = 1; /* (past by then: the chip's own next blank) */
+        for (i = 0; i < 90 && g_blanks + 1 < at; ++i)
+            Sleep(1);
+    }
+    if (between < 1)
+        between = 1;
+    *g_between = (uint32_t)between;
+    g_queued = at;
+    ++g_swaps;
+    return at;
 }
 
 static void blank_now(LONG *count, uint64_t *at) {
@@ -158,22 +205,31 @@ void openrac_xbox_pace_present(long blank, long show) {
     int i;
 
     if (show != 0) { /* a movie's */
+        if (g_between && show - g_blanks < 12) {
+            queue(show);
+            return;
+        }
         for (i = 0; i < 90 && g_blanks + 1 < show && show - g_blanks < 12; ++i)
             Sleep(1);
         return;
     }
-    if (g_period == 0.0 || blank == 0)
-        return;
     at = g_blanks + 1;
     /* Not the play's (a load, a movie's end): shown at once. */
-    if (at - blank > 30 || at - blank < 0)
+    if (g_period == 0.0 || blank == 0 || at - blank > 30 || at - blank < 0) {
+        if (g_between)
+            queue(0);
         return;
+    }
     took(at - blank);
     due = blank + g_after;
-    if (openrac_xbox_paced)
-        for (i = 0; i < 90 && g_blanks + 1 < due; ++i)
-            Sleep(1);
-    at = g_blanks + 1;
+    if (g_between) {
+        at = queue(openrac_xbox_paced ? due : 0);
+    } else {
+        if (openrac_xbox_paced)
+            for (i = 0; i < 90 && g_blanks + 1 < due; ++i)
+                Sleep(1);
+        at = g_blanks + 1;
+    }
 
     /* For the log: how far apart, and whether the ticks shown moved on by as much. */
     ++shown;

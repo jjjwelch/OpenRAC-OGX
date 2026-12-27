@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "openrac/xbox_audio.h"
 #include "openrac/xbox_xmv.h"
 
 #include "../third_party/libxmv/decoder/decoder.h"
@@ -51,10 +52,22 @@ struct XmvMovie {
     uint32_t audio_rate;
     LPDIRECTSOUNDSTREAM stream;
     XBOXADPCMWAVEFORMAT wfx;
+    LONG volume;
     void *slot_data[AUDIO_SLOTS];
+    uint32_t slot_bytes[AUDIO_SLOTS], slot_from[AUDIO_SLOTS]; /* bytes of sound, and those before it */
     DWORD slot_status[AUDIO_SLOTS];
     uint32_t next_slot;
+    uint32_t handed;      /* bytes of sound given to the stream */
+    DWORD began, heard_at; /* milliseconds() as the sound began, and when the chip last put any out */
+    float loudest;        /* by the chip's meter, from two seconds in */
+    int again;            /* times the sound was begun again */
 };
+
+/* The movies' own stream, made with the first one and kept: a stream made for each took the voice the
+ * level's music had given back a moment before, which the chip may still be writing to (music_xbox.c,
+ * g_let_go_at); Drek's first movie was silent from beginning to end (boot133). */
+static LPDIRECTSOUNDSTREAM g_stream;
+static uint32_t g_stream_rate, g_stream_channels;
 
 static uint32_t rl32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -74,6 +87,19 @@ static int read_exact(HANDLE f, void *to, uint32_t bytes) {
 
 float openrac_sound_movie_gain(void); /* lib/sound_engine.cpp */
 
+/* By the clock the picture goes by (movie.cpp). */
+static DWORD milliseconds(void) {
+    LARGE_INTEGER freq, now;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&now);
+    return (DWORD)(now.QuadPart / (freq.QuadPart / 1000));
+}
+
+static void audio_volume(XmvMovie *m) {
+    IDirectSoundStream_SetHeadroom(m->stream, 0);
+    IDirectSoundStream_SetVolume(m->stream, m->volume);
+}
+
 static void audio_open(XmvMovie *m) {
     DSSTREAMDESC desc;
     if (m->tracks == 0 || m->audio_format != WAVE_FORMAT_XBOX_ADPCM)
@@ -87,22 +113,34 @@ static void audio_open(XmvMovie *m) {
     m->wfx.wfx.nAvgBytesPerSec = m->audio_rate / 64 * 36 * m->audio_channels;
     m->wfx.wfx.cbSize = sizeof m->wfx - sizeof m->wfx.wfx;
     m->wfx.wSamplesPerBlock = 64;
-    memset(&desc, 0, sizeof desc);
-    desc.dwMaxAttachedPackets = AUDIO_SLOTS;
-    desc.lpwfxFormat = (LPWAVEFORMATEX)&m->wfx;
-    if (FAILED(DirectSoundCreateStream(&desc, &m->stream))) {
-        m->stream = NULL;
-        return;
+    if (g_stream && (g_stream_rate != m->audio_rate || g_stream_channels != (uint32_t)m->audio_channels)) {
+        IDirectSoundStream_Release(g_stream);
+        g_stream = NULL;
+        Sleep(20);
     }
+    if (!g_stream) {
+        memset(&desc, 0, sizeof desc);
+        desc.dwMaxAttachedPackets = AUDIO_SLOTS;
+        desc.lpwfxFormat = (LPWAVEFORMATEX)&m->wfx;
+        if (FAILED(DirectSoundCreateStream(&desc, &g_stream))) {
+            g_stream = NULL;
+            return;
+        }
+        g_stream_rate = m->audio_rate;
+        g_stream_channels = (uint32_t)m->audio_channels;
+    }
+    m->stream = g_stream;
     /* As loud as on the PS2 (audio_xbox.c), where the sound effects' volume option acts on it. */
     {
         const float gain = openrac_sound_movie_gain();
-        LONG volume = gain > 0.00001f ? (LONG)(2000.0f * log10f(gain)) : DSBVOLUME_MIN;
-        if (volume < DSBVOLUME_MIN)
-            volume = DSBVOLUME_MIN;
-        IDirectSoundStream_SetHeadroom(m->stream, 0);
-        IDirectSoundStream_SetVolume(m->stream, volume > 0 ? 0 : volume);
+        m->volume = gain > 0.00001f ? (LONG)(2000.0f * log10f(gain)) : DSBVOLUME_MIN;
+        if (m->volume < DSBVOLUME_MIN)
+            m->volume = DSBVOLUME_MIN;
+        if (m->volume > 0)
+            m->volume = 0;
+        audio_volume(m);
     }
+    m->began = m->heard_at = milliseconds();
 }
 
 /* Frees the sound of packets the stream has finished with. */
@@ -116,9 +154,24 @@ static void audio_reclaim(XmvMovie *m) {
     }
 }
 
+static int audio_process(XmvMovie *m, uint32_t slot, uint32_t skip) {
+    XMEDIAPACKET xmp;
+    memset(&xmp, 0, sizeof xmp);
+    xmp.pvBuffer = (uint8_t *)m->slot_data[slot] + skip;
+    xmp.dwMaxSize = m->slot_bytes[slot] - skip;
+    xmp.pdwStatus = &m->slot_status[slot];
+    m->slot_status[slot] = XMEDIAPACKET_STATUS_PENDING;
+    if (FAILED(IDirectSoundStream_Process(m->stream, &xmp, NULL))) {
+        XPhysicalFree(m->slot_data[slot]);
+        m->slot_data[slot] = NULL;
+        m->slot_status[slot] = 0;
+        return 0;
+    }
+    return 1;
+}
+
 static void audio_submit(XmvMovie *m, const uint8_t *data, uint32_t bytes) {
     uint32_t i, slot = AUDIO_SLOTS;
-    XMEDIAPACKET xmp;
     void *copy;
     if (!m->stream || bytes == 0)
         return;
@@ -138,19 +191,57 @@ static void audio_submit(XmvMovie *m, const uint8_t *data, uint32_t bytes) {
     if (!copy)
         return;
     memcpy(copy, data, bytes);
-    memset(&xmp, 0, sizeof xmp);
-    xmp.pvBuffer = copy;
-    xmp.dwMaxSize = bytes;
-    xmp.pdwStatus = &m->slot_status[slot];
-    m->slot_status[slot] = XMEDIAPACKET_STATUS_PENDING;
     m->slot_data[slot] = copy;
-    if (FAILED(IDirectSoundStream_Process(m->stream, &xmp, NULL))) {
-        XPhysicalFree(copy);
-        m->slot_data[slot] = NULL;
-        m->slot_status[slot] = 0;
+    m->slot_bytes[slot] = bytes;
+    m->slot_from[slot] = m->handed;
+    m->handed += bytes;
+    if (audio_process(m, slot, 0))
+        m->next_slot = (slot + 1) % AUDIO_SLOTS;
+}
+
+/* Every frame: listens at the chip's meter. When nothing has come out for QUIET ms though the movie's
+ * sound is being played, the stream is emptied and given what is left of it again, from where the
+ * picture is; once a movie at most, as a movie may simply be quiet. */
+#define QUIET 1200
+static void audio_watch(XmvMovie *m) {
+    static int metered; /* the meter has shown something since the console was started */
+    const DWORD now = milliseconds();
+    uint32_t i, k, at, order[AUDIO_SLOTS], count = 0;
+    float heard;
+    if (!m->stream)
         return;
+    heard = openrac_xbox_audio_heard();
+    if (heard > 0.0002f) {
+        metered = 1;
+        m->heard_at = now;
     }
-    m->next_slot = (slot + 1) % AUDIO_SLOTS;
+    if (now - m->began > 2000 && heard > m->loudest)
+        m->loudest = heard;
+    if (!metered || m->again || now - m->heard_at < QUIET || m->volume <= DSBVOLUME_MIN)
+        return;
+    m->again = 1;
+    /* Bytes of sound that should have been played by now, to a whole block. */
+    at = (uint32_t)((double)(now - m->began) * m->audio_rate / 1000.0 / 64.0) * m->wfx.wfx.nBlockAlign;
+    for (i = 0; i < AUDIO_SLOTS; ++i) {
+        const uint32_t s = (m->next_slot + i) % AUDIO_SLOTS; /* the oldest first */
+        if (m->slot_data[s] && m->slot_status[s] == XMEDIAPACKET_STATUS_PENDING)
+            order[count++] = s;
+    }
+    IDirectSoundStream_Flush(m->stream);
+    DirectSoundDoWork();
+    audio_volume(m);
+    for (k = 0; k < count; ++k) {
+        const uint32_t s = order[k];
+        if (m->slot_from[s] + m->slot_bytes[s] > at)
+            audio_process(m, s, at > m->slot_from[s] ? at - m->slot_from[s] : 0);
+    }
+}
+
+/* What came of the sound, for the log. */
+int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again) {
+    *loudest = m->loudest;
+    *again = m->again;
+    return m->stream != NULL;
 }
 
 /* Reads the next packet and takes its header: frames to play, its sound to the stream. */
@@ -358,8 +449,10 @@ static int decode_next(XmvMovie *m) {
 }
 
 int openrac_xmv_skip_frame(XmvMovie *m) {
-    if (m->stream)
+    if (m->stream) {
         DirectSoundDoWork();
+        audio_watch(m);
+    }
     return decode_next(m);
 }
 
@@ -418,9 +511,8 @@ void openrac_xmv_close(XmvMovie *m) {
     if (!m)
         return;
     if (m->stream) {
-        IDirectSoundStream_Flush(m->stream);
+        IDirectSoundStream_Flush(m->stream); /* kept for the next movie */
         DirectSoundDoWork();
-        IDirectSoundStream_Release(m->stream);
         m->stream = NULL;
     }
     for (i = 0; i < AUDIO_SLOTS; ++i)

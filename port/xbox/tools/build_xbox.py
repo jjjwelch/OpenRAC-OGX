@@ -88,6 +88,8 @@ COUNT = ["-fprofile-generate", "-mllvm", "-disable-vp=true", "-mllvm", "-enable-
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Replaced by xbox/game/picture_blend.c, which calls it for what it leaves.
          "gen/overlays/shared/vu0_entity_transforms.c": ["-Dfunc_L02_00250C78=func_L02_00250C78__game"],
+         # Replaced by xbox/game/glints.c, which calls it for the table's keeping.
+         "gen/game/render/drawquad.c": ["-Dfunc_001F9478=func_001F9478__game"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
          "gen/overlays/shared/level_runtime_and_menus.c": [
              "-Dfunc_L00_00299250=openrac_xbox_level_play", "-Dfunc_L00_0029A300=openrac_xbox_level_scene",

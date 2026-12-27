@@ -44,6 +44,8 @@ static volatile LONG g_started;
  * full scale; the sound library here takes 6 dB off every voice (its headroom) and 6 dB more off
  * what the voices add up to (the mix bins'). Every buffer and stream gives up the first as it is
  * made; the second goes here, for the two bins the port plays into. */
+static LPDIRECTSOUND g_sound;
+
 void openrac_xbox_audio_levels(void) {
     static volatile LONG done;
     LPDIRECTSOUND ds = NULL;
@@ -56,6 +58,22 @@ void openrac_xbox_audio_levels(void) {
     IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_LEFT, 0);
     IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_RIGHT, 0);
     /* Not released: the settings are the object's, which lives as long as someone holds it. */
+    g_sound = ds;
+}
+
+/* The loudest the console's own output has been since the last call, 0 to 1, by the chip's meter:
+ * everything it plays, added up. Below 0 when there is no telling. */
+float openrac_xbox_audio_heard(void) {
+    DSOUTPUTLEVELS levels;
+    DWORD most;
+    if (!g_sound)
+        return -1.0f;
+    memset(&levels, 0, sizeof levels);
+    if (FAILED(IDirectSound_GetOutputLevels(g_sound, &levels, TRUE)))
+        return -1.0f;
+    most = levels.dwAnalogLeftTotalPeak > levels.dwAnalogRightTotalPeak ? levels.dwAnalogLeftTotalPeak
+                                                                        : levels.dwAnalogRightTotalPeak;
+    return (float)(most & 0x7FFFFF) / 8388608.0f;
 }
 
 static DWORD WINAPI audio_thread(LPVOID unused) {

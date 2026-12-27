@@ -9,6 +9,9 @@ extern "C" {
 #endif
 /* Starts the thread that plays the engine's mix (once; later calls do nothing). */
 void openrac_xbox_audio_start(void);
+/* The loudest the console's output has been since the last call (0 to 1, by the chip's own meter);
+ * below 0 when there is no telling. */
+float openrac_xbox_audio_heard(void);
 /* Whether D:\data\xbox\music\<sector>.xad is there, and its rate and length in frames. */
 int openrac_xbox_music_file(uint32_t sector, uint32_t *rate, uint32_t *frames);
 /* Each mix, on the sound engine's thread: the tracks to be heard now, then _end, which hands the

@@ -44,6 +44,12 @@ typedef struct {
 
 static Voice g_voices[VOICES];
 
+/* When a voice was last given back. The library hands the same one out again at once, while the chip
+ * may still be writing the old sound's state over it (it does so at the end of each 5 ms frame): the
+ * new sound's volume was lost with that, and it stayed silent. None is taken for LET_GO ms. */
+static DWORD g_let_go_at;
+#define LET_GO 15
+
 int openrac_xbox_music_file(uint32_t sector, uint32_t *rate, uint32_t *frames) {
     char path[64];
     uint8_t head[16];
@@ -69,6 +75,7 @@ static void voice_stop(Voice *v) {
         IDirectSoundStream_Flush(v->ds);
         DirectSoundDoWork();
         IDirectSoundStream_Release(v->ds);
+        g_let_go_at = GetTickCount() | 1;
     }
     if (v->file && v->file != INVALID_HANDLE_VALUE)
         CloseHandle(v->file);
@@ -265,6 +272,8 @@ static DWORD WINAPI music_thread(LPVOID unused) {
                     free_at = i;
             }
             if (!v) {
+                if (g_let_go_at && GetTickCount() - g_let_go_at < LET_GO)
+                    continue; /* at the next pass, or the one after */
                 if (free_at < 0 || !voice_start(&g_voices[free_at], w->stream, w->track, w->sector, w->position, w->loop, w->volume))
                     continue;
                 v = &g_voices[free_at];
