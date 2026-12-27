@@ -81,7 +81,10 @@ std::array<std::int16_t, 2> place_on_curve(int vol, int pan) {
     const auto a = static_cast<std::int16_t>(c[0] * vol / 0x3fff);
     const auto b = static_cast<std::int16_t>(c[1] * vol / 0x3fff);
 
-    return mirrored ? std::array<std::int16_t, 2>{b, a} : std::array<std::int16_t, 2>{a, b};
+    // A sound behind has its left side turned upside down, as the console's volumes have it: the two
+    // sides are then out of step, which is heard as not in front.
+    return mirrored ? std::array<std::int16_t, 2>{static_cast<std::int16_t>(-b), a}
+                    : std::array<std::int16_t, 2>{a, b};
 }
 
 }  // namespace

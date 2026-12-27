@@ -1,0 +1,170 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later
+ * Copyright (c) 2026 the OpenRAC contributors
+ *
+ * When each picture is shown.
+ *
+ * The world moves on 60 times a second, and with two or three of its ticks to a picture the pictures
+ * went up as soon as each was done: one two blanks after its tick, the next three or four, and what
+ * moves evenly in the game moved in fits on the TV. Here
+ *  - the game's ticks keep step with the TV's blanks (59.94 a second, not 60: they slid past each
+ *    other, and every few seconds a tick came just before a blank instead of just after);
+ *  - a picture goes up a set number of blanks after the tick it shows, the same for all, as many as
+ *    the pictures of late have taken (openrac_xbox_pace_present, before the swap);
+ *  - in the scenes, which nobody steers, every picture shows as many ticks as the last
+ *    (openrac_xbox_pace_every, for xbox/game/level_ticks.c).
+ */
+#include <xtl.h>
+#include <stdint.h>
+#include <stdio.h>
+
+#include "openrac/xbox_gs.h"
+
+#define CYCLES 733333333.0 /* a second, of the processor's counter */
+#define PHASE 0.0012       /* a tick is due this long after its blank */
+
+void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
+
+static volatile LONG g_blanks;
+static volatile uint64_t g_blank_at;
+static double g_period; /* seconds from blank to blank; 0: not known yet */
+static uint64_t g_from_at;
+static LONG g_from;
+
+/* For a debugger: 0, pictures go up as soon as they are done, as they did. */
+volatile int openrac_xbox_paced = 1;
+
+static __inline uint64_t cycles(void) {
+    uint32_t lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return (uint64_t)hi << 32 | lo;
+}
+
+static void __cdecl on_blank(D3DVBLANKDATA *data) {
+    (void)data;
+    g_blank_at = cycles();
+    ++g_blanks;
+}
+
+/* On the picture's thread, once the device is made. */
+void openrac_xbox_pace_start(void) {
+    D3DDevice_SetVerticalBlankCallback(on_blank);
+}
+
+static void blank_now(LONG *count, uint64_t *at) {
+    do {
+        *count = g_blanks;
+        *at = g_blank_at;
+    } while (*count != g_blanks);
+}
+
+/* The blank the running tick belongs to. */
+static volatile LONG g_tick_blank;
+
+/* The game's next tick is due in `due` seconds, one tick lasting `tick`: how much later it should be
+ * to keep step with the blanks (a little at a time; 0 for a TV with another rate). */
+double openrac_xbox_pace_tick(double due, double tick) {
+    LONG count, ahead;
+    uint64_t at;
+    double since, turns, off;
+
+    blank_now(&count, &at);
+    if (count < 2)
+        return 0.0;
+    /* The period, over the last ten seconds or so. */
+    if (g_from == 0 || count < g_from || count - g_from > 900) {
+        g_from = count;
+        g_from_at = at;
+    } else if (count - g_from >= 120) {
+        const double p = (double)(at - g_from_at) / CYCLES / (double)(count - g_from);
+        if (p > 0.01 && p < 0.03)
+            g_period = p;
+    }
+    if (g_period == 0.0)
+        return 0.0;
+    since = (double)(cycles() - at) / CYCLES + due - PHASE; /* from the last blank to the due time */
+    turns = since / g_period;
+    ahead = (LONG)(turns + (turns < 0.0 ? -0.5 : 0.5));
+    InterlockedExchange(&g_tick_blank, count + ahead);
+    if (!openrac_xbox_paced || g_period / tick > 1.01 || g_period / tick < 0.99)
+        return 0.0;
+    off = ((double)ahead - turns) * g_period * 0.1;
+    return off > 0.0003 ? 0.0003 : off < -0.0003 ? -0.0003 : off;
+}
+
+long openrac_xbox_pace_blank(void) {
+    return g_tick_blank;
+}
+
+/* How long after its tick each of the last pictures could be shown, in blanks. */
+#define RECENT 48
+static uint8_t g_took[RECENT];
+static unsigned g_took_at;
+static volatile LONG g_after = 2;
+
+static void took(LONG blanks) {
+    int n[16] = {0}, i, over = 0, after;
+    g_took[g_took_at++ % RECENT] = (uint8_t)(blanks < 1 ? 1 : blanks > 15 ? 15 : blanks);
+    if (g_took_at % 8 != 0)
+        return;
+    for (i = 0; i < RECENT; ++i)
+        ++n[g_took[i]];
+    /* As many as all but a few needed. */
+    for (after = 15; after > 1; --after) {
+        over += n[after];
+        if (over > RECENT / 10)
+            break;
+    }
+    if (after > 5)
+        after = 5;
+    /* Fewer only once it is clear: each change is a jolt. */
+    if (after > g_after || g_took_at % RECENT == 0)
+        InterlockedExchange(&g_after, after);
+}
+
+/* A picture of blank `blank`'s tick is ready to be swapped in: waits until the swap's own blank is
+ * the one it should be seen at. */
+void openrac_xbox_pace_present(long blank) {
+    static LONG shown_blank, shown_tick;
+    static unsigned shown, even, late, apart[8];
+    LONG at, due;
+    int i;
+
+    if (g_period == 0.0 || blank == 0)
+        return;
+    at = g_blanks + 1;
+    /* Not the play's (a load, a movie's end): shown at once. */
+    if (at - blank > 30 || at - blank < 0)
+        return;
+    took(at - blank);
+    due = blank + g_after;
+    if (openrac_xbox_paced)
+        for (i = 0; i < 90 && g_blanks + 1 < due; ++i)
+            Sleep(1);
+    at = g_blanks + 1;
+
+    /* For the log: how far apart, and whether the ticks shown moved on by as much. */
+    ++shown;
+    if (at > due)
+        ++late;
+    if (at - shown_blank == blank - shown_tick)
+        ++even;
+    ++apart[at - shown_blank > 7 || at - shown_blank < 0 ? 7 : at - shown_blank];
+    shown_blank = at;
+    shown_tick = blank;
+    if (shown == 300) {
+        char line[200];
+        _snprintf(line, sizeof line,
+                  "pace: 300 pictures, %u in step with the game, %u late; shown %ld blanks after their tick; apart 1:%u 2:%u 3:%u 4:%u more:%u; the TV %.2f a second",
+                  even, late, (long)g_after, apart[1], apart[2], apart[3], apart[4], apart[5] + apart[6] + apart[7] + apart[0],
+                  1.0 / g_period);
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+        shown = even = late = 0;
+        for (i = 0; i < 8; ++i)
+            apart[i] = 0;
+    }
+}
+
+int openrac_xbox_pace_every(void) {
+    return openrac_xbox_paced ? (int)g_after : 0;
+}

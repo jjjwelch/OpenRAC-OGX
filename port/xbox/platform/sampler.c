@@ -208,3 +208,8 @@ void openrac_xbox_sampler_dump_render(const char *path, unsigned long frame) {
     static DumpState st;
     dump_ring(path, frame, openrac_xbox_hook_samples2, openrac_xbox_hook_next2, &st);
 }
+
+#ifdef OPENRAC_COUNT_BLOCKS
+/* What the compiler's block counts ask their library for; a debugger reads them (tools/block_counts.py). */
+int __llvm_profile_runtime;
+#endif

@@ -307,8 +307,46 @@ extern "C" int openrac_xbox_commit_guest_page(std::uintptr_t at) {
     return 0;
 }
 
+// For a debugger: which of main RAM's 8192 pages the game goes to. The first call maps them one by one
+// in place of the 4 MB pages; each call forgets which have been read or written since the last. The
+// processor marks an entry of the table returned as its page is read (0x20) or written (0x40). What a
+// level leaves alone from its load on is what another use could be found for.
+extern "C" std::uint32_t* openrac_xbox_ram_watch(void) {
+    static std::uint32_t* table = nullptr;
+    volatile std::uint32_t* pde = reinterpret_cast<volatile std::uint32_t*>(kXboxPdeBase);
+    constexpr std::uint32_t kCount = GUEST_RAM_SIZE / kLargePage;
+
+    if (table == nullptr) {
+        table = static_cast<std::uint32_t*>(
+            MmAllocateContiguousMemoryEx(kCount * kPage, 0, 0xFFFFFFFFu, kPage, XBOX_PAGE_READWRITE)
+        );
+        if (table == nullptr) {
+            return nullptr;
+        }
+        const volatile std::uint32_t* large = pde + ((kXboxGuestBase + GUEST_RAM) >> 22);
+        for (std::uint32_t i = 0; i < kCount * 1024; ++i) {
+            table[i] = (large[i / 1024] & ~(kLargePage - 1)) + (i % 1024) * kPage + 3u;
+        }
+        for (const std::uint32_t view : {GUEST_RAM, GUEST_RAM_UNCACHED, GUEST_RAM_UNCACHED_ACCEL}) {
+            for (std::uint32_t i = 0; i < kCount; ++i) {
+                pde[((kXboxGuestBase + view) >> 22) + i] = MmGetPhysicalAddress(table + i * 1024) | 3u;
+            }
+        }
+    }
+    for (std::uint32_t i = 0; i < kCount * 1024; ++i) {
+        table[i] &= ~0x60u;
+    }
+
+    std::uint32_t cr3 = 0;
+    __asm__ __volatile__("movl %%cr3, %0\n\tmovl %0, %%cr3" : "=r"(cr3) : : "memory");
+    return table;
+}
+
 void Memory::map_all() {
     m_base = reinterpret_cast<std::uint8_t*>(kXboxGuestBase);
+
+    // Nothing here calls it: kept for the debugger.
+    [[maybe_unused]] static auto* volatile kept = &openrac_xbox_ram_watch;
 
     // Main RAM: physically contiguous and 4 MB aligned, anywhere in the console's memory.
     const std::uint32_t ram_bytes = round_up(m_ram_size, kLargePage);

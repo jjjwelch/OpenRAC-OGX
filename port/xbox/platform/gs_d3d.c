@@ -35,6 +35,7 @@ typedef struct Frame {
     openrac_gs_world world;
     openrac_gs_strip_vertex *sv; /* the world's strip vertices: world.strip_vertices points here */
     uint32_t capsv;
+    long blank; /* its tick's (pace.c) */
 } Frame;
 
 typedef struct Upload {
@@ -294,6 +295,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
     EnterCriticalSection(&g_box);
     if (grow((void **)&g_next.v, &g_next.capv, vertex_count, sizeof(openrac_gs_vertex))
         && grow((void **)&g_next.d, &g_next.capd, draw_count, sizeof(openrac_gs_draw))) {
+        g_next.blank = openrac_xbox_pace_blank();
         g_next.width = width;
         g_next.height = height;
         memcpy(g_next.v, vertices, vertex_count * sizeof(openrac_gs_vertex));
@@ -1120,6 +1122,10 @@ static void fresh_wait(void) {
     while (!g_next_fresh && !g_release_wanted && !g_snap_wanted && !g_snap_due && GetTickCount() - t0 < 100)
         WaitForSingleObject(g_fresh_event, 10);
     InterlockedExchange(&g_idle, 0);
+}
+
+long openrac_xbox_gs_blank(void) {
+    return g_now_p ? g_now.blank : 0;
 }
 
 int openrac_xbox_gs_render(void *device) {

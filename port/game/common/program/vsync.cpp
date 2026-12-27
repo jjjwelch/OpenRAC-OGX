@@ -25,6 +25,7 @@
 
 #if defined(OPENRAC_XBOX)
 #include "openrac/xbox_console.h"
+#include "openrac/xbox_gs.h"
 #endif
 #include "common/breadcrumbs.h"
 #include "common/crash.h"
@@ -835,6 +836,13 @@ void wait_for_next_tick() {
             busy = worst = 0;
             ticks = 0;
         }
+        // In step with the TV's blanks.
+        g_next_frame += std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(openrac_xbox_pace_tick(
+                std::chrono::duration<double>(g_next_frame - now).count(),
+                std::chrono::duration<double>(tick_period()).count()
+            ))
+        );
         precise_wait::until(g_next_frame);
         woke = std::chrono::steady_clock::now();
         return;

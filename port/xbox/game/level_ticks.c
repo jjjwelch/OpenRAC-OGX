@@ -97,9 +97,11 @@ static int goes_on(int mode) {
 }
 
 static void ticks(int mode, void (*run)(void)) {
+    /* A scene's pictures show as many ticks each, for its movement to be even. */
+    const int every = mode == 2 && openrac_xbox_undrawn_most > 0 ? openrac_xbox_pace_every() : 0;
     int n;
 
-    for (n = 0; n < openrac_xbox_undrawn_most && openrac_xbox_gs_behind() && goes_on(mode); ++n) {
+    for (n = 0; (every ? n < every - 1 : n < openrac_xbox_undrawn_most && openrac_xbox_gs_behind()) && goes_on(mode); ++n) {
         update(run);
         /* Something else comes next: this tick is drawn after all, by the loop. */
         if (!goes_on(mode)) {

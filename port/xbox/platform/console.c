@@ -222,6 +222,7 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     if (FAILED(XFONT_OpenDefaultFont(&font)))
         font = NULL;
 
+    openrac_xbox_pace_start();
     openrac_xbox_sampler_watch_render();
     for (;;) {
         D3DSurface *bb = NULL;
@@ -298,6 +299,10 @@ static DWORD WINAPI render_thread(LPVOID unused) {
             D3DSurface_Release(bb);
         }
         D3DDevice_EndScene();
+        if (picture) {
+            D3DDevice_KickPushBuffer(); /* the chip goes on with it meanwhile */
+            openrac_xbox_pace_present(openrac_xbox_gs_blank());
+        }
         D3DDevice_Swap(0);
         /* The picture follows the TV: Swap waits for its blank. */
         if (!picture)

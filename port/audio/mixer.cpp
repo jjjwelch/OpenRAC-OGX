@@ -283,7 +283,9 @@ void Voice::sync_hardware(int slot) {
         }
         level = std::max(level, clean(ahead.level()));
     }
-    const float left = clean(m_gain[0]) * level, right = clean(m_gain[1]) * level;
+    // Below zero: that side upside down (a sound behind).
+    const float left = (std::isfinite(m_gain[0]) ? m_gain[0] : 0.0f) * level;
+    const float right = (std::isfinite(m_gain[1]) ? m_gain[1] : 0.0f) * level;
     const float speed = std::isfinite(m_speed) ? m_speed : 0.0f;
     if (!m_hw_on || m_hw_generation != m_generation) {
         openrac_xbox_sfx_play(slot, m_sample->xbox, m_sample->xbox_bytes, m_sample->xbox_loop_start,
@@ -326,7 +328,7 @@ void Voice::send_wet(std::span<std::array<float, 2>> send, bool fresh) {
 
     m_wet_gain = to;
     // Too quiet to be heard in a tail: only the place moves on.
-    if (std::max({gain[0], gain[1], to[0], to[1]}) < 0.0005f) {
+    if (std::max({std::abs(gain[0]), std::abs(gain[1]), std::abs(to[0]), std::abs(to[1])}) < 0.0005f) {
         m_wet_position += step * static_cast<double>(send.size());
         if (m_wet_position >= end && s.looped && loop > 0.0) {
             m_wet_position = end - loop + std::fmod(m_wet_position - end, loop);

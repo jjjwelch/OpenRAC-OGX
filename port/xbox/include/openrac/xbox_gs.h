@@ -197,6 +197,17 @@ int openrac_xbox_gs_waiting(void);
 /* Whether it waits because the picture is still busy with an earlier one: 0 once the picture will
  * take it as soon as it gets the processor. */
 int openrac_xbox_gs_behind(void);
+/* When each picture is shown (xbox/platform/pace.c): ready, once the device is made; how much later the
+ * game's next tick should be, due in `due` seconds and lasting `tick`; the blank the running tick
+ * belongs to; before a swap, the wait for the blank a picture of that tick is to be seen at; and how
+ * many ticks each of a scene's pictures shows (0: as they come). */
+void openrac_xbox_pace_start(void);
+double openrac_xbox_pace_tick(double due, double tick);
+long openrac_xbox_pace_blank(void);
+void openrac_xbox_pace_present(long blank);
+int openrac_xbox_pace_every(void);
+/* The blank of the picture just drawn. */
+long openrac_xbox_gs_blank(void);
 /* Gives the processor to the picture's thread for `ms`. */
 void openrac_xbox_yield_ms(unsigned ms);
 

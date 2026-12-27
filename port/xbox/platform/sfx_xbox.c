@@ -215,9 +215,101 @@ int openrac_xbox_sfx_encode(const int16_t *pcm, uint32_t frames, uint32_t loop_s
     return 1;
 }
 
+/* ---- Samples upside down ----
+ *
+ * A sound behind the player has one side upside down (audio/sound_player.cpp, place_on_curve), and
+ * the chip's volumes only make a voice quieter. The side is played by a second voice, from a copy of
+ * the sample with every step's sign turned over: exactly the sample times -1. Copies are made when
+ * first asked for and kept while they fit. */
+#define TURNED 32
+#define TURNED_BYTES (256u * 1024u)
+typedef struct {
+    const void *of;
+    uint8_t *data;
+    uint32_t bytes, at;
+    int uses;
+} Turned;
+static Turned g_turned[TURNED];
+static uint32_t g_turned_bytes, g_turned_clock;
+
+static void turned_drop(Turned *t) {
+    XPhysicalFree(t->data);
+    g_turned_bytes -= t->bytes;
+    memset(t, 0, sizeof *t);
+}
+
+/* The copy of a sample, held until turned_let_go; NULL when there is no room for it. */
+static Turned *turned_take(const void *of, uint32_t bytes) {
+    Turned *t = NULL;
+    uint32_t i;
+    if (bytes > TURNED_BYTES)
+        return NULL;
+    chunk_lock();
+    for (i = 0; i < TURNED; ++i)
+        if (g_turned[i].of == of) {
+            t = &g_turned[i];
+            break;
+        }
+    while (!t) {
+        Turned *empty = NULL, *oldest = NULL;
+        for (i = 0; i < TURNED; ++i) {
+            Turned *k = &g_turned[i];
+            if (!k->of)
+                empty = k;
+            else if (!k->uses && (!oldest || k->at < oldest->at))
+                oldest = k;
+        }
+        if (empty && g_turned_bytes + bytes <= TURNED_BYTES) {
+            const uint32_t *from = (const uint32_t *)of;
+            uint32_t *to = (uint32_t *)XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
+            if (!to)
+                break;
+            for (i = 0; i < bytes / 4; ++i) /* blocks of 36 bytes: a header of 4, then steps */
+                if (i % 9)
+                    to[i] = from[i] ^ 0x88888888u;
+                else {
+                    const int first = -(int)(int16_t)(from[i] & 0xFFFF);
+                    to[i] = (from[i] & 0xFFFF0000u) | (uint16_t)(first > 32767 ? 32767 : first);
+                }
+            t = empty;
+            t->of = of;
+            t->data = (uint8_t *)to;
+            t->bytes = bytes;
+            g_turned_bytes += bytes;
+        } else if (oldest) {
+            turned_drop(oldest);
+        } else {
+            break;
+        }
+    }
+    if (t) {
+        ++t->uses;
+        t->at = ++g_turned_clock;
+    }
+    LeaveCriticalSection(&g_chunk_lock);
+    return t;
+}
+
+static void turned_let_go(Turned *t) {
+    chunk_lock();
+    --t->uses;
+    LeaveCriticalSection(&g_chunk_lock);
+}
+
 void openrac_xbox_sfx_free(void *data) {
-    if (data)
-        chunk_free(data);
+    int i;
+    if (!data)
+        return;
+    chunk_lock();
+    for (i = 0; i < TURNED; ++i)
+        if (g_turned[i].of == data) {
+            if (g_turned[i].uses)
+                g_turned[i].of = &g_turned[i]; /* still played: no other sample's */
+            else
+                turned_drop(&g_turned[i]);
+        }
+    LeaveCriticalSection(&g_chunk_lock);
+    chunk_free(data);
 }
 
 /* Each voice of the mixer has two buffers, taken in turn: Stop only asks the chip to end a voice,
@@ -229,7 +321,28 @@ typedef struct {
     DWORD freq;
     LONG left, right;
     int playing;
+    /* The voice for a side upside down (turned_take), and which sides are on it: 1 left, 2 right. */
+    struct Second *second;
+    int sides;
+    int going; /* the second voice plays */
+    const void *data;
+    uint32_t bytes, loop_start, loop_bytes;
+    int looped;
+    DWORD none_at; /* when no second voice was to be had: not asked for again at once */
 } Slot;
+
+/* The second voices, few: at most this many sounds behind the player at a time, the others with
+ * both sides the right way up. The one stopped longest ago is taken next (see Slot, two buffers). */
+#define SECONDS 14
+typedef struct Second {
+    LPDIRECTSOUNDBUFFER buf;
+    Turned *sample; /* NULL: free */
+    LONG left, right;
+    uint32_t stopped;
+} Second;
+static Second g_seconds[SECONDS];
+static uint32_t g_second_clock;
+volatile uint32_t g_second_starts[3]; /* begun with the sound, begun in it, none to be had */
 
 static Slot g_slots[SLOTS];
 
@@ -310,10 +423,10 @@ static LONG to_db(float gain) {
     return v;
 }
 
-static void set_bins(Slot *s, LONG left, LONG right) {
+static void set_bins(LPDIRECTSOUNDBUFFER buf, LONG *was_left, LONG *was_right, LONG left, LONG right) {
     DSMIXBINVOLUMEPAIR pairs[2];
     DSMIXBINS bins;
-    if (left == s->left && right == s->right)
+    if (left == *was_left && right == *was_right)
         return;
     pairs[0].dwMixBin = DSMIXBIN_FRONT_LEFT;
     pairs[0].lVolume = left;
@@ -321,9 +434,9 @@ static void set_bins(Slot *s, LONG left, LONG right) {
     pairs[1].lVolume = right;
     bins.dwMixBinCount = 2;
     bins.lpMixBinVolumePairs = pairs;
-    IDirectSoundBuffer_SetMixBinVolumes(s->buf, &bins);
-    s->left = left;
-    s->right = right;
+    IDirectSoundBuffer_SetMixBinVolumes(buf, &bins);
+    *was_left = left;
+    *was_right = right;
 }
 
 static DWORD to_freq(float speed) {
@@ -380,11 +493,108 @@ static Slot *slot_at(int slot) {
     return s;
 }
 
+static void second_stop(Slot *s) {
+    Second *b = s->second;
+    if (!b)
+        return;
+    IDirectSoundBuffer_Stop(b->buf);
+    IDirectSoundBuffer_SetBufferData(b->buf, NULL, 0);
+    b->stopped = ++g_second_clock;
+    turned_let_go(b->sample);
+    b->sample = NULL;
+    s->second = NULL;
+    s->sides = 0;
+}
+
+/* A second voice made ready for the slot's sample, silent and not yet playing. */
+static int second_ready(Slot *s) {
+    Second *b = NULL;
+    Turned *t;
+    int i;
+    for (i = 0; i < SECONDS; ++i)
+        if (!g_seconds[i].sample && (!b || g_seconds[i].stopped < b->stopped))
+            b = &g_seconds[i];
+    if (s->none_at && GetTickCount() - s->none_at < 500)
+        return 0;
+    if (!b || (!b->buf && !(b->buf = make_buffer())) || !(t = turned_take(s->data, s->bytes))) {
+        s->none_at = GetTickCount() | 1;
+        ++g_second_starts[2];
+        return 0;
+    }
+    b->sample = t;
+    IDirectSoundBuffer_SetBufferData(b->buf, t->data, t->bytes);
+    if (s->looped && s->loop_bytes)
+        IDirectSoundBuffer_SetLoopRegion(b->buf, s->loop_start, s->loop_bytes);
+    IDirectSoundBuffer_SetFrequency(b->buf, s->freq);
+    b->left = b->right = 1;
+    set_bins(b->buf, &b->left, &b->right, DSBVOLUME_MIN, DSBVOLUME_MIN);
+    s->second = b;
+    s->sides = s->going = 0;
+    return 1;
+}
+
+/* The second voice set going where the first is. The library tells and takes a place in blocks of 64
+ * samples: the moment the first goes on to its next is watched for, and that one begun. At most
+ * about a millisecond at a time; 0: not this time. */
+static int second_join(Slot *s) {
+    DWORD at = 0, was = 0, tries;
+    LARGE_INTEGER t0, t, hz;
+    if (FAILED(IDirectSoundBuffer_GetCurrentPosition(s->buf, &was, NULL)))
+        return 0;
+    QueryPerformanceFrequency(&hz);
+    QueryPerformanceCounter(&t0);
+    for (tries = 0; tries < 20000; ++tries) {
+        if (FAILED(IDirectSoundBuffer_GetCurrentPosition(s->buf, &at, NULL)))
+            return 0;
+        if (at != was)
+            break;
+        QueryPerformanceCounter(&t);
+        if ((t.QuadPart - t0.QuadPart) * 800 > hz.QuadPart)
+            return 0;
+    }
+    if (at == was || at >= s->bytes)
+        return 0;
+    IDirectSoundBuffer_SetCurrentPosition(s->second->buf, at);
+    IDirectSoundBuffer_Play(s->second->buf, 0, 0, s->looped ? DSBPLAY_LOOPING : 0);
+    return 1;
+}
+
+/* A side quieter than this share of the other is not worth a voice: which way up it is, is not
+ * heard. */
+#define SIDE_HEARD 0.08f
+
+/* The sides given to the two voices. Only whether the sides agree is heard, not which of them is
+ * upside down: when that changes, it is the quieter one that goes to the other voice. */
+static void set_sides(Slot *s, float left, float right, int starting) {
+    const float l = left < 0.0f ? -left : left, r = right < 0.0f ? -right : right;
+    const int apart = (left < 0.0f) != (right < 0.0f);
+    const float quiet = l < r ? l : r, loud = l < r ? r : l;
+    if (loud > 0.0f && apart != (s->sides == 1 || s->sides == 2)) {
+        /* Ready and not yet going (second_join found no moment for it): not to be used so. */
+        if (apart && (s->second ? !s->going : quiet > SIDE_HEARD * loud && quiet > 0.0005f && second_ready(s))) {
+            s->going = starting || second_join(s);
+            if (s->going)
+                ++g_second_starts[starting ? 0 : 1];
+        }
+        if (s->second && s->going)
+            s->sides ^= l < r ? 1 : 2;
+        else if (s->second && !apart)
+            second_stop(s);
+    }
+    if (s->second && !starting && ((s->going ? !s->sides : !apart) || loud < 0.0002f)) /* out of hearing: given back */
+        second_stop(s);
+    set_bins(s->buf, &s->left, &s->right, to_db(s->sides & 1 ? 0.0f : l), to_db(s->sides & 2 ? 0.0f : r));
+    if (s->second)
+        set_bins(s->second->buf, &s->second->left, &s->second->right, to_db(s->sides & 1 ? l : 0.0f),
+                 to_db(s->sides & 2 ? r : 0.0f));
+}
+
 void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t loop_start_bytes, uint32_t loop_bytes,
                            int looped, float speed, float left, float right) {
     Slot *s = slot_at(slot);
     if (!s || !data || !bytes)
         return;
+    second_stop(s);
     if (s->playing)
         IDirectSoundBuffer_Stop(s->buf);
     if (s->other) {
@@ -392,17 +602,27 @@ void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t 
         s->buf = s->other;
         s->other = was;
     }
+    s->data = data;
+    s->none_at = 0;
+    s->bytes = bytes;
+    s->loop_start = loop_start_bytes;
+    s->loop_bytes = loop_bytes;
+    s->looped = looped;
     IDirectSoundBuffer_SetBufferData(s->buf, (LPVOID)data, bytes);
     if (looped && loop_bytes)
         IDirectSoundBuffer_SetLoopRegion(s->buf, loop_start_bytes, loop_bytes);
     s->freq = to_freq(speed);
     IDirectSoundBuffer_SetFrequency(s->buf, s->freq);
     s->left = s->right = 1; /* forces the volumes out */
-    set_bins(s, to_db(left), to_db(right));
+    set_sides(s, left, right, 1);
     IDirectSoundBuffer_SetCurrentPosition(s->buf, 0);
+    if (s->second)
+        IDirectSoundBuffer_SetCurrentPosition(s->second->buf, 0);
     IDirectSoundBuffer_Play(s->buf, 0, 0, looped ? DSBPLAY_LOOPING : 0);
+    if (s->second)
+        IDirectSoundBuffer_Play(s->second->buf, 0, 0, looped ? DSBPLAY_LOOPING : 0);
     s->playing = 1;
-    note(slot, looped ? 2 : 1, bytes, speed, left > right ? left : right);
+    note(slot, looped ? 2 : 1, bytes, speed, fabsf(left) > fabsf(right) ? fabsf(left) : fabsf(right));
 }
 
 void openrac_xbox_sfx_set(int slot, float speed, float left, float right) {
@@ -418,9 +638,11 @@ void openrac_xbox_sfx_set(int slot, float speed, float left, float right) {
     f = to_freq(speed);
     if (f != s->freq) {
         IDirectSoundBuffer_SetFrequency(s->buf, f);
+        if (s->second)
+            IDirectSoundBuffer_SetFrequency(s->second->buf, f);
         s->freq = f;
     }
-    set_bins(s, to_db(left), to_db(right));
+    set_sides(s, left, right, 0);
 }
 
 void openrac_xbox_sfx_stop(int slot) {
@@ -428,6 +650,7 @@ void openrac_xbox_sfx_stop(int slot) {
     if (slot < 0 || slot >= SLOTS || !g_slots[slot].buf || !g_slots[slot].playing)
         return;
     s = &g_slots[slot];
+    second_stop(s);
     IDirectSoundBuffer_Stop(s->buf);
     /* Let go of the sample, which its bank may free. */
     IDirectSoundBuffer_SetBufferData(s->buf, NULL, 0);
@@ -453,8 +676,11 @@ void openrac_xbox_sfx_hold(int held) {
         return;
     g_held = held;
     for (i = 0; i < SLOTS; ++i)
-        if (g_slots[i].buf && g_slots[i].playing)
+        if (g_slots[i].buf && g_slots[i].playing) {
             IDirectSoundBuffer_Pause(g_slots[i].buf, held ? DSBPAUSE_PAUSE : DSBPAUSE_RESUME);
+            if (g_slots[i].second)
+                IDirectSoundBuffer_Pause(g_slots[i].second->buf, held ? DSBPAUSE_PAUSE : DSBPAUSE_RESUME);
+        }
 }
 
 void openrac_xbox_sfx_commit(void) {

@@ -762,14 +762,15 @@ struct Translator::Impl {
         }
     }
 
-    // apply_pixels for 8 and 32-bit pixels from a row's start, the menus' fonts and pictures: a row
-    // at a time, the part in each of the chip's pages through that page's table alone.
+    // apply_pixels for whole 4, 8, 16 and 32-bit pixels from a row's start, the menus' fonts and
+    // pictures and the levels' moving textures: a row at a time, the part in each of the chip's pages
+    // through that page's table alone.
     void apply_rows(const std::uint8_t* data, std::size_t bytes, int bits) {
-        const std::size_t step = static_cast<std::size_t>(bits / 8);
+        const std::size_t step = static_cast<std::size_t>(bits / 8);  // 0: two pixels to a byte
         const Memory::PageTable& t = Memory::page_table(trx.dpsm);
-        const std::uint32_t per_row = bits == 8 ? std::max<std::uint32_t>(trx.dbw / 2, 1) : trx.dbw;
+        const std::uint32_t per_row = bits <= 8 ? std::max<std::uint32_t>(trx.dbw / 2, 1) : trx.dbw;
         const int xmask = t.pw - 1;
-        std::size_t left = bytes / step;
+        std::size_t left = step != 0 ? bytes / step : bytes * 2;
         std::uint32_t seen = ~0u;
         while (left != 0 && trx.y < trx.y0 + trx.h) {
             const std::uint32_t* row = &t.off[static_cast<std::size_t>(trx.y & (t.ph - 1)) << t.pw_shift];
@@ -778,6 +779,28 @@ struct Translator::Impl {
             for (int x = trx.x0; x < end;) {
                 const int stop = std::min(end, (x | xmask) + 1);
                 const std::uint32_t base = (trx.dbp + (page_row + (static_cast<std::uint32_t>(x) >> t.pw_shift)) * 32) * 256;
+                if (bits == 4) {
+                    for (; x < stop; x += 2, ++data) {
+                        for (int k = 0; k < 2; ++k) {
+                            const std::uint32_t nib = row[(x + k) & xmask];
+                            const std::uint32_t at = (base + (nib >> 1)) & (kMemBytes - 1);
+                            const std::uint32_t pg = at / kGenBytes;
+                            const int up = static_cast<int>(nib & 1) * 4;
+                            const std::uint8_t now = static_cast<std::uint8_t>(
+                                (mem.bytes[at] & (0xF0 >> up)) | (((*data >> (k * 4)) & 0xF) << up)
+                            );
+                            if (pg != seen) {
+                                see_page(at * 2);
+                                seen = pg;
+                            }
+                            if (mem.bytes[at] != now) {
+                                mem.bytes[at] = now;
+                                mem.page_gen[pg] = mem.gen;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 for (; x < stop; ++x, data += step) {
                     const std::uint32_t at = (base + (row[x & xmask] >> 1)) & (kMemBytes - 1);
                     const std::uint32_t pg = at / kGenBytes;
@@ -788,6 +811,14 @@ struct Translator::Impl {
                     if (bits == 8) {
                         if (mem.bytes[at] != *data) {
                             mem.bytes[at] = *data;
+                            mem.page_gen[pg] = mem.gen;
+                        }
+                    } else if (bits == 16) {
+                        std::uint16_t was, now;
+                        std::memcpy(&was, &mem.bytes[at], 2);
+                        std::memcpy(&now, data, 2);
+                        if (was != now) {
+                            std::memcpy(&mem.bytes[at], &now, 2);
                             mem.page_gen[pg] = mem.gen;
                         }
                     } else {
@@ -821,7 +852,8 @@ struct Translator::Impl {
         ++mem.gen;
         const int bits = pixel_bits(trx.dpsm);
         if (trx.carry.empty() && trx.x == trx.x0 && layout_of(trx.dpsm) == trx.dpsm
-            && ((bits == 8 && trx.dbw >= 2) || (bits == 32 && bytes % 4 == 0))) {
+            && (bits == 8 || (bits == 4 && trx.x0 % 2 == 0 && trx.w % 2 == 0) || (bits == 16 && bytes % 2 == 0)
+                || (bits == 32 && bytes % 4 == 0))) {
             apply_rows(data, bytes, bits);
             return;
         }
@@ -1084,8 +1116,8 @@ struct Translator::Impl {
                 const std::uint32_t a = std::min<std::uint32_t>((colour >> 24) * 2, 255);
                 const std::uint32_t out_texel = (colour & 0xFFFFFF) | (a << 24);
                 texels[static_cast<std::size_t>(y) * w + x] = out_texel;
-                hash = (hash ^ out_texel) * 1099511628211ull;
         });
+        hash = hash_bytes(reinterpret_cast<const std::uint8_t*>(texels.data()), texels.size() * 4, hash);
         // The game's PlayStation buttons and memory card icon become the Xbox's.
         if (indexed) {
             put_icons(texels, w, h);

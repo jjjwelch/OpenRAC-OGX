@@ -25,6 +25,9 @@ ROOT = Path(__file__).resolve().parents[3]
 PORT = ROOT / "port"
 GEN = ROOT / "build/hostgen/rac1-pal"
 GENERATED = PORT / "build/headless/generated"
+# How often each block of the code runs, measured in play (tools/block_counts.py): the compiler lays
+# the code out for it, what runs often together and fast, the rest small.
+COUNTS = PORT / "xbox/rac1-pal.profdata"
 OUT = ROOT / "build/xbox/rac1-pal"
 # The picture for the XBE's icon, if you have put one there (make_title_image.py); not in git.
 ICON = ROOT / "build/xbox/icon/title.png"
@@ -74,6 +77,11 @@ CXX = ["-std=c++23", "-nostdinc++", "-fexceptions", "-frtti", "-I", str(SDK / "i
 # No C++ exception passes through the C (common/c_boundary.h stops them where C calls C++): its unwind
 # tables were a megabyte.
 C = ["-std=gnu11", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables"]
+# A build that counts (--count), and one that uses the counts. Static functions go by their file's
+# name alone, so that a profile fits a tree anywhere.
+COUNT_NAMES = ["-mllvm", "-static-func-full-module-prefix=false"]
+COUNT = ["-fprofile-generate", "-mllvm", "-disable-vp=true", "-mllvm", "-enable-name-compression=false",
+         *COUNT_NAMES, "-DOPENRAC_COUNT_BLOCKS=1"]
 # Per-file extras: the port's main() becomes openrac_main, called by the Xbox entry point.
 EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Replaced by xbox/game/picture_blend.c, which calls it for what it leaves.
@@ -89,6 +97,7 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "xbox/platform/storage.c": ["-D_WIN32=1"],
          "xbox/platform/gs_d3d.c": ["-D_WIN32=1"],
          "xbox/platform/d3d_wait.c": ["-D_WIN32=1"],
+         "xbox/platform/pace.c": ["-D_WIN32=1"],
          "xbox/platform/world_d3d.c": ["-D_WIN32=1"],
          "xbox/platform/xmv_movie.c": ["-D_WIN32=1"],
          "xbox/platform/audio_xbox.c": ["-D_WIN32=1"],
@@ -167,7 +176,19 @@ def main():
     ap.add_argument("--jobs", type=int, default=os.cpu_count() or 2)
     ap.add_argument("--compile-only", action="store_true")
     ap.add_argument("--clean", action="store_true")
+    ap.add_argument("--count", action="store_true", help="a build that counts how often each block runs")
+    ap.add_argument("--no-counts", action="store_true", help="leave the measured counts out")
     args = ap.parse_args()
+    global OUT, SAVE_IMAGES
+    if args.count:
+        OUT = OUT.with_name("rac1-pal-count")
+        SAVE_IMAGES = OUT / "save_images.c"
+        COMMON.extend(COUNT)
+    elif COUNTS.exists() and not args.no_counts:
+        # The digest in a name of its own: new counts rebuild everything.
+        # What never ran in the measured play is made small.
+        COMMON.extend([f"-fprofile-use={COUNTS}", *COUNT_NAMES, "-mllvm", "-pgo-cold-func-opt=optsize",
+                       f"-DOPENRAC_COUNTS_{hashlib.sha1(COUNTS.read_bytes()).hexdigest()[:12]}=1"])
 
     if args.clean and (OUT / "objs").exists():
         for p in (OUT / "objs").iterdir():
@@ -215,7 +236,7 @@ def main():
             "-Wl,--stack,0x100000", "-Wl,--gc-sections",
             # exit on the Xbox spins forever (RXDK's _exit): OpenRAC's calls go to the platform's
             # __wrap_exit, which keeps the reason on screen (xbox/platform/xbox_main.cpp).
-            "-Wl,--wrap=exit", "-o", str(exe)]
+            "-Wl,--wrap=exit", f"-Wl,-Map={exe.with_suffix('.map')}", "-o", str(exe)]
     r = subprocess.run(link, capture_output=True, text=True)
     (OUT / "link.log").write_text(r.stdout + r.stderr)
     if r.returncode != 0:
