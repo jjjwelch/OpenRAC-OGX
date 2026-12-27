@@ -1280,6 +1280,15 @@ int openrac_xbox_gs_render(void *device) {
                                         * the demo movie) froze the Xbox (boot60, boot63); the
                                         * scene stays until a level replaces it */
     }
+    /* The video chip's soft filter over the picture, part of how the game is to look (look_states in
+     * world_d3d.c); off for the movies, which are made sharp. The library tells the chip only of a
+     * change. */
+    {
+        int movie = 0;
+        for (i = 0; i < g_now.nd && !movie; ++i)
+            movie = g_now.d[i].texture && g_now.d[i].texture == g_picture_id;
+        D3DDevice_SetSoftDisplayFilter(!movie);
+    }
     for (i = 0; i <= g_now.nd; ++i) {
         const openrac_gs_draw *d;
         /* The world, where the frame's draws put it (after its clear). */

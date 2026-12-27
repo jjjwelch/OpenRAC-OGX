@@ -20,7 +20,6 @@
 #include "openrac/xbox_console.h"
 
 void openrac_xbox_world_toggle(void); /* world_d3d.c */
-const char *openrac_xbox_world_look(int by);
 
 #define PORTS 4
 
@@ -86,33 +85,7 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
             openrac_xbox_world_toggle();
         pair_before = pair;
     }
-    /* Back and White together: the next way of smoothing the textures (world_d3d.c); Back and Black: the
-     * one before. Told on the screen; the game sees none of them. */
-    const int by = !(g->wButtons & XINPUT_GAMEPAD_BACK) ? 0 : PRESSED(XINPUT_GAMEPAD_WHITE) ? 1
-                   : PRESSED(XINPUT_GAMEPAD_BLACK) ? -1 : 0, look = by != 0;
-    {
-        static int look_before;
-        if (look && !look_before)
-            openrac_xbox_console_say(openrac_xbox_world_look(by));
-        look_before = look;
-    }
-    /* Back opens the map as it is let go, for a moment, unless it was held for one of those: the map
-     * opened each time before the other button came. */
-    {
-        static int down, spent, pulse;
-        if (g->wButtons & XINPUT_GAMEPAD_BACK) {
-            spent = look || (down && spent);
-            down = 1;
-        } else {
-            if (down && !spent)
-                pulse = 4;
-            down = spent = 0;
-        }
-        if (pulse > 0) {
-            --pulse;
-            held |= 1u << 0; /* Select */
-        }
-    }
+    if (g->wButtons & XINPUT_GAMEPAD_BACK) held |= 1u << 0;        /* Select */
     if (g->wButtons & XINPUT_GAMEPAD_LEFT_THUMB) held |= 1u << 1;  /* L3 */
     if (g->wButtons & XINPUT_GAMEPAD_RIGHT_THUMB) held |= 1u << 2; /* R3 */
     if (g->wButtons & XINPUT_GAMEPAD_START) held |= 1u << 3;       /* Start */
@@ -120,8 +93,8 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_RIGHT) held |= 1u << 5;
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_DOWN) held |= 1u << 6;
     if (g->wButtons & XINPUT_GAMEPAD_DPAD_LEFT) held |= 1u << 7;
-    if (!look && PRESSED(XINPUT_GAMEPAD_BLACK)) held |= 1u << 8;   /* L2 */
-    if (!look && PRESSED(XINPUT_GAMEPAD_WHITE)) held |= 1u << 9;   /* R2 */
+    if (PRESSED(XINPUT_GAMEPAD_BLACK)) held |= 1u << 8;   /* L2 */
+    if (PRESSED(XINPUT_GAMEPAD_WHITE)) held |= 1u << 9;   /* R2 */
     if (PRESSED(XINPUT_GAMEPAD_LEFT_TRIGGER)) held |= 1u << 10;    /* L1 */
     if (PRESSED(XINPUT_GAMEPAD_RIGHT_TRIGGER)) held |= 1u << 11;   /* R1 */
     if (PRESSED(XINPUT_GAMEPAD_Y)) held |= 1u << 12;               /* Triangle */

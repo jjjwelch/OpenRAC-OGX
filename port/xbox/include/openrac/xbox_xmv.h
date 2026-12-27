@@ -16,7 +16,8 @@ int openrac_xmv_skip_frame(XmvMovie *m);
 int openrac_xmv_has_sound(const XmvMovie *m);
 /* The loudest the console put out during it (0 to 1, from two seconds in), and whether the sound had to
  * be begun again; 0 if it has none. */
-int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again);
+/* `volume`: what it was played at, in dB. */
+int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again, float *volume);
 void openrac_xmv_close(XmvMovie *m);
 #ifdef __cplusplus
 }

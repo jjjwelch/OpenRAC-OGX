@@ -65,7 +65,7 @@ struct XmvMovie {
 
 /* The movies' own stream, made with the first one and kept: a stream made for each took the voice the
  * level's music had given back a moment before, which the chip may still be writing to (music_xbox.c,
- * g_let_go_at); Drek's first movie was silent from beginning to end (boot133). */
+ * g_let_go_at). */
 static LPDIRECTSOUNDSTREAM g_stream;
 static uint32_t g_stream_rate, g_stream_channels;
 
@@ -132,7 +132,11 @@ static void audio_open(XmvMovie *m) {
     m->stream = g_stream;
     /* As loud as on the PS2 (audio_xbox.c), where the sound effects' volume option acts on it. */
     {
-        const float gain = openrac_sound_movie_gain();
+        float gain;
+        /* On an empty x87 stack: a full one gave no number, and the lowest volume there is, for
+         * Drek's first movie (boot132 to boot135; runtime/guest.cpp, openrac_guest_function). */
+        __asm__ __volatile__("emms");
+        gain = openrac_sound_movie_gain();
         m->volume = gain > 0.00001f ? (LONG)(2000.0f * log10f(gain)) : DSBVOLUME_MIN;
         if (m->volume < DSBVOLUME_MIN)
             m->volume = DSBVOLUME_MIN;
@@ -238,7 +242,8 @@ static void audio_watch(XmvMovie *m) {
 }
 
 /* What came of the sound, for the log. */
-int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again) {
+int openrac_xmv_sound_report(const XmvMovie *m, float *loudest, int *again, float *volume) {
+    *volume = (float)m->volume / 100.0f;
     *loudest = m->loudest;
     *again = m->again;
     return m->stream != NULL;

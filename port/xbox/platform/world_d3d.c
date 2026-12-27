@@ -1022,68 +1022,18 @@ static uint8_t *textures_of_level(void) {
 
 static uint32_t g_level_ms;
 
-/* How the world's textures are smoothed, to choose between while playing (Back and White for the next,
- * Back and Black for the one before: pad_xbox.c). Far off, the nearest of a texture's smaller copies,
- * or two of them blended (between); `bias` above 0 takes smaller ones sooner. `picture`: the video
- * chip's own soft filter over the whole picture as well. (The chip's softer kernels for close up are
- * left out: Direct3D sets them with no smaller copies at all, and far off shimmers.) */
-typedef struct {
-    const char *name;
-    int between, picture;
-    float bias;
-} Look;
-static const Look g_looks[] = {
-    {"Textures 1 of 5: as before", 0, 0, -0.5f},
-    {"Textures 2 of 5: smooth", 1, 0, 0.0f},
-    {"Textures 3 of 5: soft", 1, 0, 0.6f},
-    {"Textures 4 of 5: softest", 1, 0, 1.25f},
-    {"Textures 5 of 5: soft, and a soft picture", 1, 1, 0.6f},
-};
-#define LOOKS ((LONG)(sizeof g_looks / sizeof g_looks[0]))
-volatile LONG openrac_xbox_look; /* asked for */
-static LONG g_look_on;           /* in the recorded buffers and the states */
-
-/* The filters and the bias, set with every state of the world's. */
+/* How the world's textures are smoothed: far off, two of a texture's smaller copies blended, and the
+ * smaller ones taken a little sooner. The one of five ways liked best in play (boot135), with the
+ * video chip's own soft filter over the whole picture (gs_d3d.c). Set with every state of the world's.
+ * (The chip's softer kernels for close up are left out: Direct3D sets them with no smaller copies at
+ * all, and far off shimmers.) */
 static void look_states(void) {
-    const Look *l = &g_looks[g_look_on];
+    static const float sooner = 0.6f;
     D3DDevice_SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
     D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-    D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, l->between ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-    D3DDevice_SetTextureStageState(0, D3DTSS_MIPMAPLODBIAS, *(const DWORD *)&l->bias);
+    D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_LINEAR);
+    D3DDevice_SetTextureStageState(0, D3DTSS_MIPMAPLODBIAS, *(const DWORD *)&sooner);
 }
-
-/* A recorded buffer's filters changed where they stand. Its words: a method's number and how many
- * words follow for it and the ones after it. The filter of the first texture is method 0x1B14: the
- * bias in bits 0-12 (in 256ths), and in bits 16-21 how it is far off (4 the nearest copy, 6 two
- * blended). Those two alone are changed, and only where Direct3D had put a 4 or a 6: the rest stays
- * as it made it. Bits 13-15, a kernel's number, are to be 1 even with no kernel: with 0 there the
- * chip refuses the word, and the console stops (boot134). */
-static uint32_t look_patch(const D3DPushBuffer *pb) {
-    const Look *l = &g_looks[g_look_on];
-    const uint32_t far_off = l->between ? 6u : 4u, bias = (uint32_t)(int32_t)(l->bias * 256.0f) & 0x1FFFu;
-    uint32_t *at, *end, changed = 0;
-    if (!pb || !pb->Data)
-        return 0;
-    at = (uint32_t *)((pb->Data & 0x0FFFFFFFu) | 0x80000000u);
-    end = at + pb->Size / 4;
-    while (at < end) {
-        const uint32_t head = *at, count = (head >> 18) & 0x7FF, method = head & 0x1FFC;
-        if (head & 0xA0000003u)
-            break; /* a jump or a call: not in these */
-        if (!(head & 0x40000000u) && method <= 0x1B14 && 0x1B14 < method + count * 4 && at + count < end) {
-            uint32_t *f = at + 1 + (0x1B14 - method) / 4;
-            const uint32_t v = *f, was = (v >> 16) & 0x3F;
-            if (was == 4 || was == 6) {
-                *f = (v & ~0x003F1FFFu) | far_off << 16 | bias;
-                ++changed;
-            }
-        }
-        at += 1 + count;
-    }
-    return changed;
-}
-
-static void look_apply(void);
 static void texture_smaller(D3DTexture *tex, const XlvTexture *t, const void *source, uint32_t *work, int levels) {
     int w = t->width, h = t->height, level, cut;
     const int count = w * h, dxt = t->format == 3 || t->format == 4;
@@ -3384,31 +3334,6 @@ static int pvs_visible(unsigned word) {
 }
 
 /* Black and White together: the recorded cells or the direct path (to compare). */
-/* The next way of smoothing the textures (`by` 1), or the one before (-1). On the game's thread. */
-const char *openrac_xbox_world_look(int by) {
-    const LONG next = (openrac_xbox_look + by + LOOKS) % LOOKS;
-    openrac_xbox_look = next;
-    openrac_xbox_log_info(g_looks[next].name);
-    return g_looks[next].name;
-}
-
-/* Puts the look asked for into the buffers recorded so far. Render thread, before the world. */
-static void look_apply(void) {
-    const LONG wanted = openrac_xbox_look;
-    uint32_t i, n = 0;
-    if (wanted == g_look_on || wanted < 0 || wanted >= LOOKS)
-        return;
-    D3DDevice_BlockUntilIdle();
-    g_look_on = wanted;
-    for (i = 0; g_w.inst_pb && i < g_w.h.instances.count; ++i)
-        n += look_patch(g_w.inst_pb[i]);
-    for (i = 0; g_w.cells && i < g_w.cell_count; ++i)
-        n += look_patch(g_w.cells[i].far_pb) + look_patch(g_w.cells[i].near_pb);
-    __asm__ __volatile__("sfence"); /* out of the processor before the chip reads them */
-    D3DDevice_SetSoftDisplayFilter(g_looks[wanted].picture);
-    log_line("world: textures' look %d, %d filters changed in the recorded buffers", (int)wanted + 1, (int)n, 0);
-}
-
 void openrac_xbox_world_toggle(void) {
     g_use_cells = !g_use_cells;
     openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
@@ -4802,9 +4727,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
     D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
     D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
-    /* As before (g_looks[0]): the nearest of its levels, as on the console, a little to the sharp side
-     * of the chip's choice (the picture has 640 pixels across for the console's 512). */
-    look_apply();
     look_states();
     D3DDevice_SetIndices(&g_w.index_header, 0);
     D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);

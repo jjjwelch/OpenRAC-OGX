@@ -1346,6 +1346,16 @@ int loaded_overlay() {
 extern "C" {
 
 openrac_host_fn openrac_guest_function(gaddr address) {
+#if defined(OPENRAC_XBOX)
+    // Asked before each call through a function pointer. The game casts many of those to a type of
+    // the caller's own (GFN; the hero's update takes a function that returns a float for one that
+    // returns nothing). A float comes back on the x87's stack, on 32-bit x86, for the caller to take
+    // off: such calls left theirs, one a frame, until the eight places were full and what was worked
+    // out there next was not a number (the volume of Drek's first movie, the sides of sounds). The
+    // stack is empty by the calling convention wherever a call is made, so it is emptied here.
+    __asm__ __volatile__("emms");
+#endif
+
     // The answers found here, by address and the overlay loaded: each look-up below is a few
     // hash tables (several percent of the Xbox's game thread, which calls through function
     // pointers all the time). Emptied when the functions change (forget_answers).

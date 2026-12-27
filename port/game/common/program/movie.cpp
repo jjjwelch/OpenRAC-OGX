@@ -501,10 +501,11 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         }
     }
     float loudest = 0.0f;
+    float volume = 0.0f;
     int again = 0;
-    if (openrac_xmv_sound_report(movie, &loudest, &again)) {
-        log::info("movie at sector {}: its sound came out at {:.1f} dBFS at most{}", lsn,
-                  loudest > 0.0f ? 20.0f * std::log10(loudest) : -144.0f,
+    if (openrac_xmv_sound_report(movie, &loudest, &again, &volume)) {
+        log::info("movie at sector {}: its sound came out at {:.1f} dBFS at most, played at {:.1f} dB{}", lsn,
+                  loudest > 0.0f ? 20.0f * std::log10(loudest) : -144.0f, volume,
                   again ? ", begun again after a silence" : "");
     }
     openrac_xmv_close(movie);
