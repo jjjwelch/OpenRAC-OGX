@@ -47,7 +47,9 @@ typedef struct {
 typedef struct {
     uint32_t first_vertex, vertices, first_index, indices;
     int16_t texture;
-    uint8_t alpha, pad;
+    uint8_t alpha;
+    uint8_t glass; /* not 0: the see-through triangles of the submesh this many before, whose vertices,
+                    * joints and weights they use (glass_places); the file has 0 */
 } XlvSubmesh;
 typedef struct {
     uint32_t mesh;
@@ -937,6 +939,192 @@ static void blend_see_through(void) {
     log_line("world: %d see-through surfaces blended", made, 0, 0);
 }
 
+/* ---- The mobys' glass ----
+ *
+ * A character's surfaces share one picture, lenses, visors and lamps with the rest, and the level
+ * files call it all solid (or cut out at a half): Big Al's glasses were green plastic. The console
+ * draws every moby blended, by its texels' alpha, and lets those under three quarters leave the depth
+ * as it is. So as a level loads, the triangles whose part of the picture is mostly half clear are
+ * taken out of their submesh into one of their own, drawn blended after all of the moby's others. */
+static uint8_t **g_glass_of; /* per texture: its width and height, two bytes each, and a byte a
+                              * texel (0 clear, 1 half, 2 solid); or NULL */
+
+/* The pictures of the meshes no instance uses: the mobys'. */
+static uint8_t *textures_of_mobys(void) {
+    uint8_t *placed = (uint8_t *)calloc(g_w.h.meshes.count + 1, 1), *of = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
+    uint32_t i, k;
+    if (placed && of && g_w.meshes && g_w.submeshes && g_w.instances) {
+        for (i = 0; i < g_w.h.instances.count; ++i)
+            if (g_w.instances[i].mesh < g_w.h.meshes.count)
+                placed[g_w.instances[i].mesh] = 1;
+        for (i = 0; i < g_w.h.meshes.count; ++i)
+            for (k = 0; !placed[i] && k < g_w.meshes[i].submeshes; ++k) {
+                const int t = g_w.submeshes[g_w.meshes[i].first_submesh + k].texture;
+                if (t >= 0 && (uint32_t)t < g_w.h.textures.count)
+                    of[t] = 1;
+            }
+    }
+    free(placed);
+    return of;
+}
+
+/* Which texels of a picture are half clear; NULL when none is. */
+static uint8_t *glass_texels(const XlvTexture *t, const uint8_t *data) {
+    const uint32_t w = t->width, h = t->height;
+    uint32_t i, k, half = 0;
+    uint8_t *out, *whole;
+    if ((t->format != 2 && t->format != 4 && t->format != 5) || !(whole = (uint8_t *)malloc(w * h + 4)))
+        return NULL;
+    whole[0] = (uint8_t)w;
+    whole[1] = (uint8_t)(w >> 8);
+    whole[2] = (uint8_t)h;
+    whole[3] = (uint8_t)(h >> 8);
+    out = whole + 4;
+    for (i = 0; i < (t->format == 4 ? w * h / 16 : w * h); ++i) {
+        uint32_t a[8], bits[2];
+        const uint8_t *b = data + (size_t)i * 16;
+        if (t->format != 4) {
+            const uint32_t v = t->format == 5 ? data[i * 4 + 3] : (data[i * 2 + 1] >> 4) * 17u;
+            out[i] = v <= 4 ? 0 : v < 230 ? 1 : 2;
+            half += out[i] == 1;
+            continue;
+        }
+        /* DXT5: two alphas, those between them, and 3 bits a texel. */
+        a[0] = b[0];
+        a[1] = b[1];
+        for (k = 2; k < 8; ++k)
+            a[k] = a[0] > a[1] ? ((8 - k) * a[0] + (k - 1) * a[1]) / 7
+                   : k < 6     ? ((6 - k) * a[0] + (k - 1) * a[1]) / 5
+                   : k == 6    ? 0
+                               : 255;
+        bits[0] = b[2] | b[3] << 8 | b[4] << 16;
+        bits[1] = b[5] | b[6] << 8 | b[7] << 16;
+        for (k = 0; k < 16; ++k) {
+            const uint32_t v = a[bits[k >> 3] >> 3 * (k & 7) & 7];
+            uint8_t *o = out + ((i / (w / 4)) * 4 + k / 4) * w + (i % (w / 4)) * 4 + k % 4;
+            *o = v <= 4 ? 0 : v < 230 ? 1 : 2;
+            half += *o == 1;
+        }
+    }
+    if (half)
+        return whole;
+    free(whole);
+    return NULL;
+}
+
+/* A place for the glass of each of the mobys' submeshes that may have some, after its mesh's others. */
+static void glass_places(void) {
+    uint8_t *of_moby = (uint8_t *)calloc(g_w.h.meshes.count + 1, 1);
+    XlvSubmesh *all = NULL;
+    uint32_t i, k, n = 0, at = 0;
+    if (!of_moby || !g_w.meshes || !g_w.submeshes || !g_w.moby_classes || !g_glass_of) {
+        free(of_moby);
+        return;
+    }
+    for (i = 0; i < g_w.h.moby_classes.count; ++i)
+        if (g_w.moby_classes[i].mesh < g_w.h.meshes.count)
+            of_moby[g_w.moby_classes[i].mesh] = 1;
+#define MAY_BE_GLASS(m, sub, k) \
+    (of_moby[m] && (sub)->alpha != 2 && (sub)->indices && (sub)->texture >= 0 && g_w.meshes[m].submeshes < 128 \
+     && (uint32_t)(sub)->texture < g_w.h.textures.count && g_glass_of[(sub)->texture])
+    for (i = 0; i < g_w.h.meshes.count; ++i) {
+        if (g_w.meshes[i].first_submesh != at)
+            goto done; /* not in order: as the file has them */
+        for (k = 0; k < g_w.meshes[i].submeshes; ++k, ++at)
+            n += MAY_BE_GLASS(i, &g_w.submeshes[at], k) != 0;
+    }
+    if (n == 0 || at != g_w.h.submeshes.count || !(all = (XlvSubmesh *)malloc((at + n + 1) * sizeof *all)))
+        goto done;
+    for (at = i = 0; i < g_w.h.meshes.count; ++i) {
+        const XlvSubmesh *from = &g_w.submeshes[g_w.meshes[i].first_submesh];
+        const uint32_t count = g_w.meshes[i].submeshes, first = at;
+        for (k = 0; k < count; ++k)
+            all[at++] = from[k];
+        for (k = 0; k < count; ++k)
+            if (MAY_BE_GLASS(i, &from[k], k)) {
+                all[at] = from[k];
+                all[at].indices = 0;
+                all[at].alpha = 2;
+                all[at].glass = (uint8_t)(at - (first + k));
+                ++at;
+            }
+        g_w.meshes[i].first_submesh = first;
+        g_w.meshes[i].submeshes = at - first;
+    }
+    free(g_w.submeshes);
+    g_w.submeshes = all;
+    g_w.h.submeshes.count = at;
+done:
+    free(of_moby);
+}
+
+/* The mostly half clear triangles into those places: more than half of the texels they show, looked at
+ * in 21 spots, and few solid ones (an edge's soft texels are not glass). */
+static void glass_split(void) {
+    uint32_t si, t, room = 0, parts = 0, triangles = 0;
+    uint16_t *put_by = NULL;
+    for (si = 0; si < g_w.h.submeshes.count; ++si) {
+        XlvSubmesh *glass = &g_w.submeshes[si], *sub = glass - glass->glass;
+        const uint8_t *vertices = g_w.sub_v[si], *texels;
+        uint16_t *idx = g_w.indices + sub->first_index;
+        uint32_t kept = 0, n = 0;
+        int w, h, flags;
+        if (!glass->glass || !(texels = g_glass_of[sub->texture]) || !vertices)
+            continue;
+        if (sub->indices > room) {
+            uint16_t *grown = (uint16_t *)realloc(put_by, sub->indices * sizeof *put_by);
+            if (!grown)
+                continue;
+            put_by = grown;
+            room = sub->indices;
+        }
+        w = texels[0] | texels[1] << 8;
+        h = texels[2] | texels[3] << 8;
+        flags = g_w.tex_flags[sub->texture];
+        texels += 4;
+        for (t = 0; t + 2 < sub->indices; t += 3) {
+            float uv[3][2];
+            int i, j, seen[3] = {0, 0, 0};
+            for (i = 0; i < 3; ++i)
+                memcpy(uv[i], vertices + (size_t)idx[t + i] * 24 + 16, 8);
+            for (i = 0; i < 6; ++i)
+                for (j = 0; j + i < 6; ++j) {
+                    const float b = ((float)i + 1.0f / 3.0f) / 6.0f, c = ((float)j + 1.0f / 3.0f) / 6.0f, a = 1.0f - b - c;
+                    int x = (int)floorf((uv[0][0] * a + uv[1][0] * b + uv[2][0] * c) * (float)w),
+                        y = (int)floorf((uv[0][1] * a + uv[1][1] * b + uv[2][1] * c) * (float)h);
+                    x = (flags & 1) ? (x < 0 ? 0 : x >= w ? w - 1 : x) : ((x % w) + w) % w;
+                    y = (flags & 2) ? (y < 0 ? 0 : y >= h ? h - 1 : y) : ((y % h) + h) % h;
+                    ++seen[texels[y * w + x]];
+                }
+            if (seen[1] > 10 && seen[2] < 7) {
+                memcpy(put_by + n, idx + t, 6);
+                n += 3;
+            } else {
+                memmove(idx + kept, idx + t, 6);
+                kept += 3;
+            }
+        }
+        if (!n)
+            continue;
+        memcpy(idx + kept, put_by, n * sizeof *idx);
+        sub->indices = kept;
+        glass->first_index = sub->first_index + kept;
+        glass->indices = n;
+        ++parts;
+        triangles += n / 3;
+    }
+    free(put_by);
+    log_line("world: %d parts of the mobys see-through, %d triangles", (int)parts, (int)triangles, 0);
+}
+
+static void glass_done(void) {
+    uint32_t i;
+    for (i = 0; g_glass_of && i < g_w.h.textures.count; ++i)
+        free(g_glass_of[i]);
+    free(g_glass_of);
+    g_glass_of = NULL;
+}
+
 /* Whether an instance has a blended surface: drawn after the rest (build_cells). */
 static int instance_blends(const XlvInstance *in) {
     const XlvMesh *mesh = &g_w.meshes[in->mesh];
@@ -1173,7 +1361,9 @@ static void sky_build(void) {
 
 /* The next items of the file from `offset`, in the order they come, given places in new blocks and
  * read. `bytes` of item k: size_of(k), 0 for one with none (its place NULL). */
-static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].vertices * 24; }
+/* A submesh's own vertices: a glass one has another's. */
+static uint32_t submesh_vertices(uint32_t k) { return g_w.submeshes[k].glass ? 0 : g_w.submeshes[k].vertices; }
+static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].glass ? 0 : g_w.submeshes[k].vertices * 24; }
 static uint32_t colours_of(uint32_t k) {
     const XlvInstance *in = &g_w.instances[k];
     uint32_t s, n = 0;
@@ -1240,14 +1430,20 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
 static int chunks_load(HANDLE f) {
     /* Room for each block's end left empty by an item that did not fit. */
     const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4) / (16u * 1024u) + 64;
+    uint32_t k;
     g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
     g_w.inst_c = (uint8_t **)calloc(g_w.h.instances.count + 1, sizeof *g_w.inst_c);
     g_w.chunks = (void **)calloc(cap, sizeof *g_w.chunks);
     g_w.chunk_size = (uint32_t *)calloc(cap, sizeof *g_w.chunk_size);
     if (!g_w.sub_v || !g_w.inst_c || !g_w.chunks || !g_w.chunk_size)
         return 0;
-    return chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
-           && chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at);
+    if (!chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
+        || !chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at))
+        return 0;
+    for (k = 0; k < g_w.h.submeshes.count; ++k)
+        if (g_w.submeshes[k].glass)
+            g_w.sub_v[k] = g_w.sub_v[k - g_w.submeshes[k].glass];
+    return 1;
 }
 
 /* Room for the positions the clipping looks through, a place in it per submesh: all but the skinned
@@ -1265,13 +1461,15 @@ static void cpos_make(void) {
             g_w.sub_cpos[g_w.meshes[k->mesh].first_submesh + s] = (float *)1; /* none */
     }
     for (i = 0; i < g_w.h.submeshes.count; ++i)
-        if (!g_w.sub_cpos[i])
+        if (!g_w.sub_cpos[i] && !g_w.submeshes[i].glass)
             n += g_w.submeshes[i].vertices;
     g_w.cpos = (float *)malloc((size_t)n * 12 + 12);
     n = 0;
     for (i = 0; i < g_w.h.submeshes.count; ++i) {
         if (g_w.sub_cpos[i] || !g_w.cpos) {
             g_w.sub_cpos[i] = NULL;
+        } else if (g_w.submeshes[i].glass) {
+            g_w.sub_cpos[i] = g_w.sub_cpos[i - g_w.submeshes[i].glass];
         } else {
             g_w.sub_cpos[i] = g_w.cpos + (size_t)n * 3;
             n += g_w.submeshes[i].vertices;
@@ -1338,7 +1536,9 @@ static int load(int number) {
         g_w.tex_flags = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
         texels = (uint16_t *)malloc(512 * 512 * 2);
         uint32_t *work = (uint32_t *)malloc(512 * 512 * 4); /* NULL: the whole sizes alone */
-        uint8_t *of_level = textures_of_level();
+        uint8_t *of_level = textures_of_level(), *of_mobys = textures_of_mobys();
+        glass_done();
+        g_glass_of = (uint8_t **)calloc(g_w.h.textures.count + 1, sizeof *g_glass_of);
         g_w.palettes = (D3DPalette **)calloc(g_w.h.textures.count + 1, sizeof(D3DPalette *));
         g_level_ms = GetTickCount();
         for (i = 0; table && texels && i < g_w.h.textures.count; ++i) {
@@ -1437,6 +1637,8 @@ static int load(int number) {
             g_w.tex_flags[i] = t->flags & 3;
             if (t->format == 4 && dxt5_see_through((const uint8_t *)texels, t->bytes))
                 g_w.tex_flags[i] |= TEX_SEE_THROUGH;
+            if (g_glass_of && of_mobys && of_mobys[i])
+                g_glass_of[i] = glass_texels(t, (const uint8_t *)texels);
         }
         {
             char line[200];
@@ -1450,6 +1652,7 @@ static int load(int number) {
         g_level_ms = GetTickCount() - g_level_ms;
         free(work);
         free(of_level);
+        free(of_mobys);
         free(decoded);
         free(table);
         free(texels);
@@ -1475,6 +1678,7 @@ static int load(int number) {
         g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                       g_w.h.moby_classes.count * sizeof(XlvMobyClass));
     }
+    glass_places();
     cpos_make();
     g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
     /* The vertices are read where they stay, cached for now: the copy of their positions the
@@ -1491,6 +1695,7 @@ static int load(int number) {
         openrac_xbox_log_info(why);
         CloseHandle(f);
         log_line("world: level %d did not fit or could not be read, %d KB free now", number, (int)(free_memory() / 1024), 0);
+        glass_done();
         unload();
         return 0;
     }
@@ -1502,6 +1707,8 @@ static int load(int number) {
         log_line("world: vertices and colours in %d pieces, %d of them of 256 KB; %d KB free", (int)g_w.chunk_count,
                  (int)whole, (int)(free_memory() / 1024));
     }
+    glass_split();
+    glass_done();
     quantise();
     /* The skinned classes: their joints and weights, and their meshes' vertices kept where the
      * processor reads them fast, to pose each frame. */
@@ -1544,7 +1751,7 @@ static int load(int number) {
         mesh = &g_w.meshes[k->mesh];
         first = g_w.submeshes[mesh->first_submesh].first_vertex;
         for (s2 = 0; s2 < mesh->submeshes; ++s2)
-            count += g_w.submeshes[mesh->first_submesh + s2].vertices;
+            count += submesh_vertices(mesh->first_submesh + s2);
         if (k->first_skin + count > g_w.h.skins.count)
             continue;
         /* From version 6 on only the chip poses (draw_posed): a mark that the class has a skin, no
@@ -1609,7 +1816,7 @@ static int load(int number) {
                 mesh = &g_w.meshes[k->mesh];
                 first = g_w.submeshes[mesh->first_submesh].first_vertex;
                 for (s2 = 0; s2 < mesh->submeshes; ++s2)
-                    count += g_w.submeshes[mesh->first_submesh + s2].vertices;
+                    count += submesh_vertices(mesh->first_submesh + s2);
                 if (k->first_skin + count > g_w.h.skins.count)
                     continue;
                 for (s2 = 0; s2 < mesh->submeshes; ++s2) {
@@ -1617,6 +1824,13 @@ static int load(int number) {
                     const XlvSubmesh *sub = &g_w.submeshes[si];
                     uint8_t place[256];
                     uint32_t n = 0;
+                    if (sub->glass) {
+                        const uint32_t whole = si - sub->glass;
+                        g_w.sub_joint_first[si] = g_w.sub_joint_first[whole];
+                        g_w.sub_joint_count[si] = g_w.sub_joint_count[whole];
+                        g_w.skin_streams[si] = g_w.skin_streams[whole];
+                        continue;
+                    }
                     memset(place, 0xFF, sizeof place);
                     g_w.sub_joint_first[si] = si * SKIN_JOINTS;
                     for (e2 = 0; e2 < sub->vertices && fits; ++e2) {
@@ -1969,6 +2183,8 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
 }
 
 static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVertexBuffer *colours, int sky) {
+    if (sub->indices == 0) /* all of it glass, or none */
+        return;
     D3DDevice_SetStreamSource(0, stream, 24);
     if (colours)
         D3DDevice_SetStreamSource(1, colours, 4);
@@ -2197,7 +2413,7 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
     uint32_t count = 0, s, bytes, base;
     uint64_t t0 = cycles_now(), t1;
     for (s = 0; s < mesh->submeshes; ++s)
-        count += g_w.submeshes[mesh->first_submesh + s].vertices;
+        count += submesh_vertices(mesh->first_submesh + s);
     if (g_shader_skin && g_w.skin_streams && g_w.class_joints && g_w.class_joints[k] && g_skin_on) {
         /* On the chip: each submesh's joints as constants, the camera's rows times the moby's in c90-c93. */
         static float rows[SKIN_JOINTS * 12];
@@ -3961,7 +4177,7 @@ static const NearClass *near_class(uint32_t k, uint32_t count) {
     n->count = count;
     n->used = ++g_near_clock;
     for (s = 0; s < mesh->submeshes; ++s) {
-        const uint32_t si = mesh->first_submesh + s, vertices = g_w.submeshes[si].vertices;
+        const uint32_t si = mesh->first_submesh + s, vertices = submesh_vertices(si);
         const uint8_t *v = g_w.sub_v[si];
         const uint8_t *skin = (const uint8_t *)((g_w.skin_streams[si].Data & 0x0FFFFFFFu) | 0x80000000u);
         for (i = 0; i < vertices; ++i)
