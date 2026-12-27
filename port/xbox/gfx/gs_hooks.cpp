@@ -25,6 +25,7 @@
 #include "openrac/guest.h"
 #include "xbox/gfx/gs_view.h"
 #include "xbox/gfx/world.h"
+#include "xbox/gfx/shadows.h"
 #include "game/rac1/game_state.h"
 #include "game/rac1/shrub_proc.h"
 
@@ -1072,6 +1073,7 @@ extern "C" void openrac_gsview_frame(
     g_world.valid = 0;
     g_world.moby_count = 0;
     g_world.joint_count = 0;
+    g_world.shadow_count = g_world.capsule_count = 0;
     g_world.shrub_count = 0;
     g_world.shrub_static = nullptr;
     g_world.shrub_static_count = 0;
@@ -1149,6 +1151,9 @@ extern "C" void openrac_gsview_frame(
             }
         }
         pose_mobys(ram, ram_size, mobys, cam, flight);
+        if (!flight) {
+            read_shadows(ram, ram_size, OPENRAC_DATA(0x001CAE00u), mobys, cam, g_world);
+        }
         // The shrubs the game hides: a class it leaves out, a shrub whose draw distance it
         // zeroes (ShrubProc's two switches). The level file draws every shrub it has otherwise;
         // the renderer culls by the view itself. boot84 replayed all of ShrubProc here: 3 ms of

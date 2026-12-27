@@ -102,6 +102,20 @@ typedef struct openrac_gs_quad {
     openrac_gs_draw state;
 } openrac_gs_quad;
 
+/* A character's shadow: capsules on its joints, cast along `direction` onto the ground between the
+ * heights `low` and `high` (docs/engine/systems/SHADOWS.md). An end of a capsule: its place and its
+ * radius; its segments as the game has them. */
+#define OPENRAC_GS_SHADOWS 12
+#define OPENRAC_GS_CAPSULES 128
+typedef struct openrac_gs_shadow {
+    float direction[3], low, high;
+    uint32_t first, count;
+} openrac_gs_shadow;
+typedef struct openrac_gs_capsule {
+    float a[4], b[4];
+    int32_t segments[2];
+} openrac_gs_capsule;
+
 #define OPENRAC_GS_STRIPS 256
 typedef struct openrac_gs_strip_vertex {
     float x, y, z;
@@ -150,6 +164,9 @@ typedef struct openrac_gs_world {
     uint32_t strip_count, strip_vertex_count;
     openrac_gs_draw strips[OPENRAC_GS_STRIPS];
     const openrac_gs_strip_vertex *strip_vertices;
+    uint32_t shadow_count, capsule_count;
+    openrac_gs_shadow shadows[OPENRAC_GS_SHADOWS];
+    openrac_gs_capsule capsules[OPENRAC_GS_CAPSULES];
     uint32_t fog_colour;
     float fog_near, fog_far, fog_near_f, fog_far_f;
 } openrac_gs_world;
@@ -157,6 +174,8 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
+/* One shadow's volumes, closed: triangles, 3 floats a corner; how many corners (gfx/shadows.cpp). */
+uint32_t openrac_xbox_shadow_volume(const openrac_gs_world *w, const openrac_gs_shadow *s, const float **corners);
 /* The render thread: the menus' own mobys, a run of them at a time (world_d3d.c). */
 int openrac_xbox_own_begin(int level, const void *place); /* a D3DRECT: drawn nowhere else */
 void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,

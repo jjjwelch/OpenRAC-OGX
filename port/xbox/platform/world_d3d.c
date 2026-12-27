@@ -24,6 +24,7 @@
 #include <string.h>
 
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_textures.h"
 
 #pragma pack(push, 1)
 typedef struct {
@@ -984,6 +985,45 @@ static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out
         }
 }
 
+/* A texture's smaller levels (texture_levels.c), from its whole size as the file has it; `work` is
+ * room for its pixels. */
+static uint32_t g_level_ms;
+volatile float openrac_xbox_lod_bias = -0.5f;
+static void texture_smaller(D3DTexture *tex, const XlvTexture *t, const void *source, uint32_t *work, int levels) {
+    int w = t->width, h = t->height, level, cut;
+    const int count = w * h, dxt = t->format == 3 || t->format == 4;
+    int i;
+    if (dxt) {
+        openrac_texture_unpack(source, t->format == 4, w, h, work);
+    } else if (t->format == 5) {
+        memcpy(work, source, (size_t)count * 4);
+    } else {
+        for (i = 0; i < count; ++i) {
+            const uint32_t c = ((const uint16_t *)source)[i];
+            work[i] = 0xFF000000u | (c >> 11) * 255 / 31 << 16 | ((c >> 5) & 63) * 255 / 63 << 8 | (c & 31) * 255 / 31;
+        }
+    }
+    cut = (t->format == 4 || t->format == 5) && openrac_texture_cut_out(work, count);
+    for (level = 1; level < levels; ++level) {
+        D3DLOCKED_RECT lr;
+        openrac_texture_halve(work, w, h, cut);
+        w >>= 1;
+        h >>= 1;
+        D3DTexture_LockRect(tex, level, &lr, NULL, 0);
+        if (dxt) {
+            openrac_texture_pack(work, t->format == 4, w, h, lr.pBits);
+        } else if (t->format == 5) {
+            XGSwizzleRect(work, 0, NULL, lr.pBits, w, h, NULL, 4);
+        } else {
+            uint16_t *small = (uint16_t *)(work + w * h); /* the pixels past the level, free by now */
+            for (i = 0; i < w * h; ++i)
+                small[i] = (uint16_t)((work[i] >> 19 & 31) << 11 | (work[i] >> 10 & 63) << 5 | (work[i] >> 3 & 31));
+            XGSwizzleRect(small, 0, NULL, lr.pBits, w, h, NULL, 2);
+        }
+        D3DTexture_UnlockRect(tex, level);
+    }
+}
+
 /* The sky's instances cut finer (sky_tessellate), from the vertices in cached memory. An instance
  * that does not fit keeps the old way (drawn whole, its dropped triangles clipped). */
 static void sky_build(void) {
@@ -1249,6 +1289,8 @@ static int load(int number) {
         g_w.textures = (D3DTexture **)calloc(g_w.h.textures.count + 1, sizeof(D3DTexture *));
         g_w.tex_flags = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
         texels = (uint16_t *)malloc(512 * 512 * 2);
+        uint32_t *work = (uint32_t *)malloc(512 * 512 * 4); /* NULL: the whole sizes alone */
+        g_level_ms = GetTickCount();
         for (i = 0; table && texels && i < g_w.h.textures.count; ++i) {
             const XlvTexture *t = &table[i];
             D3DTexture *tex = NULL;
@@ -1258,6 +1300,7 @@ static int load(int number) {
             const uint32_t want = dxt ? (uint32_t)t->width * t->height / (t->format == 3 ? 2 : 1)
                                       : (uint32_t)t->width * t->height * (t->format == 5 ? 4 : 2);
             const uint16_t *source = texels;
+            int levels = work && t->format != 2 ? openrac_texture_levels(t->width, t->height) : 1;
             D3DFORMAT format = t->format == 1 ? D3DFMT_R5G6B5 : t->format == 5 ? D3DFMT_A8R8G8B8 : D3DFMT_A4R4G4B4;
             if (t->width > 512 || t->height > 512 || t->bytes != want || t->bytes > 512 * 512 * 2) {
                 ++bad_size;
@@ -1268,7 +1311,7 @@ static int load(int number) {
                 continue;
             }
             if (dxt && !no_dxt) {
-                hr = D3DDevice_CreateTexture(t->width, t->height, 1, 0, t->format == 3 ? D3DFMT_DXT1 : D3DFMT_DXT5, 0, &tex);
+                hr = D3DDevice_CreateTexture(t->width, t->height, levels, 0, t->format == 3 ? D3DFMT_DXT1 : D3DFMT_DXT5, 0, &tex);
                 if (FAILED(hr)) {
                     last_hr = hr;
                     ++failed;
@@ -1302,10 +1345,11 @@ static int load(int number) {
                     }
                     dxt_decode((const uint8_t *)texels, t->width, t->height, t->format == 4, decoded);
                     source = decoded;
+                    levels = 1;
                     format = t->format == 3 ? D3DFMT_R5G6B5 : D3DFMT_A4R4G4B4;
                     ++decoded_n;
                 }
-                hr = D3DDevice_CreateTexture(t->width, t->height, 1, 0, format, 0, &tex);
+                hr = D3DDevice_CreateTexture(t->width, t->height, levels, 0, format, 0, &tex);
                 if (FAILED(hr)) {
                     last_hr = hr;
                     ++failed;
@@ -1316,6 +1360,8 @@ static int load(int number) {
                 D3DTexture_UnlockRect(tex, 0);
                 ++made_16;
             }
+            if (levels > 1)
+                texture_smaller(tex, t, texels, work, levels);
             g_w.textures[i] = tex;
             g_w.tex_flags[i] = t->flags & 3;
             if (t->format == 4 && dxt5_see_through((const uint8_t *)texels, t->bytes))
@@ -1324,12 +1370,14 @@ static int load(int number) {
         {
             char line[200];
             _snprintf(line, sizeof line,
-                      "world: %lu textures: %d DXT, %d 16-bit (%d decoded from DXT%s); %d wrong size, %d unread, %d not made (last %08lx), %d copied wrong",
-                      (unsigned long)g_w.h.textures.count, made_dxt, made_16, decoded_n, no_dxt ? ", no_dxt there" : "",
+                      "world: %lu textures (%lu ms): %d DXT, %d 16-bit (%d decoded from DXT%s); %d wrong size, %d unread, %d not made (last %08lx), %d copied wrong",
+                      (unsigned long)g_w.h.textures.count, (unsigned long)g_level_ms, made_dxt, made_16, decoded_n, no_dxt ? ", no_dxt there" : "",
                       bad_size, bad_read, failed, (unsigned long)last_hr, mismatched);
             line[sizeof line - 1] = 0;
             openrac_xbox_log_info(line);
         }
+        g_level_ms = GetTickCount() - g_level_ms;
+        free(work);
         free(decoded);
         free(table);
         free(texels);
@@ -2574,7 +2622,7 @@ static void record_start(void) {
         {D3DTSS_ADDRESSV, D3DTADDRESS_WRAP, D3DTADDRESS_CLAMP},
         {D3DTSS_MAGFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT},
         {D3DTSS_MINFILTER, D3DTEXF_LINEAR, D3DTEXF_POINT},
-        {D3DTSS_MIPFILTER, D3DTEXF_NONE, D3DTEXF_POINT},
+        {D3DTSS_MIPFILTER, D3DTEXF_POINT, D3DTEXF_NONE},
     };
     uint32_t i;
     for (i = 0; i < sizeof rs / sizeof rs[0]; ++i) {
@@ -4017,6 +4065,115 @@ static int same_look(const openrac_gs_draw *a, const openrac_gs_draw *b) {
            && a->d == b->d && a->fix == b->fix;
 }
 
+/* The characters' shadows on the ground: closed volumes counted in the stencil, their fronts against
+ * their backs, and what lies inside made a quarter darker, once, however many overlap: as the console
+ * counts them in its picture's alpha (docs/engine/systems/SHADOWS.md, 5). Drawn over the level and
+ * before the mobys, which cast them and are not darkened. The stencil is 0x80 at the picture's start. */
+volatile int openrac_xbox_shadows = 1;
+static uint32_t g_shadow_corners;
+static void world_shadows(const openrac_gs_world *c) {
+    const float right[3] = {-c->left[0], -c->left[1], -c->left[2]};
+    float x0 = 640.0f, y0 = 480.0f, x1 = 0.0f, y1 = 0.0f;
+    uint32_t i, k;
+    int any = 0;
+    if (!openrac_xbox_shadows)
+        return;
+    for (i = 0; i < c->shadow_count && i < OPENRAC_GS_SHADOWS; ++i) {
+        const float *p;
+        const uint32_t n = openrac_xbox_shadow_volume(c, &c->shadows[i], &p);
+        float sx0 = 640.0f, sy0 = 480.0f, sx1 = 0.0f, sy1 = 0.0f;
+        for (k = 0; k < n; ++k) {
+            const float d[3] = {p[k * 3] - c->eye[0], p[k * 3 + 1] - c->eye[1], p[k * 3 + 2] - c->eye[2]};
+            const float z = dot3(d, c->forward);
+            float x, y;
+            /* Its corners all in front of the camera and not far off the screen: the chip leaves out a
+             * triangle it cannot draw, and the counts would no longer add up. */
+            if (z < 0.3f)
+                break;
+            x = 320.0f + 320.0f * dot3(d, right) / (z * c->tan_x);
+            y = 240.0f - 240.0f * dot3(d, c->up) / (z * c->tan_y);
+            if (x < -1600.0f || x > 2240.0f || y < -1600.0f || y > 2080.0f)
+                break;
+            sx0 = x < sx0 ? x : sx0;
+            sx1 = x > sx1 ? x : sx1;
+            sy0 = y < sy0 ? y : sy0;
+            sy1 = y > sy1 ? y : sy1;
+        }
+        if (n < 3 || k < n || sx1 <= 0.0f || sx0 >= 640.0f || sy1 <= 0.0f || sy0 >= 480.0f)
+            continue;
+        if (!any) {
+            any = 1;
+            clip_flush(NULL, 0);
+            g_fade = 0x80;
+            fade_state();
+            clip_fixed(); /* game units, no fog */
+            D3DDevice_SetTexture(0, NULL);
+            D3DDevice_SetVertexShader(D3DFVF_XYZ);
+            D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, FALSE);
+            D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, FALSE);
+            D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+            D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, 0);
+            D3DDevice_SetRenderState(D3DRS_STENCILENABLE, TRUE);
+            D3DDevice_SetRenderState(D3DRS_STENCILFUNC, D3DCMP_ALWAYS);
+            D3DDevice_SetRenderState(D3DRS_STENCILREF, 0x80);
+            D3DDevice_SetRenderState(D3DRS_STENCILMASK, 0xFF);
+            D3DDevice_SetRenderState(D3DRS_STENCILWRITEMASK, 0xFF);
+            D3DDevice_SetRenderState(D3DRS_STENCILFAIL, D3DSTENCILOP_KEEP);
+            D3DDevice_SetRenderState(D3DRS_STENCILZFAIL, D3DSTENCILOP_KEEP);
+        }
+        D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
+        D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_INCR);
+        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, n, p, 12);
+        D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
+        D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_DECR);
+        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, n, p, 12);
+        g_shadow_corners += n;
+        g_draws += 2;
+        x0 = sx0 < x0 ? sx0 : x0;
+        x1 = sx1 > x1 ? sx1 : x1;
+        y0 = sy0 < y0 ? sy0 : y0;
+        y1 = sy1 > y1 ? sy1 : y1;
+    }
+    if (!any)
+        return;
+    {
+        struct {
+            float x, y, z, rhw;
+            DWORD colour;
+        } q[4];
+        x0 = x0 < 2.0f ? 0.0f : x0 - 2.0f;
+        y0 = y0 < 2.0f ? 0.0f : y0 - 2.0f;
+        x1 = x1 > 638.0f ? 640.0f : x1 + 2.0f;
+        y1 = y1 > 478.0f ? 480.0f : y1 + 2.0f;
+        for (k = 0; k < 4; ++k) {
+            q[k].x = k == 1 || k == 2 ? x1 : x0;
+            q[k].y = k >= 2 ? y1 : y0;
+            q[k].z = 0.0f;
+            q[k].rhw = 1.0f;
+            q[k].colour = 0x40000000u; /* a quarter of black */
+        }
+        D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
+        D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
+        D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
+        D3DDevice_SetRenderState(D3DRS_STENCILFUNC, D3DCMP_NOTEQUAL);
+        D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_KEEP);
+        D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_FALSE);
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_SELECTARG1);
+        D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_DIFFUSE);
+        D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_SELECTARG1);
+        D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
+        D3DDevice_SetVertexShader(D3DFVF_XYZRHW | D3DFVF_DIFFUSE);
+        D3DDevice_DrawVerticesUP(D3DPT_QUADLIST, 4, q, sizeof q[0]);
+        ++g_draws;
+    }
+    D3DDevice_SetRenderState(D3DRS_STENCILENABLE, FALSE);
+    D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+    D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
+    D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
+    D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+    forget_state();
+}
+
 /* openrac_gs_world's quads: clipped here (a quad may reach past the camera), drawn like the
  * clipped triangles, a run of one look at a time. No fog, as the game sends none with them. */
 static void world_quads(const openrac_gs_world *c) {
@@ -4465,7 +4622,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
 
     D3DDevice_SetViewport(&vp);
-    D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0);
+    D3DDevice_Clear(0, NULL, D3DCLEAR_ZBUFFER | D3DCLEAR_STENCIL, 0, 1.0f, 0x80); /* world_shadows */
     D3DDevice_SetTransform(D3DTS_VIEW, &view);
     D3DDevice_SetTransform(D3DTS_PROJECTION, &proj);
     D3DDevice_SetScissors(0, FALSE, NULL);
@@ -4481,7 +4638,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
     D3DDevice_SetTextureStageState(0, D3DTSS_MAGFILTER, D3DTEXF_LINEAR);
     D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, D3DTEXF_LINEAR);
-    D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
+    /* The nearest of its levels, as on the console, a little to the sharp side of the chip's choice
+     * (the picture has 640 pixels across for the console's 512). */
+    D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_POINT);
+    D3DDevice_SetTextureStageState(0, D3DTSS_MIPMAPLODBIAS, *(const DWORD *)&openrac_xbox_lod_bias);
     D3DDevice_SetIndices(&g_w.index_header, 0);
     D3DDevice_SetTextureStageState(0, D3DTSS_COLOROP, D3DTOP_MODULATE2X);
     D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAOP, D3DTOP_MODULATE2X);
@@ -4721,6 +4881,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         ring_begin_frame();
         g_ring_open = 1;
     }
+    if (c->shadow_count)
+        world_shadows(c);
     tint(0xFF808000u);
     mobys_drawn = 0;
     mobys_posed = 0;

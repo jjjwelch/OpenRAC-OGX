@@ -1276,6 +1276,7 @@ int openrac_xbox_gs_render(void *device) {
                 cur_target = 0;
             }
             openrac_xbox_world_render(&g_now.world);
+            D3DDevice_SetTextureStageState(0, D3DTSS_MIPFILTER, D3DTEXF_NONE);
         }
         if (i == g_now.nd)
             break;
