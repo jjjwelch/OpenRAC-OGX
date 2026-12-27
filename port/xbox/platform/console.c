@@ -301,7 +301,9 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         D3DDevice_EndScene();
         if (picture) {
             D3DDevice_KickPushBuffer(); /* the chip goes on with it meanwhile */
-            openrac_xbox_pace_present(openrac_xbox_gs_blank());
+            long show;
+            const long blank = openrac_xbox_gs_blank(&show);
+            openrac_xbox_pace_present(blank, show);
         }
         D3DDevice_Swap(0);
         /* The picture follows the TV: Swap waits for its blank. */
@@ -408,6 +410,39 @@ static const char *exception_name(DWORD code) {
  * committed on first touch; 1 when the access can be retried. */
 int openrac_xbox_commit_guest_page(uintptr_t at);
 
+/* The planets' own code, 200 KB each and 2.8 MB together, is in sections of the program that are not
+ * read as it starts (build_xbox.py). The first call into one faults: it is read, and the one that was
+ * in memory given back. Nothing of the last planet's runs once the next one's does; were a call of
+ * its still to be returned to, it would come back the same way. */
+static int level_code(uintptr_t at) {
+    static char have[4];
+    const BYTE *base = (const BYTE *)0x00010000; /* the XBE's header */
+    const DWORD count = *(const DWORD *)(base + 0x11C);
+    const DWORD *s = *(const DWORD *const *)(base + 0x120);
+    DWORD i;
+    for (i = 0; i < count; ++i, s += 14) {
+        const char *name = (const char *)s[5];
+        if (at < s[1] || at >= s[1] + s[2] || name[0] != 'L' || name[1] < '0' || name[1] > '9' || name[3])
+            continue;
+        if (have[0] && !strcmp(have, name))
+            return 0; /* there, and still a fault */
+        if (have[0])
+            XFreeSectionA(have);
+        have[0] = 0;
+        if (!XLoadSectionA(name))
+            return 0;
+        memcpy(have, name, 4);
+        {
+            char line[80];
+            _snprintf(line, sizeof line, "program: the code of planet %s read (%lu KB)", name + 1, (unsigned long)(s[2] / 1024));
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+        return 1;
+    }
+    return 0;
+}
+
 static int __cdecl on_exception(EXCEPTION_RECORD *record, void *frame, CONTEXT *context, void *dispatcher) {
     char line[160];
     static volatile LONG inside;
@@ -418,6 +453,9 @@ static int __cdecl on_exception(EXCEPTION_RECORD *record, void *frame, CONTEXT *
     if (record->ExceptionCode == 0xC0000005u && record->NumberParameters >= 2
         && openrac_xbox_commit_guest_page((uintptr_t)record->ExceptionInformation[1]))
         return 0; /* ExceptionContinueExecution */
+    if (record->ExceptionCode == 0xC0000005u && record->NumberParameters >= 2
+        && level_code((uintptr_t)record->ExceptionInformation[1]))
+        return 0;
 
     /* A fault inside this handler goes on to the system's. */
     if (InterlockedExchange((LONG *)&inside, 1))

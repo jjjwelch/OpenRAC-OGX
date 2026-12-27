@@ -223,10 +223,14 @@ int openrac_xbox_gs_behind(void);
 void openrac_xbox_pace_start(void);
 double openrac_xbox_pace_tick(double due, double tick);
 long openrac_xbox_pace_blank(void);
-void openrac_xbox_pace_present(long blank);
+void openrac_xbox_pace_present(long blank, long show);
+/* The blank a movie's frame is to be seen at, `in` seconds from now and `step` after its last; given
+ * to openrac_xbox_gs_show before the frame is handed over. */
+long openrac_xbox_pace_movie(double in, double step);
+void openrac_xbox_gs_show(long blank);
 int openrac_xbox_pace_every(void);
 /* The blank of the picture just drawn. */
-long openrac_xbox_gs_blank(void);
+long openrac_xbox_gs_blank(long *show);
 /* Gives the processor to the picture's thread for `ms`. */
 void openrac_xbox_yield_ms(unsigned ms);
 

@@ -86,6 +86,7 @@ static struct {
     XlvHeader h;
     D3DTexture **textures; /* per texture, NULL when it failed */
     uint8_t *tex_flags;
+    D3DPalette **palettes; /* of the textures of 256 colours (format 6: the skies), else NULL */
     uint8_t **sub_v;                /* per submesh: its vertices (24 bytes each), where the chip reads them */
     uint8_t **inst_c;               /* per instance: its colours (4 bytes a vertex), or NULL */
     void **chunks;                  /* the blocks both are in (chunks_load) */
@@ -404,6 +405,11 @@ static void unload(void) {
     }
     free(g_w.textures);
     free(g_w.tex_flags);
+    if (g_w.palettes)
+        for (i = 0; i < g_w.h.textures.count; ++i)
+            if (g_w.palettes[i])
+                D3DResource_Release((D3DResource *)g_w.palettes[i]);
+    free(g_w.palettes);
     for (i = 0; i < g_w.chunk_count; ++i)
         XPhysicalFree(g_w.chunks[i]);
     free(g_w.chunks);
@@ -987,6 +993,33 @@ static void dxt_decode(const uint8_t *src, int w, int h, int dxt5, uint16_t *out
 
 /* A texture's smaller levels (texture_levels.c), from its whole size as the file has it; `work` is
  * room for its pixels. */
+/* Which textures get smaller levels: those the ground, the ties and the shrubs are made of. A
+ * character's or a machine's stay whole, as on the console: the letters round the Gadgetron globe ran
+ * together into a plain ring. */
+static uint8_t *textures_of_level(void) {
+    uint8_t *of = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
+    uint32_t i, s, part;
+    if (!of || !g_w.instances || !g_w.meshes || !g_w.submeshes)
+        return of;
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        const uint32_t sprite = (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
+        if (in->kind > 2)
+            continue;
+        for (part = 0; part < 2; ++part) {
+            const uint32_t m = part ? sprite - 1 : in->mesh; /* a shrub's distant picture too */
+            if ((part && sprite == 0) || m >= g_w.h.meshes.count)
+                continue;
+            for (s = 0; s < g_w.meshes[m].submeshes; ++s) {
+                const int t = g_w.submeshes[g_w.meshes[m].first_submesh + s].texture;
+                if (t >= 0 && (uint32_t)t < g_w.h.textures.count)
+                    of[t] = 1;
+            }
+        }
+    }
+    return of;
+}
+
 static uint32_t g_level_ms;
 volatile float openrac_xbox_lod_bias = -0.5f;
 static void texture_smaller(D3DTexture *tex, const XlvTexture *t, const void *source, uint32_t *work, int levels) {
@@ -1273,6 +1306,9 @@ static int load(int number) {
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
     }
+    g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
+    g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
+    g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
     /* Textures: each read into a texture of its own - the 16-bit formats swizzled, DXT copied in
      * as the chip reads it (compressed, not swizzled), or decoded to 16 bits when the chip's DXT
      * can't be had or D:\data\xbox\no_dxt is there. */
@@ -1290,6 +1326,8 @@ static int load(int number) {
         g_w.tex_flags = (uint8_t *)calloc(g_w.h.textures.count + 1, 1);
         texels = (uint16_t *)malloc(512 * 512 * 2);
         uint32_t *work = (uint32_t *)malloc(512 * 512 * 4); /* NULL: the whole sizes alone */
+        uint8_t *of_level = textures_of_level();
+        g_w.palettes = (D3DPalette **)calloc(g_w.h.textures.count + 1, sizeof(D3DPalette *));
         g_level_ms = GetTickCount();
         for (i = 0; table && texels && i < g_w.h.textures.count; ++i) {
             const XlvTexture *t = &table[i];
@@ -1298,9 +1336,10 @@ static int load(int number) {
             HRESULT hr;
             int dxt = t->format == 3 || t->format == 4;
             const uint32_t want = dxt ? (uint32_t)t->width * t->height / (t->format == 3 ? 2 : 1)
+                          : t->format == 6 ? 1024 + (uint32_t)t->width * t->height
                                       : (uint32_t)t->width * t->height * (t->format == 5 ? 4 : 2);
             const uint16_t *source = texels;
-            int levels = work && t->format != 2 ? openrac_texture_levels(t->width, t->height) : 1;
+            int levels = work && t->format != 2 && t->format != 6 && of_level && of_level[i] ? openrac_texture_levels(t->width, t->height) : 1;
             D3DFORMAT format = t->format == 1 ? D3DFMT_R5G6B5 : t->format == 5 ? D3DFMT_A8R8G8B8 : D3DFMT_A4R4G4B4;
             if (t->width > 512 || t->height > 512 || t->bytes != want || t->bytes > 512 * 512 * 2) {
                 ++bad_size;
@@ -1308,6 +1347,26 @@ static int load(int number) {
             }
             if (!read_at(f, t->offset, texels, t->bytes)) {
                 ++bad_read;
+                continue;
+            }
+            if (t->format == 6) { /* 256 colours: the palette, then a byte a texel */
+                D3DPalette *pal = g_w.palettes ? D3DDevice_CreatePalette2(D3DPALETTE_256) : NULL;
+                D3DCOLOR *colours;
+                if (!pal || FAILED(D3DDevice_CreateTexture(t->width, t->height, 1, 0, D3DFMT_P8, 0, &tex))) {
+                    if (pal)
+                        D3DResource_Release((D3DResource *)pal);
+                    ++failed;
+                    continue;
+                }
+                D3DPalette_Lock(pal, &colours, 0);
+                memcpy(colours, texels, 1024);
+                D3DTexture_LockRect(tex, 0, &lr, NULL, 0);
+                XGSwizzleRect((const uint8_t *)texels + 1024, 0, NULL, lr.pBits, t->width, t->height, NULL, 1);
+                D3DTexture_UnlockRect(tex, 0);
+                g_w.palettes[i] = pal;
+                g_w.textures[i] = tex;
+                g_w.tex_flags[i] = t->flags & 3;
+                ++made_16;
                 continue;
             }
             if (dxt && !no_dxt) {
@@ -1378,15 +1437,13 @@ static int load(int number) {
         }
         g_level_ms = GetTickCount() - g_level_ms;
         free(work);
+        free(of_level);
         free(decoded);
         free(table);
         free(texels);
     }
 
     g_w.indices = (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
-    g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
-    g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
-    g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
     blend_see_through();
     if (g_w.h.version == 2) {
         /* Version 2: no skins (its header ends at the classes; its classes are 12 bytes). */
@@ -1861,6 +1918,8 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
     fade_state();
 
     if (tex != g_set.tex) {
+        if (tex && g_w.palettes && g_w.palettes[sub->texture])
+            D3DDevice_SetPalette(0, g_w.palettes[sub->texture]);
         D3DDevice_SetTexture(0, (D3DBaseTexture *)tex);
         g_set.tex = tex;
     }
@@ -4202,6 +4261,25 @@ static void world_quads(const openrac_gs_world *c) {
             at[k].v.u = q->st[k][0];
             at[k].v.v = q->st[k][1];
             to_view(&at[k]);
+        }
+        /* One past the far end of the depths (2000 units), which the chip leaves out, is brought
+         * towards the camera and made smaller by as much, and looks the same: the clouds over the
+         * planet at the Fleet are 7000 units away. */
+        {
+            float far_z = 0.0f;
+            for (k = 0; k < 4; ++k)
+                far_z = at[k].view[2] > far_z ? at[k].view[2] : far_z;
+            if (far_z > 1950.0f) {
+                const float by = 1950.0f / far_z;
+                for (k = 0; k < 4; ++k) {
+                    at[k].v.x = c->eye[0] + (at[k].v.x - c->eye[0]) * by;
+                    at[k].v.y = c->eye[1] + (at[k].v.y - c->eye[1]) * by;
+                    at[k].v.z = c->eye[2] + (at[k].v.z - c->eye[2]) * by;
+                    at[k].view[0] *= by;
+                    at[k].view[1] *= by;
+                    at[k].view[2] *= by;
+                }
+            }
         }
         memcpy(tri, at, sizeof tri);
         clip_corners(tri, NULL, 0);

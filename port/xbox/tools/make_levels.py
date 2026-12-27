@@ -34,7 +34,7 @@ The file, little-endian (version 3):
            then for textures, vertices, indices, meshes, submeshes, instances, colours, moby
            classes, skins: u32 count, u32 offset (from the start of the file)
   texture  u16 width, u16 height, u8 format (1 R5G6B5, 2 A4R4G4B4, 3 DXT1, 4 DXT5,
-           5 A8R8G8B8), u8 flags (1 clamp u,
+           5 A8R8G8B8, 6 256 colours: 256 A8R8G8B8, then a byte a texel), u8 flags (1 clamp u,
            2 clamp v), u16 pad, u32 offset, u32 bytes
   vertex   f32 x, y, z, u32 colour (0xAARRGGBB, the chip's units), f32 u, v
   index    u16
@@ -137,6 +137,7 @@ class Writer:
         self.dir = level_dir
         self.textures = []  # (path, flags)
         self.texture_index = {}
+        self.sky_textures = set()  # those kept in all their colours
         self.vertices = []  # numpy arrays of the vertex dtype
         self.vertex_count = 0
         self.indices = []
@@ -317,6 +318,17 @@ class Writer:
                 w, h = img.size
             a = np.asarray(img).astype(np.uint32)
             alpha = (a[:, :, 3] < 255).any()
+            if len(textures) in self.sky_textures and w & (w - 1) == 0 and h & (h - 1) == 0:
+                # A sky's: DXT's blocks show on black, a dim square round each star. The console's
+                # pictures have 256 colours, and the Xbox takes them so, a byte a texel.
+                texel = (a[:, :, 3] << 24) | (a[:, :, 0] << 16) | (a[:, :, 1] << 8) | a[:, :, 2]
+                colours, index = np.unique(texel, return_inverse=True)
+                if len(colours) <= 256:
+                    palette = np.zeros(256, "<u4")
+                    palette[: len(colours)] = colours
+                    textures.append((w, h, 6, flags))
+                    blobs.append(palette.tobytes() + index.reshape(h, w).astype(np.uint8).tobytes())
+                    continue
             if DXT and w >= 4 and h >= 4 and w & (w - 1) == 0 and h & (h - 1) == 0:
                 # DXT, which the chip reads compressed (not swizzled): DXT1 (4 bits a texel) when
                 # opaque, DXT5 (8, with an 8-bit alpha) when not - a quarter and a half of the
@@ -516,6 +528,8 @@ def convert(level_dir, out_dir):
         for node in glb.json["nodes"]:
             if "mesh" in node:
                 mesh, _ = w.add_mesh(glb, glb.json["meshes"][node["mesh"]])
+                first, count = w.meshes[mesh][:2]
+                w.sky_textures.update(s[4] for s in w.submeshes[first : first + count] if s[4] >= 0)
                 w.instance(mesh, "sky", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1])
     r, g, b = (sky.get("background") or [0, 0, 0])[:3]
     background = 0xFF000000 | (r << 16) | (g << 8) | b

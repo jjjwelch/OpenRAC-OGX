@@ -470,6 +470,12 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         ++decoded;
         const std::uint32_t drawn = openrac_xbox_gs_drawn();
         openrac_xbox_gs_upload_argb(kMovieTexture, tw, th, argb);
+        // To be seen a set time after its place in the movie, whatever its decoding took.
+        openrac_xbox_gs_show(openrac_xbox_pace_movie(
+            static_cast<double>(decoded - 1) / fps + 0.045
+                - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
+            1.0 / fps
+        ));
         openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
         ++presented;
         const auto asked = std::chrono::steady_clock::now();

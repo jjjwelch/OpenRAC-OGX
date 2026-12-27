@@ -17,6 +17,8 @@ import concurrent.futures as cf
 import hashlib
 import json
 import os
+import re
+import struct
 import subprocess
 import sys
 from pathlib import Path
@@ -131,10 +133,44 @@ def sources():
     return result
 
 
+def level_of(key):
+    """The planet whose own code a source is (L00 to L18), or None."""
+    m = re.match(r"gen/overlays/l(\d\d)_", key)
+    return f"L{m[1]}" if m else None
+
+
+def level_header(level):
+    """What puts a planet's own code in a section of its name, read when it is first run
+    (xbox/platform/console.c, level_code)."""
+    at = OUT / f"code_{level}.h"
+    text = f'#pragma code_seg("{level}")\n'
+    if not at.exists() or at.read_text() != text:
+        at.write_text(text)
+    return at
+
+
+def leave_level_code_out(xbe):
+    """The planets' sections marked not to be read as the program starts (XBE section flag 2)."""
+    d = bytearray(xbe.read_bytes())
+    base, count, table = struct.unpack_from("<I", d, 0x104)[0], *struct.unpack_from("<II", d, 0x11C)
+    left = 0
+    for i in range(count):
+        at = table - base + 56 * i
+        flags, _, size, _, _, name = struct.unpack_from("<6I", d, at)
+        end = d.index(b"\0", name - base)
+        if re.fullmatch(rb"L\d\d", bytes(d[name - base:end])):
+            struct.pack_into("<I", d, at, flags & ~2)
+            left += size
+    xbe.write_bytes(d)
+    print(f"the planets' own code, read when needed: {left // 1024} KB")
+
+
 def command(src, key, obj):
     lang = CXX if src.suffix == ".cpp" else C
     inc = [a for d in INCLUDES for a in ("-I", str(d))]
-    return [str(CLANG), *lang, *COMMON, *inc, *EXTRA.get(key, []), "-c", str(src), "-o", str(obj)]
+    level = level_of(key)
+    own = ["-include", str(level_header(level))] if level else []
+    return [str(CLANG), *lang, *COMMON, *inc, *EXTRA.get(key, []), *own, "-c", str(src), "-o", str(obj)]
 
 
 def up_to_date(obj, src, deps):
@@ -266,6 +302,7 @@ def main():
         print(r.stdout + r.stderr)
         sys.exit("make-xbe failed")
     built.replace(xbe)
+    leave_level_code_out(xbe)
     print(f"wrote {xbe} ({xbe.stat().st_size // 1024} KB)")
 
 

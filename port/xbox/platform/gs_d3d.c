@@ -35,7 +35,7 @@ typedef struct Frame {
     openrac_gs_world world;
     openrac_gs_strip_vertex *sv; /* the world's strip vertices: world.strip_vertices points here */
     uint32_t capsv;
-    long blank; /* its tick's (pace.c) */
+    long blank, show; /* its tick's; a movie's, the one to be seen at (pace.c) */
 } Frame;
 
 typedef struct Upload {
@@ -287,6 +287,11 @@ static void snap_strips(void) {
     g_snap_world.strip_vertices = g_snap_sv;
 }
 
+static volatile LONG g_show;
+void openrac_xbox_gs_show(long blank) {
+    InterlockedExchange(&g_show, blank);
+}
+
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
                             const openrac_gs_target *targets, uint32_t target_count,
@@ -296,6 +301,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
     if (grow((void **)&g_next.v, &g_next.capv, vertex_count, sizeof(openrac_gs_vertex))
         && grow((void **)&g_next.d, &g_next.capd, draw_count, sizeof(openrac_gs_draw))) {
         g_next.blank = openrac_xbox_pace_blank();
+        g_next.show = InterlockedExchange(&g_show, 0);
         g_next.width = width;
         g_next.height = height;
         memcpy(g_next.v, vertices, vertex_count * sizeof(openrac_gs_vertex));
@@ -1124,8 +1130,15 @@ static void fresh_wait(void) {
     InterlockedExchange(&g_idle, 0);
 }
 
-long openrac_xbox_gs_blank(void) {
-    return g_now_p ? g_now.blank : 0;
+long openrac_xbox_gs_blank(long *show) {
+    long blank = 0;
+    *show = 0;
+    if (g_now_p) { /* told once: the same picture drawn again is shown as soon as it is done */
+        blank = g_now.blank;
+        *show = g_now.show;
+        g_now.blank = g_now.show = 0;
+    }
+    return blank;
 }
 
 int openrac_xbox_gs_render(void *device) {

@@ -95,6 +95,34 @@ long openrac_xbox_pace_blank(void) {
     return g_tick_blank;
 }
 
+/* A movie's: its frame, `step` seconds after the last, is to be seen in `in` seconds; the blank for that
+ * (0: not known). As many blanks after the last frame's as the step has, one more or fewer only when
+ * that is well off the time: a movie's 30 a second against the TV's 59.94 would else fall now on one
+ * side of a blank, now on the other. */
+long openrac_xbox_pace_movie(double in, double step) {
+    static LONG last;
+    LONG count, next;
+    uint64_t at;
+    double when;
+    blank_now(&count, &at);
+    if (g_period == 0.0 && g_from && count - g_from >= 30) {
+        const double p = (double)(at - g_from_at) / CYCLES / (double)(count - g_from);
+        if (p > 0.01 && p < 0.03)
+            g_period = p;
+    } else if (g_from == 0) { /* no tick has run yet: the logos */
+        g_from = count;
+        g_from_at = at;
+    }
+    if (g_period == 0.0 || !openrac_xbox_paced)
+        return 0;
+    when = (double)count + ((double)(cycles() - at) / CYCLES + in) / g_period;
+    next = last + (LONG)(step / g_period + 0.5);
+    if ((double)next - when > 0.8 || when - (double)next > 0.8)
+        next = (LONG)(when + 0.5);
+    last = next;
+    return next;
+}
+
 /* How long after its tick each of the last pictures could be shown, in blanks. */
 #define RECENT 48
 static uint8_t g_took[RECENT];
@@ -123,12 +151,17 @@ static void took(LONG blanks) {
 
 /* A picture of blank `blank`'s tick is ready to be swapped in: waits until the swap's own blank is
  * the one it should be seen at. */
-void openrac_xbox_pace_present(long blank) {
+void openrac_xbox_pace_present(long blank, long show) {
     static LONG shown_blank, shown_tick;
     static unsigned shown, even, late, apart[8];
     LONG at, due;
     int i;
 
+    if (show != 0) { /* a movie's */
+        for (i = 0; i < 90 && g_blanks + 1 < show && show - g_blanks < 12; ++i)
+            Sleep(1);
+        return;
+    }
     if (g_period == 0.0 || blank == 0)
         return;
     at = g_blanks + 1;
