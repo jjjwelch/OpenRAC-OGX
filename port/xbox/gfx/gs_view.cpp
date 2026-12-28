@@ -305,6 +305,7 @@ struct Transfer {
     void* last = nullptr;  // that last transfer (a LastUpload), while match is 1
     int match = -1;        // its bytes so far the same as the last transfer to its place: 1 yes,
                            // 0 no (they are in `pending`), -1 not looked at yet
+    bool to_screen = false;  // into the memory of a screen drawn in
     std::uint32_t dbp = 0, dbw = 0;
     std::uint8_t dpsm = 0;
     int x0 = 0, y0 = 0, w = 0, h = 0;
@@ -690,6 +691,25 @@ struct Translator::Impl {
     void finish_transfer(const std::uint8_t* data, std::size_t bytes) {
         const u64 key = transfer_key();
         auto it = last_uploads.find(key);
+        // Into a screen's memory: what shows is the kept picture (screen_upload_draw), and the pause
+        // menu sends the same megabyte every tick. Sixteen bytes of each 256 are compared, others each
+        // frame, so that sixteen frames see them all.
+        if (trx.to_screen && it != last_uploads.end() && it->second.bytes.size() == bytes && pages_unchanged(it->second)
+            && !waits_on(trx)) {
+            const std::uint8_t* last = it->second.bytes.data();
+            std::size_t at = std::size_t{frame_no & 15} * 16;
+            while (at + 16 <= bytes && std::memcmp(last + at, data + at, 16) == 0) {
+                at += 256;
+            }
+            if (at + 16 > bytes) {
+                it->second.used = frame_no;
+                trx.active = false;
+                if (out) {
+                    ++out->stats.uploads_same;
+                }
+                return;
+            }
+        }
 #if !defined(OPENRAC_XBOX)
         static const bool check = std::getenv("OPENRAC_GSVIEW_NOSKIP") != nullptr;  // to compare
         if (check) {
@@ -909,14 +929,17 @@ struct Translator::Impl {
         }
 #endif
         // Into a screen's frame buffer (32-bit): the picture shows, drawn before what comes next.
+        bool to_screen = false;
         if (dpsm == gs::kPsmct32 || dpsm == gs::kPsmct24) {
             for (const ScreenPage& sp : screen_pages) {
                 if (sp.holds(dbp)) {
                     screen_upload_page = sp.page;
+                    to_screen = true;
                 }
             }
         }
         trx = Transfer{};
+        trx.to_screen = to_screen;
         trx.active = w > 0 && h > 0;
         trx.dbp = dbp;
         trx.dbw = dbw;
@@ -1754,7 +1777,49 @@ struct Translator::Impl {
 
     // Words of the VIF stream with their addresses (DIRECT data starts at a qword boundary of
     // memory; a DMA tag adds its upper two words to the stream).
-    std::vector<std::uint32_t> words;
+    // A block of the game's data (a picture, 16 qwords or more) has its place here and nothing in it:
+    // `held` says where it is, and what is not a picture's pixels is copied in when it is reached
+    // (bring). The pause menu sends its background each frame: copying it was 1.1 MB a tick.
+    struct Words {
+        std::unique_ptr<std::uint32_t[]> at;
+        std::size_t count = 0, room = 0;
+        std::size_t size() const { return count; }
+        std::uint32_t& operator[](std::size_t i) { return at[i]; }
+        void push_back(std::uint32_t v) { *more(1) = v; }
+        // `n` more words, as they come (not zeroed).
+        std::uint32_t* more(std::size_t n) {
+            if (count + n > room) {
+                const std::size_t bigger = std::max<std::size_t>({count + n, room * 2, 8192});
+                std::unique_ptr<std::uint32_t[]> grown(new std::uint32_t[bigger]);
+                if (count != 0) {
+                    std::memcpy(grown.get(), at.get(), count * 4);
+                }
+                at = std::move(grown);
+                room = bigger;
+            }
+            std::uint32_t* p = at.get() + count;
+            count += n;
+            return p;
+        }
+    };
+    Words words;
+    struct Held {
+        std::size_t first, count;
+        const std::uint32_t* from;
+    };
+    std::vector<Held> held;
+    std::size_t next_held = 0;
+
+    // Whether the words before `end` are all there; run_vif reads none before this. `i`: where it is.
+    void bring(std::size_t i, std::size_t end) {
+        while (next_held < held.size() && held[next_held].first < end) {
+            const Held& h = held[next_held];
+            if (h.first + h.count > i) {
+                std::memcpy(&words[h.first], h.from, h.count * 4);
+            }
+            ++next_held;
+        }
+    }
     // Where each run of words read from one place starts: its first word and its address (the
     // VIF codes that align to a qword ask for a word's address; a word's own list of them was a
     // second copy of the whole stream, 2 MB a frame in the pause menu).
@@ -1812,10 +1877,12 @@ struct Translator::Impl {
     void walk_chain(const std::uint8_t* ram, std::uint32_t size, std::uint32_t tag) {
         // A frame that sends a level's textures or a movie's picture takes a megabyte or two here;
         // the usual one a tenth: the room goes back.
-        if (words.capacity() > (128u << 10) && words.size() < words.capacity() / 4) {
-            std::vector<std::uint32_t>().swap(words);
+        if (words.room > (128u << 10) && words.size() < words.room / 4) {
+            words = Words{};
         }
-        words.clear();
+        words.count = 0;
+        held.clear();
+        next_held = 0;
         runs.clear();
         const std::uint32_t mask = size - 1;  // a power of two
         auto ra = [&](std::uint32_t a) { return a & mask & ~0xFu; };
@@ -1826,7 +1893,12 @@ struct Translator::Impl {
                 const std::size_t n = std::size_t{q} * 4;
                 const auto* from = reinterpret_cast<const std::uint32_t*>(ram + at);
                 run_at(at);
-                words.insert(words.end(), from, from + n);  // copied, not first zeroed
+                if (q >= 16) {
+                    held.push_back(Held{words.size(), n, from});
+                    (void)words.more(n);
+                } else {
+                    std::memcpy(words.more(n), from, n * 4);
+                }
                 return;
             }
             for (std::uint32_t k = 0; k < q * 4; ++k) {
@@ -1999,6 +2071,7 @@ struct Translator::Impl {
             while (next_mark < seen.size() && i >= seen[next_mark].word && gif.mode < 0) {
                 draw_mark(seen[next_mark++]);
             }
+            bring(i, i + 1);
             const std::uint32_t w = words[i++];
             const std::uint32_t cmd = (w >> 24) & 0x7F;
             const std::uint32_t num = (w >> 16) & 0xFF;
@@ -2009,6 +2082,7 @@ struct Translator::Impl {
                 const std::uint32_t read = wl <= cl ? count : cl * (count / wl) + std::min(count % wl, cl);
                 const std::uint32_t bits = (32u >> vl) * (vn + 1) * read;
                 if ((imm & 0x3FF) <= 3 && i + (bits + 31) / 32 <= n) {
+                    bring(i, i + (bits + 31) / 32);
                     strip_unpack(imm & 0x3FF, vn, vl, count, &words[i]);
                 }
                 i += (bits + 31) / 32;
@@ -2057,7 +2131,23 @@ struct Translator::Impl {
                         if ((gif.mode == 2 || gif.mode == 3) && gif.loops > 1) {
                             std::uint32_t k = std::min<std::uint32_t>(gif.loops, qw);
                             k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>((n - i) / 4));
-                            write_pixels(reinterpret_cast<const std::uint8_t*>(&words[i]), std::size_t{k} * 16);
+                            // Straight from the game's memory where that is all of it.
+                            while (next_held < held.size() && held[next_held].first + held[next_held].count <= i) {
+                                ++next_held;
+                            }
+                            const std::uint32_t* from = &words[i];
+                            if (next_held < held.size()) {
+                                const Held& h = held[next_held];
+                                if (h.first <= i && (h.first + h.count - i) / 4 > 0) {
+                                    from = h.from + (i - h.first);
+                                    k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>((h.first + h.count - i) / 4));
+                                } else if (h.first > i && (h.first - i) / 4 > 0) {
+                                    k = std::min<std::uint32_t>(k, static_cast<std::uint32_t>((h.first - i) / 4));
+                                } else {
+                                    bring(i, i + std::size_t{k} * 4);
+                                }
+                            }
+                            write_pixels(reinterpret_cast<const std::uint8_t*>(from), std::size_t{k} * 16);
                             out->stats.gif_qwords += k;
                             gif.loops -= k;
                             if (gif.loops == 0) {
@@ -2067,6 +2157,7 @@ struct Translator::Impl {
                             i += std::size_t{k} * 4;
                             continue;
                         }
+                        bring(i, i + 4);
                         gif_qword(&words[i]);
                         i += 4;
                         --qw;
