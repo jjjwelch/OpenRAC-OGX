@@ -16,6 +16,7 @@
 
 #include <xtl.h>
 #include <xgraphics.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -353,6 +354,7 @@ void openrac_xbox_gs_release_world(void) {
 /* ---- Memory running short ---- */
 
 uint32_t openrac_xbox_world_give_back(uint32_t bytes); /* world_d3d.c */
+void openrac_xbox_world_remake(void);
 int openrac_xbox_world_ready(int number);
 static volatile LONG g_give_wanted, g_given;
 static volatile DWORD g_render_thread;
@@ -956,7 +958,64 @@ static const DWORD kAlphaFunc[8] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_LESS, D3
                                     D3DCMP_EQUAL, D3DCMP_GREATEREQUAL, D3DCMP_GREATER, D3DCMP_NOTEQUAL};
 static const DWORD kDepthFunc[4] = {D3DCMP_NEVER, D3DCMP_ALWAYS, D3DCMP_GREATEREQUAL, D3DCMP_GREATER};
 
-static void set_state(const openrac_gs_draw *d, int depth_wanted, float sx, float sy, int ox, int oy) {
+/* Pictures cut from a sheet, and the filter.
+ *
+ * A letter is a 16x16 piece of a font's picture, with other letters right against it. The game sets
+ * each piece half a pixel off the PS2's grid, so the PS2 reads the middles of the piece's own texels
+ * and nothing past them. The back buffer has more pixels than the PS2's picture: the ones it has at a
+ * piece's border read up to half a texel over it, and the filter brought in a line of the letter next
+ * to it in the font (thin lines above, below and between the letters of the messages that scroll over
+ * the play). So a piece's borders take the texels the PS2's own first and last pixels read. */
+
+/* Whether six vertices are an upright rectangle, as the translator makes one of a sprite. */
+static int is_piece(const openrac_gs_vertex *v) {
+    return v[0].y == v[1].y && v[0].x == v[2].x && v[1].x == v[3].x && v[0].y == v[3].y && v[2].x == v[4].x
+        && v[2].y == v[4].y && v[5].x == v[1].x && v[5].y == v[2].y && v[1].x > v[0].x && v[2].y > v[0].y
+        && v[0].u == v[2].u && v[1].u == v[5].u && v[0].v == v[1].v && v[2].v == v[5].v && v[0].q == v[1].q
+        && v[0].q == v[2].q && v[0].q == v[5].q;
+}
+
+/* The texture coordinates at the PS2's first and last pixels of a piece's side (from p0 to p1), kept to
+ * the middles of the piece's own border texels: a page of text scrolls by parts of a pixel, and the
+ * filter reaches over the border then too. (1/32 of a texel more, which the chip's pixels are off.) An
+ * end that is the picture's own border, and clamped there, stays. n: the picture's texels. */
+static void piece_side(float p0, float p1, float t0, float t1, float n, int clamped, float *a, float *b) {
+    const float first = ceilf(p0), last = ceilf(p1) - 1.0f;
+    const float step = (t1 - t0) / (p1 - p0);
+    const float in = 0.53125f / n;
+    float from = t0 + (first - p0) * step, to = t1 - (p1 - last) * step;
+    if (last < first) {
+        *a = t0;
+        *b = t1;
+        return;
+    }
+    if (t1 - t0 >= 4.0f / n) {
+        from = from < t0 + in ? t0 + in : from;
+        to = to > t1 - in ? t1 - in : to;
+    }
+    *a = clamped && (t0 <= 0.0f || t0 >= 1.0f) ? t0 : from;
+    *b = clamped && (t1 <= 0.0f || t1 >= 1.0f) ? t1 : to;
+}
+
+/* Whether a draw is all pieces laid texel on pixel: read without the filter, which could only bring in
+ * a little of what is next to them (the chip's pixels are 1/32 off the texels' middles). */
+static int texel_on_pixel(const openrac_gs_draw *d, const openrac_gs_vertex *v, float w, float h) {
+    uint32_t i;
+    if (d->lines || d->count < 6 || d->count % 6)
+        return 0;
+    for (i = 0; i < d->count; i += 6, v += 6) {
+        const float du = (v[1].u - v[0].u) * w, dv = (v[2].v - v[0].v) * h;
+        const float ou = v[0].u * w - v[0].x, ov = v[0].v * h - v[0].y;
+        if (!is_piece(v) || fabsf(du - (v[1].x - v[0].x)) > 0.01f || fabsf(dv - (v[2].y - v[0].y)) > 0.01f)
+            return 0;
+        /* The pixel's middle on the texel's: half apart, to the whole number. */
+        if (fabsf(ou - floorf(ou) - 0.5f) > 0.01f || fabsf(ov - floorf(ov) - 0.5f) > 0.01f)
+            return 0;
+    }
+    return 1;
+}
+
+static void set_state(const openrac_gs_draw *d, int depth_wanted, int linear, float sx, float sy, int ox, int oy) {
     D3DRECT sc;
     DWORD write = 0;
 
@@ -994,8 +1053,8 @@ static void set_state(const openrac_gs_draw *d, int depth_wanted, float sx, floa
             D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_DIFFUSE);
             D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG2, D3DTA_TFACTOR);
         }
-        D3DDevice_SetTextureStageState(0, D3DTSS_MAGFILTER, d->linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
-        D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, d->linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        D3DDevice_SetTextureStageState(0, D3DTSS_MAGFILTER, linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
+        D3DDevice_SetTextureStageState(0, D3DTSS_MINFILTER, linear ? D3DTEXF_LINEAR : D3DTEXF_POINT);
         D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, (d->clamp_u || linear_tex) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
         D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, (d->clamp_v || linear_tex) ? D3DTADDRESS_CLAMP : D3DTADDRESS_WRAP);
     } else {
@@ -1044,7 +1103,7 @@ int openrac_xbox_gs_quad_state(const openrac_gs_draw *state) {
         if (!t || !t->tex)
             return 0;
     }
-    set_state(state, 0, 1.0f, 1.0f, 0, 0);
+    set_state(state, 0, state->linear, 1.0f, 1.0f, 0, 0);
     D3DDevice_SetScissors(0, FALSE, NULL);
     D3DDevice_SetRenderState(D3DRS_COLORWRITEENABLE, D3DCOLORWRITEENABLE_ALL);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
@@ -1242,6 +1301,13 @@ int openrac_xbox_gs_render(void *device) {
         drop_textures(evs, nev);
     }
 
+    /* The play going on for half a second: what was let go of the level for a menu comes back. */
+    {
+        static uint32_t with_world;
+        with_world = g_now.world.world_at >= 0 && g_now.world.valid ? with_world + 1 : 0;
+        if (with_world > 30)
+            openrac_xbox_world_remake();
+    }
     ++g_frame_no;
     back = D3DDevice_GetBackBuffer2(0);
     depth = D3DDevice_GetDepthStencilSurface2();
@@ -1309,6 +1375,8 @@ int openrac_xbox_gs_render(void *device) {
         uint32_t k;
         float uo = 0.0f, vo = 0.0f;
         Target *tg = NULL;
+        const Tex *uploaded = NULL;
+        int linear = d->linear;
 
         /* The draw's target: a small picture's place on its sheet. */
         if (!on_screen) {
@@ -1354,6 +1422,7 @@ int openrac_xbox_gs_render(void *device) {
             const Tex *t = g_tex_cap ? tex_find(d->texture, 0) : NULL;
             if (!t || !t->tex)
                 continue;
+            uploaded = t;
         }
 
         /* A menu's own moby (or a run of them into the same place). */
@@ -1399,12 +1468,30 @@ int openrac_xbox_gs_render(void *device) {
             b->u = s->u * tu + uo;
             b->v = s->v * tv + vo;
         }
+        if (linear && uploaded && !d->lines) {
+            const openrac_gs_vertex *s = &g_now.v[d->first];
+            const float w = (float)uploaded->w, h = (float)uploaded->h;
+            if (!on_screen && texel_on_pixel(d, s, w, h))
+                linear = 0;
+            else
+                for (k = 0; k + 6 <= d->count; k += 6)
+                    if (is_piece(s + k)) {
+                        BVertex *b = &g_bv[d->first + k];
+                        float u0, u1, v0, v1;
+                        piece_side(s[k].x, s[k + 1].x, s[k].u, s[k + 1].u, w, d->clamp_u, &u0, &u1);
+                        piece_side(s[k].y, s[k + 2].y, s[k].v, s[k + 2].v, h, d->clamp_v, &v0, &v1);
+                        b[0].u = b[2].u = b[4].u = u0;
+                        b[1].u = b[3].u = b[5].u = u1;
+                        b[0].v = b[1].v = b[3].v = v0;
+                        b[2].v = b[4].v = b[5].v = v1;
+                    }
+        }
         /* The messages over the play (the help desk's, a pickup's) are drawn with the depth test, their
          * box and their words all at the one nearest depth, in order: the words show only where the
          * chip finds that depth equal to the box's. Nothing can be in front of them, so they go
          * without it: the words came and went over their box as the camera moved (boot107), which
          * the emulator, exact about equal depths, does not show. */
-        set_state(d, on_screen && farthest < 0.99999f, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
+        set_state(d, on_screen && farthest < 0.99999f, linear, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
         D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, d->count,
                                  &g_bv[d->first], sizeof(BVertex));
     }

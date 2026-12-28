@@ -8,6 +8,7 @@
 #include "xbox/gfx/gs_view.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -516,6 +517,21 @@ struct Translator::Impl {
 
     // ---- Uploads ----
 
+    // A transfer's place: where it goes and its whole size. (With five bits of its height only, a
+    // picture 128 and one 256 high in one place were taken for one: the gadgets' help page, which has
+    // both, worked them out pixel by pixel every frame.)
+    struct PlaceKey {
+        u64 at = 0;
+        std::uint32_t h = 0;
+        bool operator==(const PlaceKey&) const = default;
+    };
+    struct PlaceHash {
+        std::size_t operator()(const PlaceKey& k) const {
+            const u64 m = (k.at ^ (u64(k.h) << 53)) * 0x9E3779B97F4A7C15ull;
+            return static_cast<std::size_t>(m >> 32);
+        }
+    };
+
     // The last transfer to each place (its parameters): its bytes, and its pages' generations
     // after it, so that the same bytes again into unchanged pages can be skipped.
     struct LastUpload {
@@ -531,21 +547,31 @@ struct Translator::Impl {
             std::uint64_t hash = 0;
             std::uint32_t used = 0;
             std::vector<std::uint8_t> blocks;
+            // Where in the game's memory it came from, how often it came unchanged, and its sixteen
+            // partial sums (part_sum): once it has come long enough, one of them a time is enough to
+            // know it by, not its whole hash.
+            const std::uint8_t* from = nullptr;
+            std::uint32_t times = 0;
+            std::uint32_t parts[16] = {};
         };
         std::vector<Cast> casts;
         std::vector<std::uint32_t> block_at;
+        // Into a screen's memory: how many bytes, and their sixteen sums, in place of the bytes (the
+        // pause menu's background is most of a megabyte).
+        std::size_t screen_bytes = 0;
+        std::uint32_t screen_parts[16] = {};
     };
-    std::unordered_map<u64, LastUpload> last_uploads;
+    std::unordered_map<PlaceKey, LastUpload, PlaceHash> last_uploads;
     std::size_t last_upload_bytes = 0;
     std::size_t block_bytes = 0;  // of LastUpload::casts, all of them: up to 512 KB
     std::vector<std::uint32_t> page_stamp = std::vector<std::uint32_t>(kPages, 0);
     std::uint32_t stamp = 0;
     std::vector<std::uint32_t> pages_seen;
 
-    u64 transfer_key() const {
-        return u64(trx.dbp & 0x3FFF) | (u64(trx.dbw & 0x3F) << 14) | (u64(trx.dpsm & 0x3F) << 20)
-               | (u64(trx.x0 & 0x7FF) << 26) | (u64(trx.y0 & 0x7FF) << 37)
-               | (u64(trx.w & 0x7FF) << 48) | (u64(trx.h & 0x1F) << 59);
+    PlaceKey transfer_key() const {
+        return {u64(trx.dbp & 0x3FFF) | (u64(trx.dbw & 0x3F) << 14) | (u64(trx.dpsm & 0x3F) << 20)
+                    | (u64(trx.x0 & 0x7FF) << 26) | (u64(trx.y0 & 0x7FF) << 37) | (u64(trx.w & 0x7FF) << 48),
+                static_cast<std::uint32_t>(trx.h)};
     }
 
     void write_pixels(const std::uint8_t* data, std::size_t bytes) {
@@ -619,7 +645,7 @@ struct Translator::Impl {
     // was put there anew every tick: 7 ms of each (boot119).
     bool unseen = false;
     struct Later {
-        u64 key = 0;
+        PlaceKey key;
         Transfer trx;  // its place, nothing applied
         std::uint32_t first = 0, last = 0;  // the blocks it touches, bounds
         std::vector<std::uint8_t> bytes;
@@ -661,10 +687,10 @@ struct Translator::Impl {
     }
 
     void keep_for_later(const std::uint8_t* data, std::size_t bytes) {
-        const u64 key = transfer_key();
+        const PlaceKey key = transfer_key();
         Later l;
         for (auto it = later.begin(); it != later.end(); ++it) {
-            if (it->key == key && it->trx.h == trx.h) {  // written over whole by this one
+            if (it->key == key) {  // written over whole by this one
                 later_bytes -= it->bytes.size();
                 l = std::move(*it);
                 later.erase(it);
@@ -675,6 +701,7 @@ struct Translator::Impl {
         l.trx = Transfer{};
         l.trx.active = true;
         l.trx.expect = trx.expect;
+        l.trx.to_screen = trx.to_screen;
         l.trx.dbp = trx.dbp;
         l.trx.dbw = trx.dbw;
         l.trx.dpsm = trx.dpsm;
@@ -710,26 +737,19 @@ struct Translator::Impl {
     // A whole transfer: skipped when it is the same as the last one at its place and nothing has
     // written its pages since; else applied, and remembered.
     void finish_transfer(const std::uint8_t* data, std::size_t bytes) {
-        const u64 key = transfer_key();
+        const PlaceKey key = transfer_key();
         auto it = last_uploads.find(key);
         // Into a screen's memory: what shows is the kept picture (screen_upload_draw), and the pause
         // menu sends the same megabyte every tick. Sixteen bytes of each 256 are compared, others each
         // frame, so that sixteen frames see them all.
-        if (trx.to_screen && it != last_uploads.end() && it->second.bytes.size() == bytes && pages_unchanged(it->second)
-            && !waits_on(trx)) {
-            const std::uint8_t* last = it->second.bytes.data();
-            std::size_t at = std::size_t{frame_no & 15} * 16;
-            while (at + 16 <= bytes && std::memcmp(last + at, data + at, 16) == 0) {
-                at += 256;
+        if (trx.to_screen && it != last_uploads.end() && it->second.screen_bytes == bytes && pages_unchanged(it->second)
+            && !waits_on(trx) && part_sum(data, bytes, frame_no & 15) == it->second.screen_parts[frame_no & 15]) {
+            it->second.used = frame_no;
+            trx.active = false;
+            if (out) {
+                ++out->stats.uploads_same;
             }
-            if (at + 16 > bytes) {
-                it->second.used = frame_no;
-                trx.active = false;
-                if (out) {
-                    ++out->stats.uploads_same;
-                }
-                return;
-            }
+            return;
         }
 #if !defined(OPENRAC_XBOX)
         static const bool check = std::getenv("OPENRAC_GSVIEW_NOSKIP") != nullptr;  // to compare
@@ -737,6 +757,34 @@ struct Translator::Impl {
             it = last_uploads.end();
         }
 #endif
+        // One of the pictures kept here, sent from the same place in the game's memory as the last many
+        // times: known by a sixteenth of it, another each frame.
+        if (it != last_uploads.end() && !unseen && bytes >= 4096 && !waits_on(trx)) {
+            LastUpload& lu = it->second;
+            for (LastUpload::Cast& c : lu.casts) {
+                if (c.from != data || c.times < 32 || c.blocks.size() != bytes || lu.block_at.size() * 256 != bytes
+                    || part_sum(data, bytes, frame_no & 15) != c.parts[frame_no & 15]) {
+                    continue;
+                }
+                trx.active = false;
+                c.used = lu.used = frame_no;
+                if (lu.hash == c.hash && pages_unchanged(lu)) {
+                    if (out) {
+                        ++out->stats.uploads_same;
+                    }
+                    return;
+                }
+                put_blocks(lu, c);
+                // Its bytes are not looked at whole, so there are none to compare the next with.
+                last_upload_bytes -= lu.bytes.size();
+                lu.bytes.clear();
+                lu.hash = c.hash;
+                if (out) {
+                    out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
+                }
+                return;
+            }
+        }
         // For a frame nobody sees: later (up to 1 MB of it), unless it is what is there already.
         const bool waited_on = waits_on(trx);
         if (unseen && later_bytes + bytes > 1024 * 1024) {
@@ -773,6 +821,15 @@ struct Translator::Impl {
         if (cast != nullptr && cast->blocks.size() == bytes && it->second.block_at.size() * 256 == bytes) {
             LastUpload& lu = it->second;
             put_blocks(lu, *cast);
+            if (cast->from != data) {
+                cast->from = data;
+                cast->times = 0;
+            }
+            if (++cast->times == 32) {
+                for (std::uint32_t k = 0; k < 16; ++k) {
+                    cast->parts[k] = part_sum(data, bytes, k);
+                }
+            }
             if (!again) {
                 last_upload_bytes += bytes - lu.bytes.size();
                 lu.bytes.assign(data, data + bytes);
@@ -796,16 +853,40 @@ struct Translator::Impl {
         if (bytes <= 256 * 1024) {
             LastUpload& lu = last_uploads[key];
             last_upload_bytes -= lu.bytes.size();
-            lu.bytes.assign(data, data + bytes);
+            lu.screen_bytes = place.to_screen ? bytes : 0;
+            if (place.to_screen) {
+                std::vector<std::uint8_t>().swap(lu.bytes);
+                for (std::uint32_t k = 0; k < 16; ++k) {
+                    lu.screen_parts[k] = part_sum(data, bytes, k);
+                }
+            } else {
+                lu.bytes.assign(data, data + bytes);
+            }
             lu.hash = h;
-            last_upload_bytes += bytes;
+            last_upload_bytes += lu.bytes.size();
             lu.pages.clear();
             for (std::uint32_t pg : pages_seen) {
                 lu.pages.emplace_back(pg, mem.page_gen[pg]);
             }
             lu.used = frame_no;
-            keep_cast(lu, h, place, bytes);
+            if (!place.to_screen) {
+                keep_cast(lu, h, place, bytes);
+            }
         }
+    }
+
+    // A sum over sixteen bytes of each 256, the k-th sixteen of them.
+    static std::uint32_t part_sum(const std::uint8_t* data, std::size_t bytes, std::uint32_t k) {
+        std::uint32_t h = 0x811C9DC5u + k;
+        for (std::size_t at = std::size_t{k} * 16; at + 16 <= bytes; at += 256) {
+            std::uint32_t w[4];
+            std::memcpy(w, data + at, 16);
+            h = (std::rotl(h, 5) ^ w[0]) * 0x9E3779B1u;
+            h = (std::rotl(h, 5) ^ w[1]) * 0x85EBCA77u;
+            h = (std::rotl(h, 5) ^ w[2]) * 0xC2B2AE3Du;
+            h = (std::rotl(h, 5) ^ w[3]) * 0x27D4EB2Fu;
+        }
+        return h;
     }
 
     // Its second time here: its blocks kept. Its first: its hash, for the oldest of eight.
@@ -823,7 +904,10 @@ struct Translator::Impl {
             block_bytes -= old->blocks.size();
             lu.casts.erase(old);
         }
-        lu.casts.push_back(LastUpload::Cast{h, frame_no, {}});
+        LastUpload::Cast now;
+        now.hash = h;
+        now.used = frame_no;
+        lu.casts.push_back(std::move(now));
     }
 
     // The blocks a transfer just put in the memory, when it is made of whole ones (LastUpload::casts).
