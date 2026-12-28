@@ -77,7 +77,7 @@ int openrac_xbox_pad(int port, unsigned short *buttons, unsigned char analog[4])
             openrac_xbox_console_toggle();
         both_before = both;
     }
-    /* Black and White together: the world's recorded cells or its direct drawing (to compare). */
+    /* Black and White together: the view's edges cut by the chip or by the processor (to compare). */
     {
         static int pair_before;
         const int pair = PRESSED(XINPUT_GAMEPAD_WHITE) && PRESSED(XINPUT_GAMEPAD_BLACK);

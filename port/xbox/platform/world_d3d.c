@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "openrac/xbox_console.h"
 #include "openrac/xbox_gs.h"
 #include "openrac/xbox_textures.h"
 
@@ -173,6 +174,22 @@ static int g_use_cells = 1;
  * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
  * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
 static volatile int g_debug; /* volatile: views 5-7 are set from a debugger */
+
+/* Who cuts what reaches behind the camera or far aside. 1: the chip. It works out its pixels in
+ * homogeneous coordinates, a corner behind the eye included, and with D3DDCC_CULLPRIMITIVE leaves
+ * out those behind the eye or nearer than the near plane (its CULL_IGNORE_W is there to turn that
+ * off). 0: the processor, as from boot36 to boot137 (the shader drops such triangles, clip_* draws
+ * what shows of them): half of Kerwan's drawing time. That was made against streaks seen before
+ * this depth mode was set and before the vertices kept by index were known of (both the same
+ * night). Black and White together switch, to compare on the console: the emulator shows no
+ * difference either way. g_chip_clips is what is asked for, g_chip_now what this frame does. */
+static volatile int g_chip_clips = 1;
+static int g_chip_now = 1;
+#define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
+#define NEAR_NONE (-1.0e30f) /* c8.y and c9.y with which the shader drops nothing */
+#define GUARD_NONE (-1.0e10f)
+static float guard_side(void) { return g_chip_now ? GUARD_NONE : 1.0f / GUARD; }
+
 /* Set from a debugger only: an instance not drawn (-1 none), and 1 to draw every shrub triangle
  * through the CPU clipping (none through the shader). */
 static volatile int g_debug_hide = -1, g_debug_shrub_cpu;
@@ -2694,7 +2711,7 @@ static float shine_of(uint32_t k, const float *mm) {
 /* What every shine is drawn with: blended over the moby, its depth tested and left as it is. */
 static void shine_begin(void) {
     /* The depth a little nearer (MobyProc's pull), so that the moby's own surface does not hide it. */
-    static const float pulled[4] = {3.0f, 1.0f / 3.0f, 1.0f, -1.0e-4f};
+    const float pulled[4] = {GUARD, guard_side(), 1.0f, -1.0e-4f};
     g_fade = 0x80;
     fade_state();
     D3DDevice_SetVertexShader(g_shader_shine);
@@ -2711,7 +2728,7 @@ static void shine_begin(void) {
 }
 
 static void shine_end(void) {
-    static const float plain[4] = {3.0f, 1.0f / 3.0f, 1.0f, 0.0f};
+    const float plain[4] = {GUARD, guard_side(), 1.0f, 0.0f};
     D3DDevice_SetVertexShaderConstant(95, plain, 1);
     D3DDevice_SetTexture(0, NULL);
     D3DDevice_SetVertexShader(g_shader_moby);
@@ -3549,10 +3566,11 @@ static int pvs_visible(unsigned word) {
     return byte >= 128 || !bit || (bit & (bit - 1)) || (g_w.mask[byte] & bit);
 }
 
-/* Black and White together: the recorded cells or the direct path (to compare). */
+/* Black and White together: who cuts at the edges of the view (g_chip_clips), to compare. */
 void openrac_xbox_world_toggle(void) {
-    g_use_cells = !g_use_cells;
-    openrac_xbox_log_info(g_use_cells ? "world: drawing the recorded cells" : "world: drawing directly");
+    g_chip_clips = !g_chip_clips;
+    openrac_xbox_console_say(g_chip_clips ? "Edges cut by the graphics chip (new)" : "Edges cut by the processor (as before)");
+    openrac_xbox_log_info(g_chip_clips ? "world: edges cut by the chip" : "world: edges cut by the processor");
 }
 
 /* The next debug view: from a debugger (it was Back and Black together until boot134). */
@@ -3596,7 +3614,6 @@ static DWORD g_fence, g_busy;
  * its view); half a unit cut the fronts of faces off in the close-ups, and the insides of the
  * heads showed (boot119). An eighth leaves the depth buffer finer than 0.05 at 300 units. */
 #define NEAR_PLANE 0.125f
-#define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
 #define CLIP_NEAR 0.13f   /* where the CPU clips, just inside both */
 #define CLIP_GUARD 2.95f
 
@@ -3650,6 +3667,10 @@ static void clip_camera(const openrac_gs_world *c) {
  * and have a part on screen). One wholly outside a wall has nothing to show: the chip drops all
  * of its triangles, and the clipping would only find that out triangle by triangle (the sky
  * behind the camera, the level behind it: most of a frame's clipping time, boot47). */
+static int leaves_guard(const float *centre, float radius);
+
+static int needs_clip(const float *centre, float radius) { return !g_chip_now && leaves_guard(centre, radius); }
+
 static int leaves_guard(const float *centre, float radius) {
     const float r = radius * 1.06f + 0.05f;
     int i, crosses = 0;
@@ -4757,7 +4778,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
         own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
         /* Its own command buffer, when it has one and stays inside the guard frustum. */
         run = g_w.inst_pb && g_w.inst_pb[ii] && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80
-              && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !leaves_guard(in->centre, in->radius);
+              && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !needs_clip(in->centre, in->radius);
         if (!run && g_debug == 0)
             ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
         if (!run && ran) {
@@ -4786,7 +4807,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
         }
         shader_matrix(in->matrix, NULL);
         g_fade = mesh_alpha;
-        if (leaves_guard(in->centre, in->radius)) {
+        if (needs_clip(in->centre, in->radius)) {
             /* Its dropped triangles are kept for the clipping after the pass. */
             const uint32_t from = g_drop_count;
             g_drop_full = 0;
@@ -4879,8 +4900,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         float much;
     } shining[OPENRAC_GS_MOBYS];
     uint32_t nshining = 0;
-    static const float guard_normal[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f},
-                       guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f};
+    static const float guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f}; /* cut at load: dropped as ever */
+    g_chip_now = g_chip_clips && g_debug == 0;
+    const float guard_normal[4] = {GUARD, guard_side(), 1.0f, 0.0f};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
     uint64_t tp, tn;
@@ -4976,7 +4998,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             for (k = 0; k < 4; ++k)
                 cam[i * 4 + k] = vp.m[k][i];
         cam[16] = 1.0f;
-        cam[17] = n_plane;
+        cam[17] = g_chip_now ? NEAR_NONE : n_plane;
         cam[18] = 0.0f;
         cam[19] = -1.0f;
         memcpy(g_cam_rows, cam, sizeof g_cam_rows);
@@ -5092,14 +5114,14 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             g_drop_full = 0;
             if (g_debug_shrub_cpu && in->kind == 2)
                 ;
-            else if (!sky && leaves_guard(in->centre, in->radius)) {
+            else if (!sky && needs_clip(in->centre, in->radius)) {
                 draw_mesh_guarded(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
                 guarded = 1;
             } else
                 draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
             /* Its dropped triangles, clipped, at once: the sky's must go under the level. Those
              * draw_mesh_guarded found are clipped without being tested again. */
-            if ((sky || leaves_guard(in->centre, in->radius) || (g_debug_shrub_cpu && in->kind == 2)) && !(g_debug == 3 && !sky)) {
+            if ((sky || needs_clip(in->centre, in->radius) || (g_debug_shrub_cpu && in->kind == 2)) && !(g_debug == 3 && !sky)) {
                 const DWORD *own = (const DWORD *)g_w.inst_c[in - g_w.instances];
                 if (!sky)
                     tint(0xFF800080u);
@@ -5236,7 +5258,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                                 * (pm->radius + sqrtf(dot3(pm->centre, pm->centre))) * 1.3f;
             int done;
             shader_matrix(m->matrix, NULL);
-            g_posed_guard = leaves_guard(&m->matrix[12], reach);
+            g_posed_guard = needs_clip(&m->matrix[12], reach);
             done = draw_posed(k, (const float(*)[12])c->joints[c->palette_first[v]], c->palette_joints[v], m->matrix);
             g_posed_guard = 0;
             if (done) {
@@ -5251,7 +5273,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                                       + m->matrix[2] * m->matrix[2]);
             const float reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
             shader_matrix(m->matrix, NULL);
-            if (leaves_guard(&m->matrix[12], reach)) {
+            if (needs_clip(&m->matrix[12], reach)) {
                 clipped_mobys[nclipped++] = v;
                 /* Without the triangles that are clipped below: the chip drew what it could of
                  * them, in front of everything (the lifts' long pistons on Novalis over their

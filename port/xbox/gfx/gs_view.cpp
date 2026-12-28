@@ -523,9 +523,21 @@ struct Translator::Impl {
         std::uint64_t hash = 0;  // of `bytes`
         std::vector<std::pair<std::uint32_t, std::uint32_t>> pages;  // page, its generation
         std::uint32_t used = 0;                                      // the frame it was last sent
+        // The pictures lately put in this place (a menu puts its fonts, frames and pictures in one
+        // place by turns, every frame). From its second time on a picture's 256-byte blocks are kept
+        // as they are in the memory, and copied there the next time, not worked out pixel by pixel.
+        // Only of whole blocks.
+        struct Cast {
+            std::uint64_t hash = 0;
+            std::uint32_t used = 0;
+            std::vector<std::uint8_t> blocks;
+        };
+        std::vector<Cast> casts;
+        std::vector<std::uint32_t> block_at;
     };
     std::unordered_map<u64, LastUpload> last_uploads;
     std::size_t last_upload_bytes = 0;
+    std::size_t block_bytes = 0;  // of LastUpload::casts, all of them: up to 512 KB
     std::vector<std::uint32_t> page_stamp = std::vector<std::uint32_t>(kPages, 0);
     std::uint32_t stamp = 0;
     std::vector<std::uint32_t> pages_seen;
@@ -621,6 +633,15 @@ struct Translator::Impl {
         const std::uint32_t across = std::max<std::uint32_t>((t.dbw * 64u + static_cast<std::uint32_t>(pt.pw) - 1) / static_cast<std::uint32_t>(pt.pw), 1);
         const std::uint32_t top = static_cast<std::uint32_t>(t.y0 / pt.ph), bottom = static_cast<std::uint32_t>((t.y0 + t.h - 1) / pt.ph);
         const std::uint32_t over = static_cast<std::uint32_t>((t.x0 + t.w - 1) / pt.pw);
+        // Within one row of pages, just those it is in: the pause menu sends its background a page at
+        // a time, and with the whole row taken for touched one page kept for later kept them all.
+        const int bits = pixel_bits(t.dpsm);
+        if (top == bottom && layout_of(t.dpsm) == t.dpsm && (bits == 32 || bits == 16 || bits == 8 || bits == 4)) {
+            const std::uint32_t row = top * (bits <= 8 ? std::max<std::uint32_t>(t.dbw / 2, 1) : t.dbw);
+            first = t.dbp + (row + static_cast<std::uint32_t>(t.x0 / pt.pw)) * 32;
+            last = t.dbp + (row + over) * 32 + 31;
+            return;
+        }
         first = t.dbp + top * across * 32;
         last = t.dbp + (bottom * across + std::max(over, across - 1) + 1) * 32 + 31;
     }
@@ -726,8 +747,10 @@ struct Translator::Impl {
             return;
         }
         it = last_uploads.find(key);  // (settle may have moved it)
-        const std::uint64_t h = hash_bytes(data, bytes);
-        if (it != last_uploads.end() && it->second.bytes.size() == bytes && it->second.hash == h) {
+        const bool again = it != last_uploads.end() && it->second.bytes.size() == bytes
+                           && std::memcmp(it->second.bytes.data(), data, bytes) == 0;
+        const std::uint64_t h = again ? it->second.hash : hash_bytes(data, bytes);
+        if (again) {
             bool same = true;
             for (const auto& pg : it->second.pages) {
                 same = same && mem.page_gen[pg.first] == pg.second;
@@ -741,8 +764,30 @@ struct Translator::Impl {
                 return;
             }
         }
+        LastUpload::Cast* cast = nullptr;
+        if (it != last_uploads.end()) {
+            for (LastUpload::Cast& c : it->second.casts) {
+                cast = c.hash == h ? &c : cast;
+            }
+        }
+        if (cast != nullptr && cast->blocks.size() == bytes && it->second.block_at.size() * 256 == bytes) {
+            LastUpload& lu = it->second;
+            put_blocks(lu, *cast);
+            if (!again) {
+                last_upload_bytes += bytes - lu.bytes.size();
+                lu.bytes.assign(data, data + bytes);
+                lu.hash = h;
+            }
+            lu.used = cast->used = frame_no;
+            trx.active = false;
+            if (out) {
+                out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
+            }
+            return;
+        }
         ++stamp;
         pages_seen.clear();
+        const Transfer place = trx;
         apply_pixels(data, bytes);
         if (out) {
             out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
@@ -759,6 +804,67 @@ struct Translator::Impl {
                 lu.pages.emplace_back(pg, mem.page_gen[pg]);
             }
             lu.used = frame_no;
+            keep_cast(lu, h, place, bytes);
+        }
+    }
+
+    // Its second time here: its blocks kept. Its first: its hash, for the oldest of eight.
+    void keep_cast(LastUpload& lu, std::uint64_t h, const Transfer& place, std::size_t bytes) {
+        for (LastUpload::Cast& c : lu.casts) {
+            if (c.hash == h) {
+                c.used = frame_no;
+                take_blocks(lu, c, place, bytes);
+                return;
+            }
+        }
+        if (lu.casts.size() >= 8) {
+            auto old = std::min_element(lu.casts.begin(), lu.casts.end(),
+                                        [](const LastUpload::Cast& a, const LastUpload::Cast& b) { return a.used < b.used; });
+            block_bytes -= old->blocks.size();
+            lu.casts.erase(old);
+        }
+        lu.casts.push_back(LastUpload::Cast{h, frame_no, {}});
+    }
+
+    // The blocks a transfer just put in the memory, when it is made of whole ones (LastUpload::casts).
+    void take_blocks(LastUpload& lu, LastUpload::Cast& c, const Transfer& t, std::size_t bytes) {
+        const int bits = pixel_bits(t.dpsm);
+        if (layout_of(t.dpsm) != t.dpsm || (bits != 4 && bits != 8 && bits != 16 && bits != 32)) {
+            return;
+        }
+        const int bw = bits == 4 ? 32 : bits == 32 ? 8 : 16, bh = bits <= 8 ? 16 : 8;
+        if (t.x0 % bw != 0 || t.w % bw != 0 || t.y0 % bh != 0 || t.h % bh != 0
+            || bytes != static_cast<std::size_t>(t.w) * t.h * bits / 8 || block_bytes - c.blocks.size() + bytes > 512 * 1024) {
+            return;
+        }
+        lu.block_at.clear();
+        for (int y = t.y0; y < t.y0 + t.h; y += bh) {
+            for (int x = t.x0; x < t.x0 + t.w; x += bw) {
+                lu.block_at.push_back((Memory::nibble_fast(t.dpsm, x, y, t.dbp, t.dbw) / 2) & (kMemBytes - 1) & ~255u);
+            }
+        }
+        block_bytes -= c.blocks.size();
+        c.blocks.resize(lu.block_at.size() * 256);
+        block_bytes += c.blocks.size();
+        for (std::size_t i = 0; i < lu.block_at.size(); ++i) {
+            std::memcpy(&c.blocks[i * 256], &mem.bytes[lu.block_at[i]], 256);
+        }
+    }
+
+    // The same transfer again, from them: the memory, its generations and the transfer's pages as
+    // apply_pixels would leave them.
+    void put_blocks(LastUpload& lu, const LastUpload::Cast& c) {
+        ++mem.gen;
+        for (std::size_t i = 0; i < lu.block_at.size(); ++i) {
+            std::uint8_t* to = &mem.bytes[lu.block_at[i]];
+            if (std::memcmp(to, &c.blocks[i * 256], 256) != 0) {
+                std::memcpy(to, &c.blocks[i * 256], 256);
+                mem.page_gen[lu.block_at[i] / kGenBytes] = mem.gen;
+            }
+        }
+        ++mem.gen;
+        for (auto& pg : lu.pages) {
+            pg.second = mem.page_gen[pg.first];
         }
     }
 
@@ -767,6 +873,9 @@ struct Translator::Impl {
         for (auto it = last_uploads.begin(); it != last_uploads.end();) {
             if (it->second.used + 120 < frame_no && &it->second != trx.last) {
                 last_upload_bytes -= it->second.bytes.size();
+                for (const LastUpload::Cast& c : it->second.casts) {
+                    block_bytes -= c.blocks.size();
+                }
                 it = last_uploads.erase(it);
             } else {
                 ++it;
