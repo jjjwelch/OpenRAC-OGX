@@ -1366,10 +1366,13 @@ openrac_host_fn openrac_guest_function(gaddr address) {
         openrac_host_fn fn;
         gaddr entry;  // the place follow_wrappers settled on
     };
-    OPENRAC_GUEST_TLS Kept kept[512];
+    // (512, by the address's low bits, until boot140: dozens of a level's functions shared a place with
+    // another and were looked up again on every call.)
+    constexpr unsigned kKeptBits = 11;
+    OPENRAC_GUEST_TLS Kept kept[1u << kKeptBits];
     const int overlay = g_functions.overlay_source != nullptr ? g_functions.overlay_source() : g_functions.overlay;
     const unsigned generation = g_answer_generation.load(std::memory_order_relaxed) + 1;
-    Kept& k = kept[(address >> 2) & 511];
+    Kept& k = kept[(address * 2654435761u) >> (32 - kKeptBits)];
     if (k.generation == generation && k.address == address && k.overlay == overlay) {
         // Noted as follow_wrappers does: a function that stands for several places asks which it
         // was called at (openrac_guest_entry). Left stale here, each call but an address's first

@@ -62,10 +62,19 @@ u32 div(u32 a, u32 b) {
         return sign;
     }
 
+#if defined(__i386__)
+    // The same quotient by the processor's own division of 64 bits by 32: it fits (below 2^25), and
+    // the library's general 64-bit division takes several times as long.
+    const u32 ma = (a & 0x7f'ffff) | 0x80'0000, mb = (b & 0x7f'ffff) | 0x80'0000;
+    u32 quotient = 0, rest = 0;
+    __asm__("divl %4" : "=a"(quotient), "=d"(rest) : "a"(ma << 24), "d"(ma >> 8), "rm"(mb) : "cc");
+    return detail::pack32(sign, quotient, exponent(a) - exponent(b) + 127 - 1);
+#else
     const u64 q = (mantissa(a) << 24) / mantissa(b);  // in [2^23, 2^25)
 
     // Bit 23 of `q` is worth 2^(ea - eb - 1), as `a` was shifted by 24, not 23; 127 is the bias.
     return pack(sign, q, exponent(a) - exponent(b) + 127 - 1);
+#endif
 }
 
 u32 sqrt(u32 x) {
