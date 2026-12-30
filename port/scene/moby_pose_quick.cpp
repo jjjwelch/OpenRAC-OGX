@@ -136,7 +136,8 @@ void modify(Local& l, const std::uint8_t* node) {
 }  // namespace
 
 int quick_moby_pose(
-    const std::uint8_t* ram, std::size_t size, std::uint32_t moby, bool bind, float* out, int room
+    const std::uint8_t* ram, std::size_t size, std::uint32_t moby, bool bind, float* out, int room,
+    const float** alone
 ) {
     const Memory m{ram, size};
     const std::uint8_t* record = m.at(moby, 0x100);
@@ -372,6 +373,9 @@ int quick_moby_pose(
         }
     }
 
+    if (alone != nullptr) {
+        *alone = reinterpret_cast<const float*>(pose);
+    }
     return good == 0xF ? n : -1;
 }
 

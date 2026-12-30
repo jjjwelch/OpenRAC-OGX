@@ -92,14 +92,21 @@ bool place(const float* pose, int joints, int j, const std::array<float, 4>& p, 
     return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]) && std::isfinite(out[3]);
 }
 
+// The frame begin_shadows was given.
+struct {
+    const std::uint8_t* ram;
+    std::size_t ram_size;
+    std::uint32_t directions;
+    renderer::Mat4 view;  // the depth alone is asked of it, less than 0 ahead
+    openrac_gs_world* world;
+} g_now;
+
 }  // namespace
 
-void read_shadows(
-    const std::uint8_t* ram, std::size_t ram_size, std::uint32_t directions, const std::vector<MobyDraw>& mobys,
-    const Camera& cam, openrac_gs_world& world
+void begin_shadows(
+    const std::uint8_t* ram, std::size_t ram_size, std::uint32_t directions, const Camera& cam, openrac_gs_world& world
 ) {
-    const std::span<const std::uint8_t> span(ram, ram_size);
-    renderer::Mat4 view{};  // the depth alone is asked of it, less than 0 ahead
+    renderer::Mat4 view{};
     float eye = 0.0f;
 
     world.shadow_count = world.capsule_count = 0;
@@ -109,63 +116,71 @@ void read_shadows(
     }
     view[14] = eye;
     view[15] = 1.0f;
+    g_now = {ram, ram_size, directions, view, &world};
+}
 
-    for (const MobyDraw& m : mobys) {
-        if (world.shadow_count == OPENRAC_GS_SHADOWS) {
+void add_shadow(const MobyDraw& m, const float* pose, int joints) {
+    const auto& [ram, ram_size, directions, view, to] = g_now;
+    openrac_gs_world& world = *to;
+    const std::span<const std::uint8_t> span(ram, ram_size);
+
+    if (world.shadow_count == OPENRAC_GS_SHADOWS) {
+        return;
+    }
+    const std::uint32_t cls = word(ram, m.address + 0x24);
+    if (cls == 0 || cls + 0x48 > ram_size || ram[cls + 0xF] == 0) {
+        return;
+    }
+    const auto state = scene::moby_shadow_state(span, m.address, directions, view);
+    if (!state.enabled) {
+        return;
+    }
+    const Block* block = block_of(ram, ram_size, cls);
+    if (block == nullptr || block->parts.empty()) {
+        return;
+    }
+    if (pose == nullptr) {
+        static float made[kJoints * 16];
+        joints = scene::quick_moby_pose(ram, ram_size, m.address, false, made, kJoints);
+        pose = made;
+    }
+    if (joints <= 0) {
+        return;
+    }
+    openrac_gs_shadow& s = world.shadows[world.shadow_count];
+    s.first = world.capsule_count;
+    for (const auto& part : block->parts) {
+        if (world.capsule_count == OPENRAC_GS_CAPSULES) {
             break;
         }
-        const std::uint32_t cls = word(ram, m.address + 0x24);
-        if (cls == 0 || cls + 0x48 > ram_size || ram[cls + 0xF] == 0) {
-            continue;
-        }
-        const auto state = scene::moby_shadow_state(span, m.address, directions, view);
-        if (!state.enabled) {
-            continue;
-        }
-        const Block* block = block_of(ram, ram_size, cls);
-        if (block == nullptr || block->parts.empty()) {
-            continue;
-        }
-        static float pose[kJoints * 16];
-        const int joints = scene::quick_moby_pose(ram, ram_size, m.address, false, pose, kJoints);
-        if (joints <= 0) {
-            continue;
-        }
-        openrac_gs_shadow& s = world.shadows[world.shadow_count];
-        s.first = world.capsule_count;
-        for (const auto& part : block->parts) {
-            if (world.capsule_count == OPENRAC_GS_CAPSULES) {
-                break;
+        openrac_gs_capsule& c = world.capsules[world.capsule_count];
+        if (const auto* sphere = std::get_if<assets::rac1::ShadowSphere>(&part)) {
+            if (!place(pose, joints, sphere->joint, sphere->centre, m.matrix, state.scale, c.a)) {
+                continue;
             }
-            openrac_gs_capsule& c = world.capsules[world.capsule_count];
-            if (const auto* sphere = std::get_if<assets::rac1::ShadowSphere>(&part)) {
-                if (!place(pose, joints, sphere->joint, sphere->centre, m.matrix, state.scale, c.a)) {
-                    continue;
-                }
-                std::memcpy(c.b, c.a, sizeof c.b);
-                c.segments[0] = c.segments[1] = sphere->segments;
-            } else {
-                const auto& capsule = std::get<assets::rac1::ShadowCapsule>(part);
-                if (!place(pose, joints, capsule.joints[0], capsule.a, m.matrix, state.scale, c.a)
-                    || !place(pose, joints, capsule.joints[1], capsule.b, m.matrix, state.scale, c.b)) {
-                    continue;
-                }
-                c.segments[0] = capsule.segments[0];
-                c.segments[1] = capsule.segments[1];
+            std::memcpy(c.b, c.a, sizeof c.b);
+            c.segments[0] = c.segments[1] = sphere->segments;
+        } else {
+            const auto& capsule = std::get<assets::rac1::ShadowCapsule>(part);
+            if (!place(pose, joints, capsule.joints[0], capsule.a, m.matrix, state.scale, c.a)
+                || !place(pose, joints, capsule.joints[1], capsule.b, m.matrix, state.scale, c.b)) {
+                continue;
             }
-            ++world.capsule_count;
+            c.segments[0] = capsule.segments[0];
+            c.segments[1] = capsule.segments[1];
         }
-        s.count = world.capsule_count - s.first;
-        if (s.count == 0) {
-            continue;
-        }
-        for (std::size_t k = 0; k < 3; ++k) {
-            s.direction[k] = state.extrusion[k];
-        }
-        s.low = state.heights[0];
-        s.high = state.heights[1];
-        ++world.shadow_count;
+        ++world.capsule_count;
     }
+    s.count = world.capsule_count - s.first;
+    if (s.count == 0) {
+        return;
+    }
+    for (std::size_t k = 0; k < 3; ++k) {
+        s.direction[k] = state.extrusion[k];
+    }
+    s.low = state.heights[0];
+    s.high = state.heights[1];
+    ++world.shadow_count;
 }
 
 }  // namespace openrac::gsview

@@ -112,12 +112,14 @@ void pose_mobys(
     };
     static Pick picks[OPENRAC_GS_MOBYS];
     static Pose* poses[OPENRAC_GS_MOBYS];
+    static bool shadowed[OPENRAC_GS_MOBYS];  // its shadow seen to, with its pose at hand
     std::uint32_t n = 0;
     const std::uint64_t now = ++g_pose_frame;
     const std::uint32_t count = std::min<std::uint32_t>(static_cast<std::uint32_t>(mobys.size()), OPENRAC_GS_MOBYS);
     for (std::uint32_t i = 0; i < count; ++i) {
         const MobyDraw& m = mobys[i];
         poses[i] = nullptr;
+        shadowed[i] = false;
         // Only classes the level's file can pose (no use working a palette out for the rest).
         if (!openrac_xbox_world_skinned(g_world.level, m.class_id)) {
             continue;
@@ -146,8 +148,13 @@ void pose_mobys(
         const std::uint32_t i = picks[k].index;
         Pose& p = *poses[i];
         static float quick[OPENRAC_GS_POSE_JOINTS * 16];
-        const int made = openrac::scene::quick_moby_pose(ram, ram_size, mobys[i].address, true, quick, OPENRAC_GS_POSE_JOINTS);
+        const float* alone = nullptr;
+        const int made = openrac::scene::quick_moby_pose(ram, ram_size, mobys[i].address, true, quick, OPENRAC_GS_POSE_JOINTS, &alone);
         if (made > 0) {
+            if (!all) {
+                add_shadow(mobys[i], alone, made);
+                shadowed[i] = true;
+            }
             p.made = now;
             p.joints.resize(static_cast<std::size_t>(made) * 12);
             for (int j = 0; j < made; ++j) {
@@ -182,6 +189,12 @@ void pose_mobys(
                     p.joints.push_back(j[r][c] * unit);
                 }
             }
+        }
+    }
+    // (None in a flight.)
+    for (std::uint32_t i = 0; !all && i < count; ++i) {
+        if (!shadowed[i]) {
+            add_shadow(mobys[i], nullptr, 0);
         }
     }
     // Into the frame, in the order of their turns (the hero first), as far as there is room.
@@ -1225,10 +1238,8 @@ extern "C" void openrac_gsview_frame(
                 o.fade = fade ? std::min<unsigned>((static_cast<unsigned>(*fade) * b[0x23]) >> 7, 0x80u) : 0u;
             }
         }
+        begin_shadows(ram, ram_size, OPENRAC_DATA(0x001CAE00u), cam, g_world);
         pose_mobys(ram, ram_size, mobys, cam, flight);
-        if (!flight) {
-            read_shadows(ram, ram_size, OPENRAC_DATA(0x001CAE00u), mobys, cam, g_world);
-        }
         // The shrubs the game hides: a class it leaves out, a shrub whose draw distance it
         // zeroes (ShrubProc's two switches). The level file draws every shrub it has otherwise;
         // the renderer culls by the view itself. boot84 replayed all of ShrubProc here: 3 ms of
@@ -1236,19 +1247,30 @@ extern "C" void openrac_gsview_frame(
         {
             const std::uint64_t s0 = cycles();
             static std::vector<std::uint8_t> hidden;
-            // Not in a flight, whose level's shrubs are half unloaded (boot110: 0.4 s a frame of it).
-            hidden.clear();
-            if (!flight) openrac::game::rac1::shrub_hidden_flags(
-                std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
-                openrac::game::rac1::shrub_class_table(false, g_world.level), hidden
-            );
-            const std::size_t n = hidden.size();
-            std::uint32_t drawn = 0;
-            g_world.shrub_count = n <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;
-            for (std::size_t i = 0; i < n && i < OPENRAC_GS_SHRUBS; ++i) {
-                g_world.shrub_alpha[i] = hidden[i] != 0 ? 0 : 0x80;
-                drawn += hidden[i] != 0 ? 0 : 1;
+            // Looked at every fourth picture: a thousand of them lie all over the game's memory, and a
+            // level's do not change but for the odd one, now a tenth of a second later at most.
+            static int looked_level = -1000, looked_place = -1000;
+            static unsigned looked = 0;
+            static std::uint32_t looked_table = 0, drawn = 0;
+            const std::uint32_t table = flight ? 0 : openrac::game::rac1::shrub_class_table(false, g_world.level);
+            if (flight || looked_level != g_world.level || looked_place != place || looked_table != table || (++looked & 3) == 0) {
+                // Not in a flight, whose level's shrubs are half unloaded (boot110: 0.4 s a frame of it).
+                hidden.clear();
+                if (!flight) openrac::game::rac1::shrub_hidden_flags(
+                    std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
+                    table, hidden
+                );
+                looked_level = flight || hidden.empty() ? -1000 : g_world.level;
+                looked_place = place;
+                looked_table = table;
+                drawn = 0;
+                for (std::size_t i = 0; i < hidden.size() && i < OPENRAC_GS_SHRUBS; ++i) {
+                    g_world.shrub_alpha[i] = hidden[i] != 0 ? 0 : 0x80;
+                    drawn += hidden[i] != 0 ? 0 : 1;
+                }
             }
+            const std::size_t n = hidden.size();
+            g_world.shrub_count = n <= OPENRAC_GS_SHRUBS ? static_cast<std::uint32_t>(n) : 0;
             if (n != 0) {
                 g_shrubs_drawn += drawn;
                 g_shrubs_held += n;
