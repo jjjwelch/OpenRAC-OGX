@@ -4853,6 +4853,39 @@ static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float
     return n[0] + n[1];
 }
 
+/* One instance drawn directly, its shader set. */
+static void draw_word(uint32_t ii, int own_colours, uint32_t mesh_alpha, int phase) {
+    const XlvInstance *in = &g_w.instances[ii];
+    shader_matrix(in->matrix, NULL);
+    g_fade = mesh_alpha;
+    if (needs_clip(in->centre, in->radius)) {
+        /* Its dropped triangles are kept for the clipping after the pass. */
+        const uint32_t from = g_drop_count;
+        g_drop_full = 0;
+        draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
+        if (g_jobs_count == g_jobs_cap) {
+            const uint32_t cap = g_jobs_cap ? g_jobs_cap * 2 : 512;
+            ClipJob *grown = (ClipJob *)realloc(g_jobs, cap * sizeof *g_jobs);
+            if (grown) {
+                g_jobs = grown;
+                g_jobs_cap = cap;
+            }
+        }
+        if (g_jobs_count < g_jobs_cap) {
+            ClipJob *job = &g_jobs[g_jobs_count++];
+            job->ii = ii;
+            job->first = from;
+            job->count = g_drop_count - from;
+            /* Not all recorded (memory), or the debugger's view that clips all of a
+             * shrub: tested again, triangle by triangle. */
+            job->again = g_drop_full || (g_debug_shrub_cpu && phase);
+        }
+    } else {
+        draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
+    }
+    g_fade = 0x80;
+}
+
 static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     const uint32_t from = !g_w.wcull || pass == 0 ? 0 : pass == 1 ? g_w.word_shrubs_from : g_w.word_glass_from;
     const uint32_t to = !g_w.wcull || pass == 2 ? g_w.word_count : pass == 0 ? g_w.word_shrubs_from : g_w.word_glass_from;
@@ -4865,6 +4898,11 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     const int seen = pass == 0 && g_w.wcull && g_w.word_bits;
     const uint32_t count = seen ? words_seen(c, side_r, side_hx, side_hy) : to - from;
     uint32_t nth;
+    /* Those drawn directly (fading, or with no buffer), after the buffers of the pass: between two
+     * buffers each had all the state and the programs sent again twice (over 100 programs a picture
+     * where the camera has a dozen fading plants near it). */
+    static struct { uint32_t ii; uint16_t alpha, colours; } later[1024];
+    uint32_t nlater = 0;
     g_shrub_pass = phase;
     current_decl = -1;
     for (nth = 0; nth < count; ++nth) {
@@ -5007,6 +5045,12 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
               && (g_chip_now || !leaves_guard(in->centre, in->radius));
         if (!run && g_debug == 0)
             ++g_run_miss[pb ? 1 : 0];
+        if (!run && pass < 2 && nlater < sizeof later / sizeof later[0]) {
+            later[nlater].ii = ii;
+            later[nlater].alpha = (uint16_t)mesh_alpha;
+            later[nlater++].colours = (uint16_t)own_colours;
+            continue;
+        }
         if (!run && ran) {
             /* What the buffers left the device holding, set again directly. */
             record_start();
@@ -5031,35 +5075,29 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             ++g_words_drawn;
             continue;
         }
-        shader_matrix(in->matrix, NULL);
-        g_fade = mesh_alpha;
-        if (needs_clip(in->centre, in->radius)) {
-            /* Its dropped triangles are kept for the clipping after the pass. */
-            const uint32_t from = g_drop_count;
-            g_drop_full = 0;
-            draw_mesh_guarded(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, in->matrix, 0);
-            if (g_jobs_count == g_jobs_cap) {
-                const uint32_t cap = g_jobs_cap ? g_jobs_cap * 2 : 512;
-                ClipJob *grown = (ClipJob *)realloc(g_jobs, cap * sizeof *g_jobs);
-                if (grown) {
-                    g_jobs = grown;
-                    g_jobs_cap = cap;
-                }
-            }
-            if (g_jobs_count < g_jobs_cap) {
-                ClipJob *job = &g_jobs[g_jobs_count++];
-                job->ii = ii;
-                job->first = from;
-                job->count = g_drop_count - from;
-                /* Not all recorded (memory), or the debugger's view that clips all of a
-                 * shrub: tested again, triangle by triangle. */
-                job->again = g_drop_full || (g_debug_shrub_cpu && phase);
-            }
-        } else {
-            draw_mesh(&g_w.meshes[in->mesh], own_colours ? g_w.colour_stream_first[ii] : ~0u, 0);
-        }
-        g_fade = 0x80;
+        draw_word(ii, own_colours, mesh_alpha, phase);
         ++g_words_drawn;
+    }
+    if (nlater) {
+        int colours;
+        if (ran) {
+            record_start();
+            forget_state();
+            D3DDevice_SetVertexShader(g_shader_own);
+            ran = 0;
+        }
+        for (colours = 0; colours < 2; ++colours) {
+            int set = 0;
+            for (nth = 0; nth < nlater; ++nth) {
+                if (later[nth].colours != colours)
+                    continue;
+                if (!set)
+                    D3DDevice_SetVertexShader(colours ? g_shader_inst : g_shader_own);
+                set = 1;
+                draw_word(later[nth].ii, colours, later[nth].alpha, phase);
+                ++g_words_drawn;
+            }
+        }
     }
     if (ran) {
         record_start();
