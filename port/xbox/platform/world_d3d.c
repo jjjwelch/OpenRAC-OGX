@@ -111,7 +111,7 @@ static struct {
     /* The first pass's part of word_list is in the order of the visibility words' bits: where each
      * bit's start, and in the last place those of no bit (always looked at). NULL: in no order. */
     uint32_t *word_bits;
-    struct WordSeen { uint32_t v; D3DPushBuffer *pb; } *word_seen; /* this frame's (words_seen) */
+    struct WordSeen { uint32_t ii, colours; D3DPushBuffer *pb; } *word_seen; /* this frame's (words_seen) */
     uint32_t *sky_list, sky_list_count; /* the sky's instances */
     uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
     uint32_t shrub_total;           /* the level's shrubs, in the game's order */
@@ -3778,6 +3778,7 @@ typedef struct {
 
 static ClipVertex g_clip[3 * 1024];
 static uint32_t g_clip_count, g_clip_tris;
+static int g_clip_quads; /* what is in g_clip is quads, four corners each, not triangles */
 static uint32_t g_clip_rough, g_clip_exact; /* triangles looked at roughly and exactly, since the last report */
 
 /* This frame's camera for the clipping: right, up, forward rows and the eye. */
@@ -3848,13 +3849,16 @@ static DWORD lerp_colour(DWORD a, DWORD b, float t) {
 }
 
 static void clip_flush(const XlvSubmesh *sub, int sky) {
-    if (g_clip_count == 0)
+    if (g_clip_count == 0) {
+        g_clip_quads = 0;
         return;
+    }
     if (sub) /* NULL: a world quad's, its state set */
         submesh_state(sub, sky);
-    D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, g_clip_count, g_clip, sizeof(ClipVertex));
-    g_clip_tris += g_clip_count / 3;
+    D3DDevice_DrawVerticesUP(g_clip_quads ? D3DPT_QUADLIST : D3DPT_TRIANGLELIST, g_clip_count, g_clip, sizeof(ClipVertex));
+    g_clip_tris += g_clip_quads ? g_clip_count / 2 : g_clip_count / 3;
     g_clip_count = 0;
+    g_clip_quads = 0;
     ++g_draws;
 }
 
@@ -4541,8 +4545,10 @@ static void world_shadows(const openrac_gs_world *c) {
     if (!openrac_xbox_shadows)
         return;
     for (i = 0; i < c->shadow_count && i < OPENRAC_GS_SHADOWS; ++i) {
-        const float *p;
-        const uint32_t n = openrac_xbox_shadow_volume(c, &c->shadows[i], &p);
+        /* Its outlines' corners, near and far, and the volumes' surface as one strip of them. */
+        const float *p, *strip;
+        uint32_t length;
+        const uint32_t n = openrac_xbox_shadow_volume(c, &c->shadows[i], &p, &strip, &length);
         float sx0 = 640.0f, sy0 = 480.0f, sx1 = 0.0f, sy1 = 0.0f;
         for (k = 0; k < n; ++k) {
             const float d[3] = {p[k * 3] - c->eye[0], p[k * 3 + 1] - c->eye[1], p[k * 3 + 2] - c->eye[2]};
@@ -4585,11 +4591,11 @@ static void world_shadows(const openrac_gs_world *c) {
         }
         D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CW);
         D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_INCR);
-        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, n, p, 12);
+        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLESTRIP, length, strip, 12);
         D3DDevice_SetRenderState(D3DRS_CULLMODE, D3DCULL_CCW);
         D3DDevice_SetRenderState(D3DRS_STENCILPASS, D3DSTENCILOP_DECR);
-        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLELIST, n, p, 12);
-        g_shadow_corners += n;
+        D3DDevice_DrawVerticesUP(D3DPT_TRIANGLESTRIP, length, strip, 12);
+        g_shadow_corners += length;
         g_draws += 2;
         x0 = sx0 < x0 ? sx0 : x0;
         x1 = sx1 > x1 ? sx1 : x1;
@@ -4636,19 +4642,61 @@ static void world_shadows(const openrac_gs_world *c) {
     forget_state();
 }
 
+/* to_view and clip_distance's five tests of a corner, four numbers at a time. */
+typedef struct {
+    __m128 eye, c[3];  /* the camera's place; its right, up and forward by columns */
+    __m128 half;       /* the clipping's half widths a unit deep: x, x, y, y */
+    __m128 flip;       /* the signs -x, +x, -y, +y */
+    __m128 drop, nearest; /* `dropped`: the shader's half widths, x and y; the near planes */
+} ViewQuick;
+
+static void view_quick(ViewQuick *q) {
+    int k;
+    q->eye = _mm_setr_ps(g_cc.eye[0], g_cc.eye[1], g_cc.eye[2], 0.0f);
+    for (k = 0; k < 3; ++k)
+        q->c[k] = _mm_setr_ps(g_cc.r[k], g_cc.u[k], g_cc.f[k], 0.0f);
+    q->half = _mm_setr_ps(CLIP_GUARD * g_cc.tx, CLIP_GUARD * g_cc.tx, CLIP_GUARD * g_cc.ty, CLIP_GUARD * g_cc.ty);
+    q->flip = _mm_setr_ps(-0.0f, 0.0f, -0.0f, 0.0f);
+    q->drop = _mm_setr_ps(GUARD * g_cc.tx, GUARD * g_cc.ty, 1.0e30f, 1.0e30f);
+    q->nearest = _mm_setr_ps(CLIP_NEAR, NEAR_PLANE, -1.0e30f, -1.0e30f);
+}
+
+/* A place in view space: right, up, forward, 0. */
+static __inline __m128 view_of(const ViewQuick *q, const float *p) {
+    const __m128 d = _mm_sub_ps(_mm_movelh_ps(_mm_loadl_pi(_mm_setzero_ps(), (const __m64 *)p), _mm_load_ss(p + 2)), q->eye);
+    return _mm_add_ps(_mm_add_ps(_mm_mul_ps(_mm_shuffle_ps(d, d, 0x00), q->c[0]), _mm_mul_ps(_mm_shuffle_ps(d, d, 0x55), q->c[1])),
+                      _mm_mul_ps(_mm_shuffle_ps(d, d, 0xAA), q->c[2]));
+}
+
+/* The planes it is past, a bit each: near, then the four sides; bit 8: the shader drops it. */
+static __inline int planes_past(const ViewQuick *q, __m128 v) {
+    const __m128 z = _mm_shuffle_ps(v, v, 0xAA);
+    const __m128 side = _mm_add_ps(_mm_mul_ps(z, q->half), _mm_xor_ps(_mm_shuffle_ps(v, v, 0x50), q->flip));
+    const __m128 wide = _mm_andnot_ps(_mm_set1_ps(-0.0f), v);
+    const int close = _mm_movemask_ps(_mm_cmplt_ps(z, q->nearest));
+    const int out = _mm_movemask_ps(_mm_cmplt_ps(side, _mm_setzero_ps()));
+    const int drop = _mm_movemask_ps(_mm_cmpgt_ps(wide, _mm_mul_ps(z, q->drop))) & 3;
+    return (close & 1) | out << 1 | ((close & 2) | drop ? 0x100 : 0);
+}
+
 /* openrac_gs_world's quads: clipped here (a quad may reach past the camera), drawn like the
  * clipped triangles, a run of one look at a time. No fog, as the game sends none with them. */
 static void world_quads(const openrac_gs_world *c) {
     const openrac_gs_draw *look = NULL;
     uint32_t i;
     int k, ready = 0;
+    ViewQuick quick;
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
     clip_fixed();
+    view_quick(&quick);
     for (i = 0; i < c->quad_count; ++i) {
         const openrac_gs_quad *q = &c->quads[i];
         Corner at[4], tri[3];
+        __builtin_prefetch(q + 2, 0, 0);
+        __builtin_prefetch((const char *)(q + 2) + 64, 0, 0);
+        __builtin_prefetch((const char *)(q + 2) + 128, 0, 0);
         if (!look || !same_look(look, &q->state)) {
             clip_flush(NULL, 0);
             look = &q->state;
@@ -4656,6 +4704,44 @@ static void world_quads(const openrac_gs_world *c) {
         }
         if (!ready)
             continue;
+        {
+            /* Most are wholly in view, or wholly past one of its sides: no triangle to clip. */
+            int any = 0, all = 31;
+            __m128 far4 = _mm_setzero_ps();
+            for (k = 0; k < 4; ++k) {
+                const __m128 v = view_of(&quick, q->corner[k]);
+                const int out = planes_past(&quick, v);
+                far4 = _mm_max_ps(far4, v);
+                any |= out;
+                all &= out;
+            }
+            if (_mm_cvtss_f32(_mm_shuffle_ps(far4, far4, 0xAA)) <= 1950.0f) {
+                if (all)
+                    continue;
+                if ((any & 31) == 0) {
+                    static const uint8_t round[4] = {1, 3, 2, 0};
+                    ClipVertex *o;
+                    if (!g_clip_quads || g_clip_count + 4 > sizeof g_clip / sizeof g_clip[0]) {
+                        clip_flush(NULL, 0);
+                        g_clip_quads = 1;
+                    }
+                    o = &g_clip[g_clip_count];
+                    g_clip_count += 4;
+                    for (k = 0; k < 4; ++k, ++o) {
+                        const int r = round[k];
+                        o->x = q->corner[r][0];
+                        o->y = q->corner[r][1];
+                        o->z = q->corner[r][2];
+                        o->colour = q->colour[r];
+                        o->u = q->st[r][0];
+                        o->v = q->st[r][1];
+                    }
+                    continue;
+                }
+            }
+            if (g_clip_quads)
+                clip_flush(NULL, 0);
+        }
         for (k = 0; k < 4; ++k) {
             at[k].v.x = q->corner[k][0];
             at[k].v.y = q->corner[k][1];
@@ -4684,30 +4770,6 @@ static void world_quads(const openrac_gs_world *c) {
                 }
             }
         }
-        {
-            /* Most are wholly in view, or wholly past one of its sides: no triangle to clip. */
-            int any = 0, all = 31, plane;
-            for (k = 0; k < 4; ++k) {
-                int out = 0;
-                for (plane = 0; plane < 5; ++plane)
-                    out |= (clip_distance(plane, at[k].view) < 0.0f) << plane;
-                any |= out;
-                all &= out;
-            }
-            if (all)
-                continue;
-            if (!any) {
-                if (g_clip_count + 6 > sizeof g_clip / sizeof g_clip[0])
-                    clip_flush(NULL, 0);
-                g_clip[g_clip_count++] = at[0].v;
-                g_clip[g_clip_count++] = at[1].v;
-                g_clip[g_clip_count++] = at[2].v;
-                g_clip[g_clip_count++] = at[1].v;
-                g_clip[g_clip_count++] = at[2].v;
-                g_clip[g_clip_count++] = at[3].v;
-                continue;
-            }
-        }
         memcpy(tri, at, sizeof tri);
         clip_corners(tri, NULL, 0);
         memcpy(tri, at + 1, sizeof tri);
@@ -4727,10 +4789,12 @@ static void clip_shader(void);
 static void world_strips(const openrac_gs_world *c) {
     Corner at[3];
     uint32_t i, k;
+    ViewQuick quick;
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
     clip_shader();
+    view_quick(&quick);
     for (i = 0; i < c->strip_count; ++i) {
         const openrac_gs_draw *s = &c->strips[i];
         const openrac_gs_strip_vertex *v = c->strip_vertices + s->first;
@@ -4738,14 +4802,9 @@ static void world_strips(const openrac_gs_world *c) {
         if (s->first + s->count > c->strip_vertex_count)
             continue;
         for (k = 0; k < s->count && (all || !any); ++k) {
-            Corner o;
-            int out = 0, plane;
-            memcpy(&o.v, &v[k], sizeof o.v);
-            to_view(&o);
-            for (plane = 0; plane < 5; ++plane)
-                out |= (clip_distance(plane, o.view) < 0.0f) << plane;
+            const int out = planes_past(&quick, view_of(&quick, &v[k].x));
             all &= out;
-            any |= out | dropped(o.view);
+            any |= out;
         }
         if (all || !openrac_xbox_gs_quad_state(s))
             continue; /* wholly past one side, or its texture is not here yet */
@@ -4843,7 +4902,8 @@ static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float
             if (!g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach)
                 continue;
             to = w->colours ? &own[n[1]++] : &out[n[0]++];
-            to->v = (uint32_t)(w - g_w.wcull);
+            to->ii = w->ii;
+            to->colours = w->colours;
             to->pb = g_w.inst_pb ? g_w.inst_pb[w->ii] : NULL;
             if (to->pb)
                 __builtin_prefetch(to->pb, 0, 0);
@@ -4906,10 +4966,11 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     g_shrub_pass = phase;
     current_decl = -1;
     for (nth = 0; nth < count; ++nth) {
-        const struct WordCull *const cull = g_w.wcull ? &g_w.wcull[seen ? g_w.word_seen[nth].v : from + nth] : NULL;
-        const uint32_t ii = cull ? cull->ii : g_w.word_list[from + nth];
+        /* (Of those seen, nothing is read a second time: their entries have left the cache by now.) */
+        const struct WordCull *const cull = g_w.wcull && !seen ? &g_w.wcull[from + nth] : NULL;
+        const uint32_t ii = seen ? g_w.word_seen[nth].ii : cull ? cull->ii : g_w.word_list[from + nth];
         D3DPushBuffer *const pb = seen ? g_w.word_seen[nth].pb : g_w.inst_pb ? g_w.inst_pb[ii] : NULL;
-        const int has_colours = cull ? (int)cull->colours : g_w.colour_stream_first[ii] != ~0u;
+        const int has_colours = seen ? (int)g_w.word_seen[nth].colours : cull ? (int)cull->colours : g_w.colour_stream_first[ii] != ~0u;
         const XlvInstance *in;
         int own_colours;
         uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */

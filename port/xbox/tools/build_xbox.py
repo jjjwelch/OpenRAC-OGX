@@ -90,6 +90,10 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "gen/overlays/shared/vu0_entity_transforms.c": ["-Dfunc_L02_00250C78=func_L02_00250C78__game"],
          # Replaced by xbox/game/glints.c, which calls it for the table's keeping.
          "gen/game/render/drawquad.c": ["-Dfunc_001F9478=func_001F9478__game"],
+         # Replaced by xbox/game/fastmath.c.
+         "gen/game/math/fastfunc.c": [f"-Dfunc_{a}=func_{a}__game" for a in (
+             "001F9EC0", "001F9EE8", "001FA1F8", "001FA218", "001FA238", "001FA540")],
+         "gen/game/render/mobyproc.c": ["-Dfunc_0020ED48=func_0020ED48__game"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
          "gen/overlays/shared/level_runtime_and_menus.c": [
              "-Dfunc_L00_00299250=openrac_xbox_level_play", "-Dfunc_L00_0029A300=openrac_xbox_level_scene",

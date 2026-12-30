@@ -111,6 +111,60 @@ static inline float fbits(uint32_t u) {
     return f;
 }
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+#include <xmmintrin.h>
+/* On the Xbox the chip's own arithmetic, with nothing asked of a result: the places, sizes and rows here
+ * are the world's (1024 units a side, x1024: products of four of them are far inside a float), and a
+ * moby with a broken sphere is left out before (unbounded). ps2float.h's quick versions ask of each
+ * whether it is out of the ordinary, with a call for when it is, which made the line query 49 KB of code
+ * and the primitives' 35 KB: three times the processor's instruction cache (boot141). */
+#define CHIP_INLINE static inline __attribute__((always_inline))
+CHIP_INLINE float fadd(float a, float b) {
+    return a + b;
+}
+
+CHIP_INLINE float fsub(float a, float b) {
+    return a - b;
+}
+
+CHIP_INLINE float fmul(float a, float b) {
+    return a * b;
+}
+
+/* The sign bit (-0 counts as negative). */
+CHIP_INLINE int neg(float f) {
+    return _mm_movemask_ps(_mm_set_ss(f)) & 1;
+}
+
+CHIP_INLINE int gtz(float f) {
+    return f > 0.0f;
+}
+
+/* The smaller and the larger, b where a is not a number (a clamp then ends at its bound). */
+CHIP_INLINE float fmin2(float a, float b) {
+    return _mm_cvtss_f32(_mm_min_ss(_mm_set_ss(a), _mm_set_ss(b)));
+}
+
+CHIP_INLINE float fmax2(float a, float b) {
+    return _mm_cvtss_f32(_mm_max_ss(_mm_set_ss(a), _mm_set_ss(b)));
+}
+
+/* A zero divisor, or a quotient too large: the largest number of its sign (the chip's own largest, for
+ * the unit's reads as not a number here). */
+CHIP_INLINE float fdiv(float a, float b) {
+    const float r = a / b;
+
+    return __builtin_expect(fabsf(r) <= FLT_MAX, 1) ? r : (fb(a) ^ fb(b)) >> 31 ? -FLT_MAX : FLT_MAX;
+}
+
+CHIP_INLINE float fsqrt(float a) {
+    return _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(fabsf(a))));
+}
+
+CHIP_INLINE int32_t ftoi0(float f) {
+    return _mm_cvttss_si32(_mm_set_ss(f));
+}
+#else
 /* The units' add, subtract and multiply: openrac/ps2float.h's (the model of assets/ps2_float.h):
  * the adder cuts the smaller operand to one bit below the larger one's last place (25 or more
  * places below, it is dropped whole) and every result is cut to 24 bits; an exponent of 0 is zero,
@@ -175,6 +229,7 @@ static inline float fsqrt(float a) {
 static inline int32_t ftoi0(float f) {
     return openrac_ps2_ftoi(f);
 }
+#endif
 
 /* A vector unit's xyz lanes, as host floats. */
 typedef struct {
@@ -500,6 +555,23 @@ static Vert* g_verts = g_verts_small;
 static Vert* g_verts_allocated;
 static size_t g_verts_capacity = 2048;
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+/* Most vertices are only asked which side of the query's box they lie on: their places are worked out
+ * for the triangles that come past that (cell_place). */
+#define PLACES_LATE 1
+#endif
+
+/* A vertex's outcode against [lo, hi], a byte an axis: bit 0 below, bit 1 above, by the sign of the
+ * sixteen-bit differences (psubh, which wraps). */
+static inline uint32_t outcode(int32_t x, int32_t y, int32_t z, const int16_t lo[3], const int16_t hi[3]) {
+    const uint32_t below = ((uint32_t)(x - lo[0]) >> 15 & 1) | ((uint32_t)(y - lo[1]) >> 7 & 0x100)
+                           | ((uint32_t)(z - lo[2]) << 1 & 0x10000);
+    const uint32_t above = ((uint32_t)(hi[0] - x) >> 14 & 2) | ((uint32_t)(hi[1] - y) >> 6 & 0x200)
+                           | ((uint32_t)(hi[2] - z) << 2 & 0x20000);
+
+    return below | above;
+}
+
 /* Makes the vertex scratch hold `count` entries; growth only when `allow_growth` or the arena is
  * expanded. 0 when it cannot. */
 static int ensure_verts(size_t count, int allow_growth) {
@@ -595,29 +667,36 @@ static int decode_vertices(const Cell* c, const int16_t lo[3], const int16_t hi[
     }
 
     g_vf2w = 0;
+#if defined(PLACES_LATE)
+    g_verts = g_verts_small;
+#endif
 
     /* Unpack each vertex word and note where it lies against the query box. */
     for (int i = 0; i < c->nv; ++i) {
         const uint32_t w = U32(c->vertices + 4 * (gaddr)i);
 
-        const int32_t f[3] =
-            {((int32_t)(w << 22)) >> 22, ((int32_t)(w << 12)) >> 22, ((int32_t)w) >> 20};
-        const int16_t h[3] = {(int16_t)(f[0] << 6), (int16_t)(f[1] << 6), (int16_t)(f[2] << 4)};
-        uint32_t code = 0;
+        /* x << 6, y << 6 and z << 4 as halfwords. */
+        const int32_t vx = (int16_t)(w << 6), vy = (int16_t)(w >> 4 & 0xFFC0), vz = (int16_t)(w >> 16 & 0xFFF0);
 
-        /* One outcode byte per axis: bit 0 below the box, bit 1 above it. */
-        for (int k = 0; k < 3; ++k) {
-            const int below = (int16_t)(h[k] - lo[k]) < 0;
-            const int above = (int16_t)(hi[k] - h[k]) < 0;
-
-            code |= (uint32_t)(below | (above << 1)) << (8 * k);
-        }
-
-        g_verts[i].p = v3((float)h[0], (float)h[1], (float)h[2]);
-        g_verts[i].code = code;
+        g_verts[i].code = outcode(vx, vy, vz, lo, hi);
+#if !defined(PLACES_LATE)
+        g_verts[i].p = v3((float)vx, (float)vy, (float)vz);
+#endif
     }
 
     return 1;
+}
+
+/* Where vertex i of the cell is, from its centre. */
+static inline V3 cell_place(const Cell* c, int i) {
+#if defined(PLACES_LATE)
+    const uint32_t w = U32(c->vertices + 4 * (gaddr)i);
+
+    return v3((float)(int16_t)(w << 6), (float)(int16_t)(w >> 4 & 0xFFC0), (float)(int16_t)(w >> 16 & 0xFFF0));
+#else
+    (void)c;
+    return g_verts[i].p;
+#endif
 }
 
 /* Triangle j of the cell walk: the faces as (v0, v1, v2), then the first nq again as (v0, v2,
@@ -944,6 +1023,69 @@ static inline int mesh_vert_quick(const __m128 rows[3], __m128 lo, __m128 hi, ga
 }
 #endif
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+/* The last two meshes' vertices as turned: a tick asks many queries about the ship or the platform the
+ * hero stands on, which has not moved between them. Known by the mesh and its rows; the vertices are
+ * the class's own, which do not change. */
+#define MESH_KEPT 512
+typedef struct {
+    gaddr verts;
+    int n, place;
+    float rows[9];
+    Vert v[MESH_KEPT] __attribute__((aligned(16)));
+} KeptMesh;
+static KeptMesh g_meshes[2];
+static int g_mesh_last;
+
+/* The vertices of the mesh in g_verts with their outcodes against [lo, hi], from a kept one or kept for
+ * the next. 0 when it is too large, or has a vertex out of the ordinary. */
+static int mesh_verts_kept(const MobyColl* c, int n, const V3 rs[3], const __m128 rows[3], __m128 lo, __m128 hi) {
+    static const uint32_t kBytes[8] = {0,       1,       1 << 8,       1 | 1 << 8,
+                                       1 << 16, 1 | 1 << 16, 1 << 8 | 1 << 16, 1 | 1 << 8 | 1 << 16};
+    static const __attribute__((aligned(16))) uint32_t kPlace[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0};
+
+    if (n > MESH_KEPT) {
+        return 0;
+    }
+    for (int k = 0; k < 2; ++k) {
+        KeptMesh* e = &g_meshes[k];
+
+        if (e->verts != c->verts || e->n != n || e->place != openrac_guest_place || memcmp(e->rows, rs, sizeof e->rows) != 0) {
+            continue;
+        }
+
+        const __m128 place = _mm_load_ps((const float*)kPlace);
+
+        g_mesh_last = k;
+        g_verts = e->v;
+        for (int i = 0; i < n; ++i) {
+            const __m128 p = _mm_and_ps(_mm_load_ps(e->v[i].p.v), place);
+            const int below = _mm_movemask_ps(_mm_sub_ps(p, lo)) & 7;
+            const int above = _mm_movemask_ps(_mm_sub_ps(hi, p)) & 7;
+
+            e->v[i].code = kBytes[below] | kBytes[above] << 1;
+        }
+        return 1;
+    }
+
+    KeptMesh* e = &g_meshes[g_mesh_last ^ 1];
+
+    e->n = -1; /* not whole yet */
+    for (int i = 0; i < n; ++i) {
+        if (!mesh_vert_quick(rows, lo, hi, c->verts + 8 * (gaddr)i, &e->v[i])) {
+            return 0;
+        }
+    }
+    e->verts = c->verts;
+    e->n = n;
+    e->place = openrac_guest_place;
+    memcpy(e->rows, rs, sizeof e->rows);
+    g_mesh_last ^= 1;
+    g_verts = e->v;
+    return 1;
+}
+#endif
+
 /* The blob's mesh vertices relative to the moby's position, outcodes against [lo, hi] by sign. The
  * kernels transform two at a time and load the next pair ahead (vf2 the second, its fourth halfword
  * as w): after the last pair, the pair past it. */
@@ -973,8 +1115,18 @@ static int moby_mesh_verts(const MobyColl* c, V3 lo, V3 hi) {
     const __m128 quick_hi = _mm_set_ps(0, hi.v[2], hi.v[1], hi.v[0]);
 #endif
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+    const int kept = mesh_verts_kept(c, n, rs, quick_rows, quick_lo, quick_hi);
+
+    if (!kept) {
+        g_verts = g_verts_small;
+    }
+#else
+    const int kept = 0;
+#endif
+
     /* Rotate and scale each vertex, then note where it lies against the query box. */
-    for (int i = 0; i < n; ++i) {
+    for (int i = kept ? n : 0; i < n; ++i) {
         const gaddr v = c->verts + 8 * (gaddr)i;
 #if defined(OPENRAC_XBOX) && defined(__SSE__)
         if (mesh_vert_quick(quick_rows, quick_lo, quick_hi, v, &g_verts[i])) {
@@ -1020,16 +1172,16 @@ static int moby_face(const MobyColl* c, int n, int i, uint32_t fl, Vert* v, int*
         return 0;
     }
 
-    v[0] = g_verts[a];
-    v[1] = g_verts[b];
-    v[2] = g_verts[d];
-    g_r7 = v[1].code;
+    g_r7 = g_verts[b].code;
 
     /* All three vertices outside the same side of the box: the face cannot be hit. */
-    if ((v[0].code & v[1].code & v[2].code) != 0) {
+    if ((g_verts[a].code & g_verts[b].code & g_verts[d].code) != 0) {
         return 0;
     }
 
+    v[0] = g_verts[a];
+    v[1] = g_verts[b];
+    v[2] = g_verts[d];
     g_vf2w = v[1].code;
 
     /* Query flag 0x80 leaves out faces whose type has bit 7. */
@@ -1829,16 +1981,17 @@ static void line_world(
             float q;
 
             V3 p, nrm, e1, e2;
+            const V3 p0 = cell_place(&cell, vi[0]);
 
             /* No crossing, or none nearer than the best hit. */
             if (!line_tri(
-                    fl, d, a_rel, b_rel, v0->p, v1->p, v2->p, *best_t, &q, &p, &nrm, &e1, &e2
+                    fl, d, a_rel, b_rel, p0, cell_place(&cell, vi[1]), cell_place(&cell, vi[2]), *best_t, &q, &p, &nrm, &e1, &e2
                 )) {
                 continue;
             }
 
             *best_t = q;
-            record(best, ty, p, nrm, v0->p, e1, e2, centre, 0);
+            record(best, ty, p, nrm, p0, e1, e2, centre, 0);
         }
     }
 }
@@ -1946,11 +2099,17 @@ static int line_prim(
                 return 0;
             }
 
+#if defined(OPENRAC_XBOX) && defined(__SSE__)
+            /* The same with one root and one division in place of three and four: 1 - cos^2 of the lines
+             * is |e x d|^2 / (e.e d.d), and |e x d|^2 is nn. */
+            const V3 entry = vsub(c4, vmuls(d, fsqrt(fdiv(fmul(fsub(0.0f, v), dot(e, e)), nn))));
+#else
             const V3 eh = vmuls(e, fdiv(1.0f, fsqrt(dot(e, e))));
             const V3 dh = vmuls(d, fdiv(1.0f, fsqrt(dot(d, d))));
             const float cs = dot(eh, dh);
             const float k = fmax2(fadd(0.0f, fdiv(fsub(0.0f, v), fsub(1.0f, fmul(cs, cs)))), 0.0f);
             const V3 entry = vsub(c4, vmuls(dh, fsqrt(k)));
+#endif
 
             /* An entry behind the segment's start is not taken; the start stays. */
             if (!neg(dot(vsub(entry, a), d))) {
@@ -2702,15 +2861,16 @@ static int coll_volume(
 
                         V3 pt, nrm, e1, e2;
                         float d2;
+                        const V3 p0 = cell_place(&cell, vi[0]);
 
                         /* The capsule and sphere kernels each test a face their own way. */
                         const int hit = capsule ? capsule_tri(
                                                       fl,
                                                       c_rel,
                                                       vol.h1024,
-                                                      v0->p,
-                                                      v1->p,
-                                                      v2->p,
+                                                      p0,
+                                                      cell_place(&cell, vi[1]),
+                                                      cell_place(&cell, vi[2]),
                                                       best_d,
                                                       &pt,
                                                       &d2,
@@ -2721,9 +2881,9 @@ static int coll_volume(
                                                 : sphere_tri(
                                                       fl,
                                                       c_rel,
-                                                      v0->p,
-                                                      v1->p,
-                                                      v2->p,
+                                                      p0,
+                                                      cell_place(&cell, vi[1]),
+                                                      cell_place(&cell, vi[2]),
                                                       best_d,
                                                       &pt,
                                                       &d2,
@@ -2738,7 +2898,7 @@ static int coll_volume(
                         }
 
                         best_d = fmul(d2, shrink);
-                        record(&best, ty, pt, nrm, v0->p, e1, e2, cen, 0);
+                        record(&best, ty, pt, nrm, p0, e1, e2, cen, 0);
                     }
                 }
             }
@@ -2896,6 +3056,14 @@ static const Ctx* level_ctx(void) {
 
     return &x;
 }
+
+#if defined(OPENRAC_XBOX) && defined(__SSE_MATH__)
+/* The game's thread runs toward zero already (openrac_ee_float_mode), and all here is in SSE. */
+#undef FE_TOWARDZERO
+#define FE_TOWARDZERO 0
+#define fegetround() 0
+#define fesetround(mode) ((void)(mode))
+#endif
 
 /* The queries as this port computes them (the entry points are at the end). */
 static int host_line_boot(gaddr a0, gaddr a1, int a2, int a3, int a4) {
@@ -3449,25 +3617,19 @@ static int host_hero_groups(float a0, gaddr a1) {
             /* Decoded two at a time (at least once), vf2 the second, w its fourth halfword. */
             g_vf2w = U16(data + 16 * (gaddr)(nv > 0 ? (nv + 1) / 2 : 1) - 2);
 
+#if defined(PLACES_LATE)
+            g_verts = g_verts_small;
+#endif
+
             /* Decode the group's vertices, 2048 at most, and note where each lies against the
              * box. */
             for (int i = 0; i < nv && i < 2048; ++i) {
                 const gaddr vp = data + 8 * (gaddr)i;
 
-                const int16_t hv[3] =
-                    {(int16_t)U16(vp), (int16_t)U16(vp + 2), (int16_t)U16(vp + 4)};
-                uint32_t code = 0;
-
-                /* One outcode byte per axis: bit 0 below the box, bit 1 above it. */
-                for (int k = 0; k < 3; ++k) {
-                    const int below = (int16_t)(hv[k] - lo16[k]) < 0;
-                    const int above = (int16_t)(hi16[k] - hv[k]) < 0;
-
-                    code |= (uint32_t)(below | (above << 1)) << (8 * k);
-                }
-
+                g_verts[i].code = outcode((int16_t)U16(vp), (int16_t)U16(vp + 2), (int16_t)U16(vp + 4), lo16, hi16);
+#if !defined(PLACES_LATE)
                 g_verts[i].p = v3((float)U16(vp), (float)U16(vp + 2), (float)U16(vp + 4));
-                g_verts[i].code = code;
+#endif
             }
 
             const gaddr tris = data + 8 * (gaddr)nv;
@@ -3494,14 +3656,22 @@ static int host_hero_groups(float a0, gaddr a1) {
                 g_vf2w = v1->code;
                 V3 pt, nrm, e1, e2;
                 float d2;
+#if defined(PLACES_LATE)
+                const gaddr at0 = data + 8 * (gaddr)i0, at1 = data + 8 * (gaddr)i1, at2 = data + 8 * (gaddr)i2;
+                const V3 p0 = v3((float)U16(at0), (float)U16(at0 + 2), (float)U16(at0 + 4));
+                const V3 p1 = v3((float)U16(at1), (float)U16(at1 + 2), (float)U16(at1 + 4));
+                const V3 p2 = v3((float)U16(at2), (float)U16(at2 + 2), (float)U16(at2 + 4));
+#else
+                const V3 p0 = v0->p, p1 = v1->p, p2 = v2->p;
+#endif
 
                 /* No hit nearer than the best. */
-                if (!sphere_tri(0, c64, v0->p, v1->p, v2->p, best_d, &pt, &d2, &nrm, &e1, &e2)) {
+                if (!sphere_tri(0, c64, p0, p1, p2, best_d, &pt, &d2, &nrm, &e1, &e2)) {
                     continue;
                 }
 
                 best_d = fmul(d2, shrink);
-                record(&best, U8(tp + 3), pt, nrm, v0->p, e1, e2, vzero(), 0);
+                record(&best, U8(tp + 3), pt, nrm, p0, e1, e2, vzero(), 0);
             }
         }
 

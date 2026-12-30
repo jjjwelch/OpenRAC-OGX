@@ -175,6 +175,22 @@ struct Memory {
         return at;
     }
 
+    // Where the 64 pixels of a 32-bit block (8x8) are among its 64 words.
+    static const std::uint8_t* block32() {
+        static std::uint8_t at[64];
+        static bool made = false;
+        if (!made) {
+            const PageTable& t = page_table(gs::kPsmct32);
+            for (int y = 0; y < 8; ++y) {
+                for (int x = 0; x < 8; ++x) {
+                    at[y * 8 + x] = static_cast<std::uint8_t>(t.off[(static_cast<std::size_t>(y) << t.pw_shift) + x] / 8);
+                }
+            }
+            made = true;
+        }
+        return at;
+    }
+
     // nibble(), through the page tables.
     static std::uint32_t nibble_fast(std::uint8_t psm, int x, int y, std::uint32_t bp, std::uint32_t bw) {
         const std::uint8_t layout = layout_of(psm);
@@ -581,6 +597,8 @@ struct Translator::Impl {
         std::uint32_t parts[16] = {};
         std::size_t screen_bytes = 0;
         std::uint32_t screen_parts[16] = {};
+        // How often in a row another picture came that had not been here lately.
+        std::uint32_t changed = 0;
     };
     std::unordered_map<PlaceKey, LastUpload, PlaceHash> last_uploads;
     std::size_t last_upload_bytes = 0;
@@ -676,21 +694,29 @@ struct Translator::Impl {
 
     // The blocks (256 bytes) a transfer's rectangle may touch.
     static void blocks_of(const Transfer& t, std::uint32_t& first, std::uint32_t& last) {
-        const Memory::PageTable& pt = Memory::page_table(t.dpsm);
-        const std::uint32_t across = std::max<std::uint32_t>((t.dbw * 64u + static_cast<std::uint32_t>(pt.pw) - 1) / static_cast<std::uint32_t>(pt.pw), 1);
-        const std::uint32_t top = static_cast<std::uint32_t>(t.y0 / pt.ph), bottom = static_cast<std::uint32_t>((t.y0 + t.h - 1) / pt.ph);
-        const std::uint32_t over = static_cast<std::uint32_t>((t.x0 + t.w - 1) / pt.pw);
-        // Within one row of pages, just those it is in: the pause menu sends its background a page at
-        // a time, and with the whole row taken for touched one page kept for later kept them all.
+        const std::uint8_t layout = layout_of(t.dpsm);
+        const Memory::PageTable& pt = Memory::page_table(layout);
         const int bits = pixel_bits(t.dpsm);
-        if (top == bottom && layout_of(t.dpsm) == t.dpsm && (bits == 32 || bits == 16 || bits == 8 || bits == 4)) {
-            const std::uint32_t row = top * (bits <= 8 ? std::max<std::uint32_t>(t.dbw / 2, 1) : t.dbw);
-            first = t.dbp + (row + static_cast<std::uint32_t>(t.x0 / pt.pw)) * 32;
-            last = t.dbp + (row + over) * 32 + 31;
-            return;
+        const std::uint32_t per_row = (bits == 8 || bits == 4) && layout == t.dpsm ? std::max<std::uint32_t>(t.dbw / 2, 1) : t.dbw;
+        const std::uint32_t top = static_cast<std::uint32_t>(t.y0 / pt.ph), bottom = static_cast<std::uint32_t>((t.y0 + t.h - 1) / pt.ph);
+        const std::uint32_t left = static_cast<std::uint32_t>(t.x0 / pt.pw), right = static_cast<std::uint32_t>((t.x0 + t.w - 1) / pt.pw);
+        first = t.dbp + (top * per_row + left) * 32;
+        last = t.dbp + (bottom * per_row + right) * 32 + 31;
+        // Within one page, just the blocks it is in: Kerwan's small pictures lie one after another, and
+        // with its page taken for touched each was kept for later for the sake of its neighbour, and
+        // written again.
+        if (first + 31 == last) {
+            std::uint32_t low = 31, high = 0;
+            for (int y = (t.y0 & (pt.ph - 1)) & ~7; y <= ((t.y0 + t.h - 1) & (pt.ph - 1)); y += 8) {
+                for (int x = (t.x0 & (pt.pw - 1)) & ~7; x <= ((t.x0 + t.w - 1) & (pt.pw - 1)); x += 8) {
+                    const std::uint32_t block = pt.off[(static_cast<std::size_t>(y) << pt.pw_shift) + x] / 512;
+                    low = std::min(low, block);
+                    high = std::max(high, block);
+                }
+            }
+            last = first + high;
+            first += low;
         }
-        first = t.dbp + top * across * 32;
-        last = t.dbp + (bottom * across + std::max(over, across - 1) + 1) * 32 + 31;
     }
 
     // Whether something kept for later touches this transfer's place.
@@ -819,6 +845,24 @@ struct Translator::Impl {
                 return;
             }
         }
+        // A place whose picture is another every time (moving water): put there with nothing remembered.
+        // Now and then two in a row are, to see whether it still moves.
+        if (it != last_uploads.end() && it->second.changed >= 16 && (++it->second.changed & 63) > 1 && !unseen
+            && whole_blocks(trx, bytes) && !waits_on(trx)) {
+            LastUpload& lu = it->second;
+            last_upload_bytes -= lu.bytes.size();
+            lu.bytes.clear();
+            lu.hash = 0;
+            lu.times = 0;
+            lu.used = frame_no;
+            ++stamp;
+            pages_seen.clear();
+            apply_pixels(data, bytes);
+            if (out) {
+                out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
+            }
+            return;
+        }
         // For a frame nobody sees: later (up to 1 MB of it), unless it is what is there already.
         const bool waited_on = waits_on(trx);
         if (unseen && later_bytes + bytes > 1024 * 1024) {
@@ -839,6 +883,7 @@ struct Translator::Impl {
             }
             if (same) {
                 LastUpload& lu = it->second;
+                lu.changed = 0;
                 lu.times = lu.from == data ? lu.times + 1 : 0;
                 lu.from = data;
                 if (lu.times == 32) {
@@ -862,6 +907,7 @@ struct Translator::Impl {
         }
         if (cast != nullptr && cast->blocks.size() == bytes && it->second.block_at.size() * 256 == bytes) {
             LastUpload& lu = it->second;
+            lu.changed = 0;
             put_blocks(lu, *cast);
             // What the game keeps there now is this one: any other that came from there is not to be
             // known by its place any more (the menus read each page's picture into the same memory).
@@ -903,6 +949,7 @@ struct Translator::Impl {
         // Remember it (small and medium transfers: the ones sent again and again).
         if (bytes <= 256 * 1024) {
             LastUpload& lu = last_uploads[key];
+            lu.changed = cast != nullptr || place.to_screen ? 0 : lu.changed + 1;
             lu.times = 0;
             last_upload_bytes -= lu.bytes.size();
             lu.screen_bytes = place.to_screen ? bytes : 0;
@@ -1153,6 +1200,44 @@ struct Translator::Impl {
         ++mem.gen;
     }
 
+    // The same for a 32-bit picture (Kerwan's water, 64x64, another every tick): blocks of 8x8.
+    void apply_blocks32(const std::uint8_t* data) {
+        const std::uint8_t* at = Memory::block32();
+        std::uint32_t put[64];
+        const std::size_t row = static_cast<std::size_t>(trx.w) * 4;
+        for (int by = 0; by < trx.h; by += 8) {
+            for (int bx = 0; bx < trx.w; bx += 8) {
+                const std::uint32_t nib = Memory::nibble_fast(trx.dpsm, trx.x0 + bx, trx.y0 + by, trx.dbp, trx.dbw);
+                const std::uint32_t to = (nib / 2) & (kMemBytes - 1) & ~255u;
+                const std::uint8_t* from = data + static_cast<std::size_t>(by) * row + static_cast<std::size_t>(bx) * 4;
+                const std::uint8_t* k = at;
+                for (int y = 0; y < 8; ++y, from += row, k += 8) {
+                    std::uint32_t w[8];
+                    std::memcpy(w, from, 32);
+                    for (int x = 0; x < 8; ++x) {
+                        put[k[x]] = w[x];
+                    }
+                }
+                see_page(nib);
+                if (std::memcmp(&mem.bytes[to], put, 256) != 0) {
+                    std::memcpy(&mem.bytes[to], put, 256);
+                    mem.page_gen[to / kGenBytes] = mem.gen;
+                }
+            }
+        }
+        trx.y = trx.y0 + trx.h;
+        trx.active = false;
+        ++mem.gen;
+    }
+
+    // Whether a transfer is one of whole blocks, as apply_blocks8 and apply_blocks32 take it.
+    static bool whole_blocks(const Transfer& t, std::size_t bytes) {
+        const std::size_t pixels = static_cast<std::size_t>(t.w) * static_cast<std::size_t>(t.h);
+        const int all = t.x0 | t.y0 | t.w | t.h;
+        return (t.dpsm == gs::kPsmt8 && (all & 15) == 0 && bytes == pixels)
+               || (t.dpsm == gs::kPsmct32 && (all & 7) == 0 && bytes == pixels * 4);
+    }
+
     void apply_pixels(const std::uint8_t* data, std::size_t bytes) {
         // Newer than any texture read before it: read at the count this left, a texture passed
         // for current after the next upload changed it (the help page's small text was drawn
@@ -1162,9 +1247,12 @@ struct Translator::Impl {
         if (trx.carry.empty() && trx.x == trx.x0 && layout_of(trx.dpsm) == trx.dpsm
             && (bits == 8 || (bits == 4 && trx.x0 % 2 == 0 && trx.w % 2 == 0) || (bits == 16 && bytes % 2 == 0)
                 || (bits == 32 && bytes % 4 == 0))) {
-            if (trx.dpsm == gs::kPsmt8 && trx.y == trx.y0 && ((trx.x0 | trx.y0 | trx.w | trx.h) & 15) == 0
-                && bytes == static_cast<std::size_t>(trx.w) * static_cast<std::size_t>(trx.h)) {
-                apply_blocks8(data);
+            if (trx.y == trx.y0 && whole_blocks(trx, bytes)) {
+                if (bits == 8) {
+                    apply_blocks8(data);
+                } else {
+                    apply_blocks32(data);
+                }
                 return;
             }
             apply_rows(data, bytes, bits);
@@ -1440,6 +1528,26 @@ struct Translator::Impl {
                     }
                 }
             }
+        } else if ((t0.psm == gs::kPsmct32 || t0.psm == gs::kPsmct24) && ((w | h) & 7) == 0) {
+            const std::uint8_t* at = Memory::block32();
+            const bool rgb = t0.psm == gs::kPsmct24;
+            const std::uint32_t solid = std::min<std::uint32_t>(std::uint32_t{tx.ta0} * 2, 255) << 24;
+            for (int by = 0; by < h; by += 8) {
+                for (int bx = 0; bx < w; bx += 8) {
+                    std::uint32_t block[64];
+                    std::memcpy(block, &mem.bytes[(Memory::nibble_fast(t0.psm, bx, by, t0.tbp0, t0.tbw) / 2) & (kMemBytes - 1) & ~255u], 256);
+                    std::uint32_t* to = &texels[static_cast<std::size_t>(by) * w + bx];
+                    const std::uint8_t* k = at;
+                    for (int y = 0; y < 8; ++y, to += w, k += 8) {
+                        for (int x = 0; x < 8; ++x) {
+                            const std::uint32_t v = block[k[x]], c = v & 0xFFFFFF;
+                            to[x] = c | (rgb ? (tx.aem && c == 0 ? 0u : solid)
+                                             : (v & 0x80000000u) != 0 ? 0xFF000000u : (v & 0x7F000000u) << 1);
+                        }
+                    }
+                }
+            }
+            hash = hash_bytes(reinterpret_cast<const std::uint8_t*>(texels.data()), texels.size() * 4, hash);
         } else {
         mem.read_rect(t0.psm, t0.tbp0, t0.tbw, w, h, [&](int x, int y, std::uint32_t v) {
                 std::uint32_t colour;

@@ -371,7 +371,12 @@ static int near_an_eye(gaddr m, float reach2) {
 /* What the last run list of the level's mobys did with each slot (interface 1.9, moby_run: the
  * OPENRAC_MOBY_RUN_* values, -1 not looked at), the camera it measured from, and how many were
  * built in the level load. The pause menu's own mobys' lists are not kept. */
+#if defined(OPENRAC_XBOX)
+/* No mod or tool asks there, and the record's 32 KB were cleared every tick. */
+#define RUN_SLOTS 1
+#else
 #define RUN_SLOTS 32768
+#endif
 
 static struct {
     uint32_t load;         /* The program load the record is of. */
@@ -412,7 +417,7 @@ gaddr func_0020E6B8(void) {
     run_slots = NULL;
 
     /* Only the level's own mobys' lists are recorded, not the pause menu's. */
-    if (rac1_level_mobys_current()) {
+    if (RUN_SLOTS > 1 && rac1_level_mobys_current()) {
         /* A new load starts the count again. */
         if (last_run.load != rac1_program_loads()) {
             last_run.load = rac1_program_loads();

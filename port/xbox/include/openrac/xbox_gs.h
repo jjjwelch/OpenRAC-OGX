@@ -174,8 +174,10 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
-/* One shadow's volumes, closed: triangles, 3 floats a corner; how many corners (gfx/shadows.cpp). */
-uint32_t openrac_xbox_shadow_volume(const openrac_gs_world *w, const openrac_gs_shadow *s, const float **corners);
+/* One shadow's volumes, closed: every corner they have, 3 floats each, and how many (0: none); and their
+ * surface as one triangle strip, 3 floats a vertex (gfx/shadows.cpp). */
+uint32_t openrac_xbox_shadow_volume(const openrac_gs_world *w, const openrac_gs_shadow *s, const float **corners,
+                                    const float **strip, uint32_t *length);
 /* The render thread: the menus' own mobys, a run of them at a time (world_d3d.c). */
 int openrac_xbox_own_begin(int level, const void *place); /* a D3DRECT: drawn nowhere else */
 void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,

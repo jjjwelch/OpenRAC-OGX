@@ -3395,7 +3395,7 @@ class Places(unittest.TestCase):
                 "func_L07_002F9438\tshared\t64\tfu\t2\t07:002F9438,08:002FA000\n",
                 {"relocate": [0x15F000, 0x500000]})
             text = (out / "a.c").read_text()
-            self.assertIn("openrac_folded_address((const uint32_t[]){", text)
+            self.assertIn("openrac_folded_address(openrac_places_", text)
             self.assertIn("0x082F9418u", text)
             self.assertIn("0x0828E068u", text)
 

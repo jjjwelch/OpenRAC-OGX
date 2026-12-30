@@ -237,7 +237,6 @@ xbox/platform/texture_levels.c
 xbox/gfx/world.cpp
 xbox/gfx/shadows.cpp
 scene/moby_shadow.cpp
-renderer/effects/shadow_volume.cpp
 game/rac1/game_state.cpp
 game/rac1/shrub_proc.cpp
 game/common/moby_proc.cpp
@@ -261,5 +260,6 @@ xbox/platform/audio_xbox.c
 xbox/platform/music_xbox.c
 xbox/platform/sfx_xbox.c
 xbox/game/glints.c
+xbox/game/fastmath.c
 xbox/game/level_ticks.c
 xbox/game/picture_blend.c

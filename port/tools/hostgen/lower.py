@@ -563,7 +563,19 @@ class Unit:
         if getattr(self, "uses_ee", False):
             # VU0 inline assembly written as C (vu0asm.py): the EE's float helpers and openrac_vu0_state.
             out.insert(out.index("#include \"openrac/guest.h\"") + 1, "#include \"openrac/ee.h\"")
-        return "\n".join(out + [""] + statics_protos + [""] + bodies) + "\n"
+        # The tables of places its calls through folded names give the runtime (guest.h).
+        tables = [f"OPENRAC_PLACES({name}, {literal});" for literal, name in getattr(self, "places", {}).items()]
+        return "\n".join(out + [""] + tables + statics_protos + [""] + bodies) + "\n"
+
+    def _places(self, literal: str) -> str:
+        """The name of a table of places, by what is in it: the units that write the same one share it. (In a
+        function translated from its assembly, which no unit emits, the table itself.)"""
+        if self.unit == "<asm>":
+            return f"(const uint32_t[]){{{literal}}}"
+        if not hasattr(self, "places"):
+            self.places = {}
+        name = "openrac_places_" + hashlib.sha1(literal.encode()).hexdigest()[:16]
+        return self.places.setdefault(literal, name)
 
     def _mine(self, decl: dict) -> bool:
         """Definitions this unit translates: its own, and static ones from headers.
@@ -2077,7 +2089,7 @@ class Unit:
                     taken = self.fn.folded_addresses = {}
                 k = taken.get(sym, 0)
                 taken[sym] = k + 1
-                return (f"openrac_folded_address((const uint32_t[]){{{literal}}}, {len(places)}, "
+                return (f"openrac_folded_address({self._places(literal)}, {len(places)}, "
                         f"{self._own_address()}, {own_size}u, {k}, {address})")
             return address
         if n.get("kind") == "UnaryOperator" and n["opcode"] == "*":
@@ -3212,7 +3224,7 @@ class Unit:
                         # that runs, when it was called through its code address (guest.h).
                         self.fn.uses_self = True
                         own = f"(openrac_self_ != 0 ? openrac_self_ : {own})"
-                    fp = (f"openrac_folded_call((const uint32_t[]){{{literal}}}, {len(places)}, "
+                    fp = (f"openrac_folded_call({self._places(literal)}, {len(places)}, "
                           f"{own}, {own_size}u, {k})")
                     folded = True
                     wrapper = self.program.lookup(self.unit, sym)
@@ -3637,7 +3649,7 @@ class Unit:
             # Engine code at a place in the executable and one in each level program: the copy the
             # loaded program has (the executable's is overwritten while a level is loaded).
             literal = ", ".join(f"0x{(o + 1) << 24 | a:08X}u" for o, a in places)
-            return f"openrac_guest_nearest((const uint32_t[]){{{literal}}}, {len(places)}, 0u)"
+            return f"openrac_guest_nearest({self._places(literal)}, {len(places)}, 0u)"
         return hexaddr(places[0][1])
 
     def _canon_type(self, t: ctype.Type) -> ctype.Type:

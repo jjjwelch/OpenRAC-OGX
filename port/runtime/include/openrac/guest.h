@@ -507,6 +507,14 @@ static inline gaddr OPENRAC_CODE(gaddr a) {
     return openrac_relocate_high != 0 ? openrac_relocate_code(a) : a;
 }
 
+/* A table of the places given to the functions below. The translated C writes each once in every file that
+ * uses it, named by what is in it, and the linker keeps one: written at each call it was made on the
+ * caller's stack every time (3.5 KB for the train in Kerwan, for each of its cars). */
+#if defined(_MSC_VER) || defined(_WIN32) || defined(__MINGW32__) || defined(_XBOX)
+#define OPENRAC_PLACES(name, ...) __declspec(selectany) const uint32_t name[] = {__VA_ARGS__}
+#else
+#define OPENRAC_PLACES(name, ...) __attribute__((weak)) const uint32_t name[] = {__VA_ARGS__}
+#endif
 /* Of a function the catalogue folded (one name for tiny functions at several addresses of one
  * program), the loaded program's place nearest `caller`; places are (overlay + 1) << 24 |
  * address. A call through that place goes where its code calls (openrac_guest_function). */
