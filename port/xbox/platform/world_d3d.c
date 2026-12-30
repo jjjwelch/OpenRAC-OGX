@@ -62,9 +62,11 @@ typedef struct {
 } XlvInstance;
 /* What the frame's loop over the directly drawn instances reads for each, packed (the instances
  * themselves are 96 bytes apart: boot95's profile had the loop mostly waiting on memory). */
-struct WordCull {
+struct WordCull { /* 32 bytes: a line of the processor's cache */
     float centre[3], radius, reach; /* reach: the draw distance plus the radius, squared; 0: none */
     uint32_t ii;
+    uint32_t colours;               /* 1: it has its own colours (colour_stream_first) */
+    uint32_t spare;
 };
 typedef struct {
     uint32_t class_id, mesh;
@@ -105,6 +107,11 @@ static struct {
                                       * visible) and the shrubs (when the game draws them) */
     uint32_t word_shrubs_from, word_glass_from;   /* word_list: the terrain and ties first, the shrubs from here */
     struct WordCull *wcull;      /* word_list's instances' culling data, in its order, packed */
+    void *wcull_mem;             /* its memory (wcull starts on a line of the cache) */
+    /* The first pass's part of word_list is in the order of the visibility words' bits: where each
+     * bit's start, and in the last place those of no bit (always looked at). NULL: in no order. */
+    uint32_t *word_bits;
+    struct WordSeen { uint32_t v; D3DPushBuffer *pb; } *word_seen; /* this frame's (words_seen) */
     uint32_t *sky_list, sky_list_count; /* the sky's instances */
     uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
     uint32_t shrub_total;           /* the level's shrubs, in the game's order */
@@ -453,7 +460,9 @@ static void unload(void) {
     free(g_w.occl);
     free(g_w.pvs);
     free(g_w.word_list);
-    free(g_w.wcull);
+    free(g_w.wcull_mem);
+    free(g_w.word_bits);
+    free(g_w.word_seen);
     free(g_w.sky_list);
     free(g_w.shrub_of);
     g_w.shrub_of = NULL;
@@ -2448,6 +2457,18 @@ static int posed_guard(uint32_t k, uint32_t count, const float *mm);
 static const uint16_t *posed_kept(uint32_t s, uint32_t si, uint32_t at, const float (*joints)[12], uint32_t nj, uint32_t *n);
 static void posed_clip(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm);
 
+/* The shader the mobys' loop has set last (0: not known, or not in that loop: draw_posed then sets its
+ * own and the plain mobys' after). Each change sends the program to the chip, 700 bytes, and
+ * Direct3D's own copy with it: twice for each posed moby until boot140. */
+static DWORD g_moby_vs;
+static int g_moby_loop;
+static void moby_vs(DWORD shader) {
+    if (g_moby_vs != shader) {
+        D3DDevice_SetVertexShader(shader);
+        g_moby_vs = shader;
+    }
+}
+
 static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const float *mm) {
     const XlvMobyClass *cls = &g_w.moby_classes[k];
     const XlvMesh *mesh = &g_w.meshes[cls->mesh];
@@ -2471,7 +2492,10 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
         g_posed_vertices += count;
         t1 = cycles_now();
         g_pose_cycles += t1 - t0;
-        D3DDevice_SetVertexShader(g_shader_skin);
+        if (g_moby_loop)
+            moby_vs(g_shader_skin);
+        else
+            D3DDevice_SetVertexShader(g_shader_skin);
         for (s = 0; s < mesh->submeshes; ++s) {
             const uint32_t si = mesh->first_submesh + s;
             const XlvSubmesh *sub = &g_w.submeshes[si];
@@ -2507,9 +2531,12 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n, indices);
             ++g_draws;
         }
-        if (guarded)
+        if (guarded) {
             posed_clip(k, joints, nj, mm);
-        D3DDevice_SetVertexShader(g_shader_moby);
+            g_moby_vs = 0;
+        }
+        if (!g_moby_loop)
+            D3DDevice_SetVertexShader(g_shader_moby);
         ++g_skinned_on_chip;
         g_posedraw_cycles += cycles_now() - t1;
         return 1;
@@ -2526,6 +2553,7 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
     g_ring_at += bytes;
     t1 = cycles_now();
     g_pose_cycles += t1 - t0;
+    g_moby_vs = 0;
     D3DDevice_SetVertexShader(g_shader_posed);
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
@@ -3375,6 +3403,51 @@ void openrac_xbox_world_remake(void) {
     }
 }
 
+/* The place of a visibility word's bit in the mask, WORD_BITS for a word that is always seen
+ * (pvs_visible's cases). */
+#define WORD_BITS 1024u
+static uint32_t word_bit(uint32_t ii) {
+    const unsigned word = g_w.occl ? g_w.occl[ii] : PVS_ALWAYS, byte = word >> 8, bit = word & 255;
+    unsigned k = 0;
+    if (word == PVS_ALWAYS || byte >= 128 || !bit || (bit & (bit - 1)))
+        return WORD_BITS;
+    while (!(bit & (1u << k)))
+        ++k;
+    return byte * 8 + k;
+}
+
+/* The first pass's part of word_list put in the order of its visibility words' bits, so that the
+ * frame looks at the instances of the bits that are set and no other. It read the word of each of
+ * Kerwan's 6,000, from all over the memory: a tenth of the drawing thread (boot140's profile). */
+static void words_by_bit(void) {
+    const uint32_t n = g_w.word_shrubs_from;
+    uint32_t *sorted, *at, v, k;
+    if (!g_w.wcull || !g_w.word_list || n == 0)
+        return;
+    g_w.word_bits = (uint32_t *)calloc(WORD_BITS + 2, sizeof *g_w.word_bits);
+    g_w.word_seen = (struct WordSeen *)malloc((n + 1) * 2 * sizeof *g_w.word_seen);
+    sorted = (uint32_t *)malloc(n * sizeof *sorted);
+    at = (uint32_t *)malloc((WORD_BITS + 1) * sizeof *at);
+    if (g_w.word_bits && g_w.word_seen && sorted && at) {
+        for (v = 0; v < n; ++v)
+            ++g_w.word_bits[word_bit(g_w.word_list[v]) + 1];
+        for (k = 0; k <= WORD_BITS; ++k) {
+            at[k] = g_w.word_bits[k];
+            g_w.word_bits[k + 1] += g_w.word_bits[k];
+        }
+        for (v = 0; v < n; ++v)
+            sorted[at[word_bit(g_w.word_list[v])]++] = g_w.word_list[v];
+        memcpy(g_w.word_list, sorted, n * sizeof *sorted);
+    } else {
+        free(g_w.word_bits);
+        free(g_w.word_seen);
+        g_w.word_bits = NULL;
+        g_w.word_seen = NULL;
+    }
+    free(sorted);
+    free(at);
+}
+
 static void build_cells(void) {
     const float side = 64.0f;
     float lo[2] = {1e30f, 1e30f}, hi[2] = {-1e30f, -1e30f};
@@ -3423,7 +3496,8 @@ static void build_cells(void) {
         g_w.word_count = 0;
     /* The shrubs after the rest (the frame draws them in a pass of their own), in the same order. */
     g_w.word_shrubs_from = g_w.word_glass_from = g_w.word_count;
-    g_w.wcull = (struct WordCull *)malloc((g_w.word_count + 1) * sizeof *g_w.wcull);
+    g_w.wcull_mem = malloc((g_w.word_count + 2) * sizeof *g_w.wcull);
+    g_w.wcull = g_w.wcull_mem ? (struct WordCull *)(((uintptr_t)g_w.wcull_mem + 31) & ~(uintptr_t)31) : NULL;
     if (g_w.word_list && g_w.wcull) {
         uint32_t *sorted = (uint32_t *)malloc((g_w.word_count + 1) * 4), n = 0, pass;
         if (sorted) {
@@ -3440,10 +3514,12 @@ static void build_cells(void) {
             memcpy(g_w.word_list, sorted, g_w.word_count * 4);
             free(sorted);
         } else {
-            free(g_w.wcull);
+            free(g_w.wcull_mem);
+            g_w.wcull_mem = NULL;
             g_w.wcull = NULL;
         }
     }
+    words_by_bit();
     for (i = 0; g_w.wcull && i < g_w.word_count; ++i) {
         const XlvInstance *in = &g_w.instances[g_w.word_list[i]];
         struct WordCull *w = &g_w.wcull[i];
@@ -3453,6 +3529,8 @@ static void build_cells(void) {
         w->radius = in->radius;
         w->reach = in->draw_distance > 0.0f ? (in->draw_distance + in->radius) * (in->draw_distance + in->radius) : 0.0f;
         w->ii = g_w.word_list[i];
+        w->colours = g_w.colour_stream_first[w->ii] != ~0u;
+        w->spare = 0;
     }
     g_w.sky_list_count = 0;
     g_w.sky_list = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
@@ -4606,6 +4684,30 @@ static void world_quads(const openrac_gs_world *c) {
                 }
             }
         }
+        {
+            /* Most are wholly in view, or wholly past one of its sides: no triangle to clip. */
+            int any = 0, all = 31, plane;
+            for (k = 0; k < 4; ++k) {
+                int out = 0;
+                for (plane = 0; plane < 5; ++plane)
+                    out |= (clip_distance(plane, at[k].view) < 0.0f) << plane;
+                any |= out;
+                all &= out;
+            }
+            if (all)
+                continue;
+            if (!any) {
+                if (g_clip_count + 6 > sizeof g_clip / sizeof g_clip[0])
+                    clip_flush(NULL, 0);
+                g_clip[g_clip_count++] = at[0].v;
+                g_clip[g_clip_count++] = at[1].v;
+                g_clip[g_clip_count++] = at[2].v;
+                g_clip[g_clip_count++] = at[1].v;
+                g_clip[g_clip_count++] = at[2].v;
+                g_clip[g_clip_count++] = at[3].v;
+                continue;
+            }
+        }
         memcpy(tri, at, sizeof tri);
         clip_corners(tri, NULL, 0);
         memcpy(tri, at + 1, sizeof tri);
@@ -4710,6 +4812,47 @@ static void shader_matrix(const float *m, const float *offset) {
  * behind). Each pass: those in view (with a visibility word: that the camera's cell sees; the shrubs
  * the game draws) and within their draw distances, then the triangles the shader dropped, clipped. */
 static uint32_t g_words_drawn, g_words_run;
+/* The first pass's instances in view, into word_seen: those with their mesh's colours, then those
+ * with their own, so that the shader changes once (it changed back and forth, and each change sends
+ * the whole program to the chip). Returns how many. */
+static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float side_hx, float side_hy) {
+    const uint32_t room = g_w.word_shrubs_from + 1;
+    struct WordSeen *out = g_w.word_seen, *own = g_w.word_seen + room;
+    uint32_t bit, n[2] = {0, 0};
+    for (bit = 0; bit <= WORD_BITS; ++bit) {
+        const struct WordCull *w, *end;
+        if (bit < WORD_BITS && !g_no_occl) {
+            if ((bit & 7) == 0 && g_w.mask[bit >> 3] == 0) {
+                bit += 7;
+                continue;
+            }
+            if (!(g_w.mask[bit >> 3] & (1u << (bit & 7))))
+                continue;
+        }
+        w = g_w.wcull + g_w.word_bits[bit];
+        end = g_w.wcull + g_w.word_bits[bit + 1];
+        for (; w < end; ++w) {
+            const float d[3] = {w->centre[0] - c->eye[0], w->centre[1] - c->eye[1], w->centre[2] - c->eye[2]};
+            const float z = dot3(d, c->forward);
+            struct WordSeen *to;
+            __builtin_prefetch(w + 3, 0, 0);
+            if (z < -w->radius || z > 2000.0f + w->radius
+                || fabsf(dot3(d, side_r)) - z * c->tan_x > w->radius * side_hx
+                || fabsf(dot3(d, c->up)) - z * c->tan_y > w->radius * side_hy)
+                continue;
+            if (!g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach)
+                continue;
+            to = w->colours ? &own[n[1]++] : &out[n[0]++];
+            to->v = (uint32_t)(w - g_w.wcull);
+            to->pb = g_w.inst_pb ? g_w.inst_pb[w->ii] : NULL;
+            if (to->pb)
+                __builtin_prefetch(to->pb, 0, 0);
+        }
+    }
+    memmove(out + n[0], own, n[1] * sizeof *own);
+    return n[0] + n[1];
+}
+
 static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     const uint32_t from = !g_w.wcull || pass == 0 ? 0 : pass == 1 ? g_w.word_shrubs_from : g_w.word_glass_from;
     const uint32_t to = !g_w.wcull || pass == 2 ? g_w.word_count : pass == 0 ? g_w.word_shrubs_from : g_w.word_glass_from;
@@ -4719,15 +4862,23 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     /* The view's sides, once a pass (sphere_in_view's work, per instance before). */
     const float side_r[3] = {-c->left[0], -c->left[1], -c->left[2]};
     const float side_hx = sqrtf(1.0f + c->tan_x * c->tan_x), side_hy = sqrtf(1.0f + c->tan_y * c->tan_y);
+    const int seen = pass == 0 && g_w.wcull && g_w.word_bits;
+    const uint32_t count = seen ? words_seen(c, side_r, side_hx, side_hy) : to - from;
+    uint32_t nth;
     g_shrub_pass = phase;
     current_decl = -1;
-    for (v = from; v < to; ++v) {
-        const uint32_t ii = g_w.word_list[v];
+    for (nth = 0; nth < count; ++nth) {
+        const struct WordCull *const cull = g_w.wcull ? &g_w.wcull[seen ? g_w.word_seen[nth].v : from + nth] : NULL;
+        const uint32_t ii = cull ? cull->ii : g_w.word_list[from + nth];
+        D3DPushBuffer *const pb = seen ? g_w.word_seen[nth].pb : g_w.inst_pb ? g_w.inst_pb[ii] : NULL;
+        const int has_colours = cull ? (int)cull->colours : g_w.colour_stream_first[ii] != ~0u;
         const XlvInstance *in;
         int own_colours;
         uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */
-        if (g_w.wcull) {
-            const struct WordCull *w = &g_w.wcull[v];
+        if (seen) {
+            in = &g_w.instances[ii]; /* looked at already (words_seen); read only where it must be */
+        } else if (g_w.wcull) {
+            const struct WordCull *w = cull;
             float d[3], z, x, y;
             /* A shrub the game's shrub renderer decided on this frame (shrub_alpha): drawn
              * when it does and in view, as the PS2 does; the camera grid's words and the
@@ -4850,12 +5001,12 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
                 }
             }
         }
-        own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
+        own_colours = has_colours && g_decl_colours != 0;
         /* Its own command buffer, when it has one and stays inside the guard frustum. */
-        run = g_w.inst_pb && g_w.inst_pb[ii] && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80
-              && own_colours == (g_w.colour_stream_first[ii] != ~0u) && !needs_clip(in->centre, in->radius);
+        run = pb && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80 && own_colours == has_colours
+              && (g_chip_now || !leaves_guard(in->centre, in->radius));
         if (!run && g_debug == 0)
-            ++g_run_miss[g_w.inst_pb && g_w.inst_pb[ii] ? 1 : 0];
+            ++g_run_miss[pb ? 1 : 0];
         if (!run && ran) {
             /* What the buffers left the device holding, set again directly. */
             record_start();
@@ -4871,10 +5022,10 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             current_decl = own_colours;
         }
         if (run) {
-            if (g_w.inst_own[ii])
+            if (!has_colours) /* a buffer its mesh's copies share (inst_own) */
                 shader_matrix(in->matrix, NULL);
             fade_unset();
-            recording_run(g_w.inst_pb[ii]);
+            recording_run(pb);
             ran = 1;
             ++g_words_run;
             ++g_words_drawn;
@@ -5290,6 +5441,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* Through the shader when there is one (its near-plane test; the parts in front of what it
      * drops are clipped after), else the fixed pipeline. */
     D3DDevice_SetVertexShader(shaders ? g_shader_moby : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
+    g_moby_vs = shaders ? g_shader_moby : 0;
+    g_moby_loop = shaders;
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
         const openrac_gs_moby *m = &c->mobys[v];
         const float d[3] = {m->matrix[12] - c->eye[0], m->matrix[13] - c->eye[1], m->matrix[14] - c->eye[2]};
@@ -5347,6 +5500,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             const float scale = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1]
                                       + m->matrix[2] * m->matrix[2]);
             const float reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
+            moby_vs(g_shader_moby);
             shader_matrix(m->matrix, NULL);
             if (needs_clip(&m->matrix[12], reach)) {
                 clipped_mobys[nclipped++] = v;
@@ -5371,6 +5525,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(&g_w.meshes[g_w.moby_classes[k].mesh], ~0u, 0);
         ++mobys_drawn;
     }
+    if (shaders)
+        moby_vs(g_shader_moby);
+    g_moby_loop = 0;
     g_fade = 0x80;
     fade_state();
     PART(3);

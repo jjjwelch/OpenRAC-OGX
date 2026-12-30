@@ -158,6 +158,23 @@ struct Memory {
         return t;
     }
 
+    // Where the 256 pixels of an 8-bit block (16x16) are among its 256 bytes, row by row: the same in
+    // every block.
+    static const std::uint8_t* block8() {
+        static std::uint8_t at[256];
+        static bool made = false;
+        if (!made) {
+            const PageTable& t = page_table(gs::kPsmt8);
+            for (int y = 0; y < 16; ++y) {
+                for (int x = 0; x < 16; ++x) {
+                    at[y * 16 + x] = static_cast<std::uint8_t>(t.off[(static_cast<std::size_t>(y) << t.pw_shift) + x] / 2);
+                }
+            }
+            made = true;
+        }
+        return at;
+    }
+
     // nibble(), through the page tables.
     static std::uint32_t nibble_fast(std::uint8_t psm, int x, int y, std::uint32_t bp, std::uint32_t bw) {
         const std::uint8_t layout = layout_of(psm);
@@ -558,6 +575,10 @@ struct Translator::Impl {
         std::vector<std::uint32_t> block_at;
         // Into a screen's memory: how many bytes, and their sixteen sums, in place of the bytes (the
         // pause menu's background is most of a megabyte).
+        // How often `bytes` came unchanged from `from`, and their sixteen sums once that is 32.
+        const std::uint8_t* from = nullptr;
+        std::uint32_t times = 0;
+        std::uint32_t parts[16] = {};
         std::size_t screen_bytes = 0;
         std::uint32_t screen_parts[16] = {};
     };
@@ -757,6 +778,18 @@ struct Translator::Impl {
             it = last_uploads.end();
         }
 #endif
+        // The same as the last many times, from the same place in the game's memory, and nothing has
+        // written over it: known by a sixteenth of it, another each frame (part_sum).
+        if (it != last_uploads.end() && bytes >= 4096 && it->second.from == data && it->second.times >= 32
+            && it->second.bytes.size() == bytes && pages_unchanged(it->second) && !waits_on(trx)
+            && part_sum(data, bytes, frame_no & 15) == it->second.parts[frame_no & 15]) {
+            it->second.used = frame_no;
+            trx.active = false;
+            if (out) {
+                ++out->stats.uploads_same;
+            }
+            return;
+        }
         // One of the pictures kept here, sent from the same place in the game's memory as the last many
         // times: known by a sixteenth of it, another each frame.
         if (it != last_uploads.end() && !unseen && bytes >= 4096 && !waits_on(trx)) {
@@ -778,6 +811,7 @@ struct Translator::Impl {
                 // Its bytes are not looked at whole, so there are none to compare the next with.
                 last_upload_bytes -= lu.bytes.size();
                 lu.bytes.clear();
+                lu.times = 0;
                 lu.hash = c.hash;
                 if (out) {
                     out->stats.upload_bytes += static_cast<std::uint32_t>(bytes);
@@ -804,6 +838,14 @@ struct Translator::Impl {
                 same = same && mem.page_gen[pg.first] == pg.second;
             }
             if (same) {
+                LastUpload& lu = it->second;
+                lu.times = lu.from == data ? lu.times + 1 : 0;
+                lu.from = data;
+                if (lu.times == 32) {
+                    for (std::uint32_t k = 0; k < 16; ++k) {
+                        lu.parts[k] = part_sum(data, bytes, k);
+                    }
+                }
                 it->second.used = frame_no;
                 trx.active = false;
                 if (out) {
@@ -840,6 +882,7 @@ struct Translator::Impl {
             }
             if (!again) {
                 last_upload_bytes += bytes - lu.bytes.size();
+                lu.times = 0;
                 lu.bytes.assign(data, data + bytes);
                 lu.hash = h;
             }
@@ -860,6 +903,7 @@ struct Translator::Impl {
         // Remember it (small and medium transfers: the ones sent again and again).
         if (bytes <= 256 * 1024) {
             LastUpload& lu = last_uploads[key];
+            lu.times = 0;
             last_upload_bytes -= lu.bytes.size();
             lu.screen_bytes = place.to_screen ? bytes : 0;
             if (place.to_screen) {
@@ -1075,6 +1119,40 @@ struct Translator::Impl {
         ++mem.gen;
     }
 
+    // apply_pixels for a whole 8-bit picture of whole blocks (the levels' moving textures, sent every
+    // frame): a block at a time, put in the chip's order first and compared as one.
+    void apply_blocks8(const std::uint8_t* data) {
+        const std::uint8_t* at = Memory::block8();
+        std::uint32_t block[64];
+        std::uint8_t* const put = reinterpret_cast<std::uint8_t*>(block);
+        for (int by = 0; by < trx.h; by += 16) {
+            for (int bx = 0; bx < trx.w; bx += 16) {
+                const std::uint32_t nib = Memory::nibble_fast(trx.dpsm, trx.x0 + bx, trx.y0 + by, trx.dbp, trx.dbw);
+                const std::uint32_t to = (nib / 2) & (kMemBytes - 1) & ~255u;
+                const std::uint8_t* from = data + static_cast<std::size_t>(by) * static_cast<std::size_t>(trx.w) + bx;
+                const std::uint8_t* k = at;
+                for (int y = 0; y < 16; ++y, from += trx.w, k += 16) {
+                    for (int x = 0; x < 16; x += 4) {
+                        std::uint32_t four;
+                        std::memcpy(&four, from + x, 4);
+                        put[k[x]] = static_cast<std::uint8_t>(four);
+                        put[k[x + 1]] = static_cast<std::uint8_t>(four >> 8);
+                        put[k[x + 2]] = static_cast<std::uint8_t>(four >> 16);
+                        put[k[x + 3]] = static_cast<std::uint8_t>(four >> 24);
+                    }
+                }
+                see_page(nib);
+                if (std::memcmp(&mem.bytes[to], put, 256) != 0) {
+                    std::memcpy(&mem.bytes[to], put, 256);
+                    mem.page_gen[to / kGenBytes] = mem.gen;
+                }
+            }
+        }
+        trx.y = trx.y0 + trx.h;
+        trx.active = false;
+        ++mem.gen;
+    }
+
     void apply_pixels(const std::uint8_t* data, std::size_t bytes) {
         // Newer than any texture read before it: read at the count this left, a texture passed
         // for current after the next upload changed it (the help page's small text was drawn
@@ -1084,6 +1162,11 @@ struct Translator::Impl {
         if (trx.carry.empty() && trx.x == trx.x0 && layout_of(trx.dpsm) == trx.dpsm
             && (bits == 8 || (bits == 4 && trx.x0 % 2 == 0 && trx.w % 2 == 0) || (bits == 16 && bytes % 2 == 0)
                 || (bits == 32 && bytes % 4 == 0))) {
+            if (trx.dpsm == gs::kPsmt8 && trx.y == trx.y0 && ((trx.x0 | trx.y0 | trx.w | trx.h) & 15) == 0
+                && bytes == static_cast<std::size_t>(trx.w) * static_cast<std::size_t>(trx.h)) {
+                apply_blocks8(data);
+                return;
+            }
             apply_rows(data, bytes, bits);
             return;
         }
@@ -1333,6 +1416,31 @@ struct Translator::Impl {
         }
         std::vector<std::uint32_t> texels(static_cast<std::size_t>(w) * h, 0);
         std::uint64_t hash = 1469598103934665603ull;
+        // (An 8-bit one of whole blocks: a block at a time, and known by its indices and colours, a
+        // quarter of its texels.)
+        const bool blocks8 = t0.psm == gs::kPsmt8 && ((w | h) & 15) == 0;
+        if (blocks8) {
+            const std::uint8_t* at = Memory::block8();
+            for (std::uint32_t& p : palette) {
+                p = (p & 0xFFFFFF) | (std::min<std::uint32_t>((p >> 24) * 2, 255) << 24);
+            }
+            hash = hash_bytes(reinterpret_cast<const std::uint8_t*>(palette), sizeof palette, hash);
+            for (int by = 0; by < h; by += 16) {
+                for (int bx = 0; bx < w; bx += 16) {
+                    const std::uint32_t from =
+                        (Memory::nibble_fast(t0.psm, bx, by, t0.tbp0, t0.tbw) / 2) & (kMemBytes - 1) & ~255u;
+                    const std::uint8_t* block = &mem.bytes[from];
+                    std::uint32_t* to = &texels[static_cast<std::size_t>(by) * w + bx];
+                    const std::uint8_t* k = at;
+                    hash = hash_bytes(block, 256, hash);
+                    for (int y = 0; y < 16; ++y, to += w, k += 16) {
+                        for (int x = 0; x < 16; ++x) {
+                            to[x] = palette[block[k[x]]];
+                        }
+                    }
+                }
+            }
+        } else {
         mem.read_rect(t0.psm, t0.tbp0, t0.tbw, w, h, [&](int x, int y, std::uint32_t v) {
                 std::uint32_t colour;
                 if (indexed) {
@@ -1351,6 +1459,7 @@ struct Translator::Impl {
                 texels[static_cast<std::size_t>(y) * w + x] = out_texel;
         });
         hash = hash_bytes(reinterpret_cast<const std::uint8_t*>(texels.data()), texels.size() * 4, hash);
+        }
         // The game's PlayStation buttons and memory card icon become the Xbox's.
         if (indexed) {
             put_icons(texels, w, h);

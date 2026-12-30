@@ -73,6 +73,8 @@ int openrac_xbox_copy_report(char *out, size_t size, unsigned frames) {
     return (int)at;
 }
 
+typedef uint32_t __attribute__((aligned(1), may_alias)) small_u32;
+
 void *memcpy(void *dst, const void *src, size_t n) {
     void *d = dst;
     count_copy((uintptr_t)__builtin_return_address(0), n);
@@ -114,6 +116,24 @@ void *memcpy(void *dst, const void *src, size_t n) {
                 *(uint32_t *)t = *(const uint32_t *)f;
             return dst;
         }
+    }
+    /* A few words: one by one. "rep movsl" takes some 40 cycles to begin, and most copies are these
+     * (9,000 a picture in Kerwan: matrices, vectors, records). */
+    if (n <= 64) {
+        const unsigned char *f = (const unsigned char *)src;
+        unsigned char *t = (unsigned char *)dst;
+        for (; n >= 8; n -= 8, t += 8, f += 8) {
+            const uint32_t a = *(const small_u32 *)f, b = *(const small_u32 *)(f + 4);
+            *(small_u32 *)t = a;
+            *(small_u32 *)(t + 4) = b;
+        }
+        if (n >= 4) {
+            *(small_u32 *)t = *(const small_u32 *)f;
+            n -= 4, t += 4, f += 4;
+        }
+        for (; n; --n)
+            *t++ = *f++;
+        return dst;
     }
     size_t words = n >> 2, rest = n & 3;
 
@@ -164,6 +184,14 @@ void *memset(void *dst, int c, size_t n) {
 
     v |= v << 8;
     v |= v << 16;
+    if (n <= 64) { /* as in memcpy */
+        unsigned char *t = (unsigned char *)dst;
+        for (; n >= 4; n -= 4, t += 4)
+            *(small_u32 *)t = v;
+        for (; n; --n)
+            *t++ = (unsigned char)c;
+        return dst;
+    }
     __asm__ __volatile__("cld\n\t"
                          "rep stosl\n\t"
                          "movl %3, %%ecx\n\t"
@@ -174,7 +202,7 @@ void *memset(void *dst, int c, size_t n) {
     return dst;
 }
 
-typedef uint32_t __attribute__((aligned(1), may_alias)) loose_u32;
+typedef small_u32 loose_u32;
 
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *p = (const unsigned char *)a, *q = (const unsigned char *)b;
