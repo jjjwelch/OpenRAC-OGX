@@ -978,8 +978,11 @@ static int is_piece(const openrac_gs_vertex *v) {
 /* The texture coordinates at the PS2's first and last pixels of a piece's side (from p0 to p1), kept to
  * the middles of the piece's own border texels: a page of text scrolls by parts of a pixel, and the
  * filter reaches over the border then too. (1/32 of a texel more, which the chip's pixels are off.) An
- * end that is the picture's own border, and clamped there, stays. n: the picture's texels. */
-static void piece_side(float p0, float p1, float t0, float t1, float n, int clamped, float *a, float *b) {
+ * end that is the picture's own border, and clamped there, stays. n: the picture's texels. pixels:
+ * drawn pixel for pixel, as in the menus' panels: those texels at those pixels, not already at the
+ * piece's corners half a pixel before (boot139: letters half a texel narrower, and blurred for it, on
+ * every tick but the ones where the text stood on whole pixels, which pulsed). */
+static void piece_side(float p0, float p1, float t0, float t1, float n, int clamped, int pixels, float *a, float *b) {
     const float first = ceilf(p0), last = ceilf(p1) - 1.0f;
     const float step = (t1 - t0) / (p1 - p0);
     const float in = 0.53125f / n;
@@ -992,6 +995,11 @@ static void piece_side(float p0, float p1, float t0, float t1, float n, int clam
     if (t1 - t0 >= 4.0f / n) {
         from = from < t0 + in ? t0 + in : from;
         to = to > t1 - in ? t1 - in : to;
+        if (pixels && last > first) {
+            const float slope = (to - from) / (last - first);
+            from -= (first - p0) * slope;
+            to += (p1 - last) * slope;
+        }
     }
     *a = clamped && (t0 <= 0.0f || t0 >= 1.0f) ? t0 : from;
     *b = clamped && (t1 <= 0.0f || t1 >= 1.0f) ? t1 : to;
@@ -1013,6 +1021,50 @@ static int texel_on_pixel(const openrac_gs_draw *d, const openrac_gs_vertex *v, 
             return 0;
     }
     return 1;
+}
+
+/* The letters that move by parts of a pixel.
+ *
+ * Between two pixels, a letter's last row should fade out in one row of pixels as it comes in in the
+ * next. Its rectangle has no next row: a "y", whose tail is in the last row of its piece, had that
+ * row at full strength on one tick and at half on another (seen as a flicker of the tails while the
+ * help menus' text goes up; the PS2 does the same). So a letter is drawn as three strips: its own
+ * texels, middle to middle, and half a texel more on each side of either end, where its border row
+ * fades to nothing. Up and down in the menus' panels, whose text goes up; left to right on the
+ * screen itself, where the messages go across. */
+static BVertex *g_soft;
+static uint32_t g_soft_cap;
+
+static int is_letter(const openrac_gs_vertex *v, const Tex *t) {
+    return t->w == 256 && t->h == 128 && is_piece(v) && fabsf((v[1].u - v[0].u) * 256.0f - (v[1].x - v[0].x)) < 0.01f
+        && fabsf((v[2].v - v[0].v) * 128.0f - (v[2].y - v[0].y)) < 0.01f && v[2].y - v[0].y > 7.9f
+        && v[2].y - v[0].y < 32.1f && v[1].x - v[0].x > 3.9f;
+}
+
+/* b: the six vertices as they were filled in (u, v from piece_side), t0 and t1 the piece's own
+ * coordinates along the side that is cut; to: eighteen. */
+static void soft_piece(const BVertex *b, int across, float t0, float t1, float texel, BVertex *to) {
+    const float p0 = across ? b[0].x : b[0].y, p1 = across ? b[1].x : b[2].y;
+    const float half = 0.5f * (p1 - p0) * texel / (t1 - t0);
+    const float p[4][2] = {{p0 - half, 0.0f}, {p0 + half, 1.0f}, {p1 - half, 1.0f}, {p1 + half, 0.0f}};
+    const float in = 0.5f * texel;
+    int k, i;
+    for (k = 0; k < 3; ++k)
+        for (i = 0; i < 6; ++i, ++to) {
+            const int far_end = across ? (i == 1 || i == 3 || i == 5) : (i == 2 || i == 4 || i == 5);
+            const float *at = p[k + far_end];
+            const float t = k == 0 ? t0 + in : k == 2 ? t1 - in : far_end ? t1 - in : t0 + in;
+            const uint32_t a = (uint32_t)((float)(b[i].colour >> 24) * at[1] + 0.5f);
+            *to = b[i];
+            to->colour = (b[i].colour & 0x00FFFFFFu) | (a << 24);
+            if (across) {
+                to->x = at[0];
+                to->u = t;
+            } else {
+                to->y = at[0];
+                to->v = t;
+            }
+        }
 }
 
 static void set_state(const openrac_gs_draw *d, int depth_wanted, int linear, float sx, float sy, int ox, int oy) {
@@ -1376,6 +1428,8 @@ int openrac_xbox_gs_render(void *device) {
         float uo = 0.0f, vo = 0.0f;
         Target *tg = NULL;
         const Tex *uploaded = NULL;
+        const BVertex *send = &g_bv[d->first];
+        uint32_t send_count = d->count;
         int linear = d->linear;
 
         /* The draw's target: a small picture's place on its sheet. */
@@ -1473,18 +1527,39 @@ int openrac_xbox_gs_render(void *device) {
             const float w = (float)uploaded->w, h = (float)uploaded->h;
             if (!on_screen && texel_on_pixel(d, s, w, h))
                 linear = 0;
-            else
-                for (k = 0; k + 6 <= d->count; k += 6)
+            else {
+                uint32_t soft = 0; /* whether the draw has letters, then how many vertices so far */
+                for (k = 0; d->blend && d->count % 6 == 0 && k < d->count && !soft; k += 6)
+                    soft = is_letter(s + k, uploaded);
+                if (soft && grow((void **)&g_soft, &g_soft_cap, d->count * 3, sizeof(BVertex))) {
+                    send = g_soft;
+                    send_count = 0;
+                }
+                for (k = 0; k + 6 <= d->count; k += 6) {
                     if (is_piece(s + k)) {
                         BVertex *b = &g_bv[d->first + k];
                         float u0, u1, v0, v1;
-                        piece_side(s[k].x, s[k + 1].x, s[k].u, s[k + 1].u, w, d->clamp_u, &u0, &u1);
-                        piece_side(s[k].y, s[k + 2].y, s[k].v, s[k + 2].v, h, d->clamp_v, &v0, &v1);
+                        piece_side(s[k].x, s[k + 1].x, s[k].u, s[k + 1].u, w, d->clamp_u, !on_screen, &u0, &u1);
+                        piece_side(s[k].y, s[k + 2].y, s[k].v, s[k + 2].v, h, d->clamp_v, !on_screen, &v0, &v1);
                         b[0].u = b[2].u = b[4].u = u0;
                         b[1].u = b[3].u = b[5].u = u1;
                         b[0].v = b[1].v = b[3].v = v0;
                         b[2].v = b[4].v = b[5].v = v1;
                     }
+                    if (send != g_soft)
+                        continue;
+                    if (is_letter(s + k, uploaded)) {
+                        if (on_screen)
+                            soft_piece(&g_bv[d->first + k], 1, s[k].u, s[k + 1].u, 1.0f / w, g_soft + send_count);
+                        else
+                            soft_piece(&g_bv[d->first + k], 0, s[k].v, s[k + 2].v, 1.0f / h, g_soft + send_count);
+                        send_count += 18;
+                    } else {
+                        memcpy(g_soft + send_count, &g_bv[d->first + k], 6 * sizeof(BVertex));
+                        send_count += 6;
+                    }
+                }
+            }
         }
         /* The messages over the play (the help desk's, a pickup's) are drawn with the depth test, their
          * box and their words all at the one nearest depth, in order: the words show only where the
@@ -1492,8 +1567,8 @@ int openrac_xbox_gs_render(void *device) {
          * without it: the words came and went over their box as the camera moved (boot107), which
          * the emulator, exact about equal depths, does not show. */
         set_state(d, on_screen && farthest < 0.99999f, linear, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
-        D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, d->count,
-                                 &g_bv[d->first], sizeof(BVertex));
+        D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, send_count,
+                                 send, sizeof(BVertex));
     }
 
     if (cur_target != 0)

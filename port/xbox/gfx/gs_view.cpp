@@ -821,6 +821,14 @@ struct Translator::Impl {
         if (cast != nullptr && cast->blocks.size() == bytes && it->second.block_at.size() * 256 == bytes) {
             LastUpload& lu = it->second;
             put_blocks(lu, *cast);
+            // What the game keeps there now is this one: any other that came from there is not to be
+            // known by its place any more (the menus read each page's picture into the same memory).
+            for (LastUpload::Cast& c : lu.casts) {
+                if (&c != cast && c.from == data) {
+                    c.from = nullptr;
+                    c.times = 0;
+                }
+            }
             if (cast->from != data) {
                 cast->from = data;
                 cast->times = 0;
@@ -870,17 +878,26 @@ struct Translator::Impl {
             }
             lu.used = frame_no;
             if (!place.to_screen) {
+                for (LastUpload::Cast& c : lu.casts) {
+                    if (c.from == data) {
+                        c.from = nullptr;
+                        c.times = 0;
+                    }
+                }
                 keep_cast(lu, h, place, bytes);
             }
         }
     }
 
-    // A sum over sixteen bytes of each 256, the k-th sixteen of them.
+    // A sum over sixteen bytes of each 256, a different sixteen from one 256 to the next (k: where they
+    // start). Always the same sixteen were one column of a picture 256 wide, and the right-hand columns
+    // of the menus' pictures are empty in all of them: boot139 took one picture for another there.
     static std::uint32_t part_sum(const std::uint8_t* data, std::size_t bytes, std::uint32_t k) {
         std::uint32_t h = 0x811C9DC5u + k;
-        for (std::size_t at = std::size_t{k} * 16; at + 16 <= bytes; at += 256) {
+        std::uint32_t row = k;
+        for (std::size_t block = 0; block + 256 <= bytes; block += 256, row += 7) {
             std::uint32_t w[4];
-            std::memcpy(w, data + at, 16);
+            std::memcpy(w, data + block + (row & 15) * 16, 16);
             h = (std::rotl(h, 5) ^ w[0]) * 0x9E3779B1u;
             h = (std::rotl(h, 5) ^ w[1]) * 0x85EBCA77u;
             h = (std::rotl(h, 5) ^ w[2]) * 0xC2B2AE3Du;
