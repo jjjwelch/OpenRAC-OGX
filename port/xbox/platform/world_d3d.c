@@ -250,6 +250,19 @@ static const char kShader[] =
     "min oFog.x, r4.x, c10.w\n"
     "mov oD0, v3\n"
     "mov oT0, v9\n";
+/* A point light on the level (world_lights): the same places to the bit, and for colour the light's (c3)
+ * times the vertex's part of it (v3), up to what the PS2 clamps the sum at (c11.x) less what the surface
+ * has already (v3.w). */
+static char g_shader_lit_text[sizeof kShader + 160];
+static DWORD g_shader_lit;
+static const char kLitColour[] =
+    "mul r6.xyz, v3, c3\n"
+    "add r7.x, c11.x, -v3.w\n"
+    "min r6.xyz, r6, r7.x\n"
+    "max r6.xyz, r6, c11.y\n"
+    "mov oD0.xyz, r6\n"
+    "mov oD0.w, c11.z\n"
+    "mov oT0, v9\n";
 
 /* Posed mobys on the chip (boot98; the processor posed them before, 6-17 ms a frame on Veldin):
  * each vertex's position moved by up to four of the palette's joints (stream 1: their numbers,
@@ -2895,6 +2908,21 @@ static int make_shaders(void) {
         XGBuffer_Release(errors);
     code = errors = NULL;
     if (ok) {
+        const char *cut = strstr(kShader, "mov oD0");
+        memcpy(g_shader_lit_text, kShader, (size_t)(cut - kShader));
+        strcpy(g_shader_lit_text + (cut - kShader), kLitColour);
+        if (FAILED(XGAssembleShader("lit.vsh", g_shader_lit_text, strlen(g_shader_lit_text), 0, NULL, &code, &errors,
+                                    NULL, NULL, NULL, NULL)) || !code
+            || FAILED(D3DDevice_CreateVertexShader(kDeclInst, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                   &g_shader_lit, 0))) {
+            log_line("world: no shader for the blasts' light on the level", 0, 0, 0);
+            g_shader_lit = 0;
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+        code = errors = NULL;
         /* c-96 to c95 for the posing shader's palette; the fixed pipeline (the 2D picture's
          * transformed vertices) still works in this mode. */
         D3DDevice_SetShaderConstantMode(D3DSCM_192CONSTANTSANDFIXEDPIPELINE);
@@ -5212,13 +5240,14 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
  * vertices in a light's reach out again every tick; here those are the level's recorded buffers. What a light
  * adds to a vertex is its colour, which changes every tick, times a part that depends on places only: that
  * part is worked out once, a colour stream beside the mesh's own vertices, and the lit pieces are drawn once
- * more, added, the light's colour the blend's constant.
+ * more, added, the light's colour a constant of their shader.
  * The level file has no normals but a moby's: they are made from the triangles here, turned to the
  * camera, as the file's go round either way; a face is lit where the light is on the side seen. */
 #define LIT_SLOTS 8
 #define LIT_VERTICES 6144 /* a light's most, 4 bytes each */
 #define LIT_PIECES 192    /* and its most submeshes */
 #define LIT_PASS 2560     /* vertices worked out in one frame: 0.5 ms or so */
+#define LIT_DRAWS 256     /* drawn in one frame, all the lights together (Batalia has all 8 at once) */
 #define LIT_MESH 1536     /* the most in one submesh (the levels' largest: 1444) */
 struct LitPiece {
     uint32_t ii, si;
@@ -5265,6 +5294,14 @@ static void lit_find(struct LitSlot *o, const float *l, const float *eye) {
         /* Into its place in the list. */
         if (o->wanted == 96 && o->want[95].much >= much)
             continue;
+        /* A level has some of its ties twice or three times in one place (a rock of Batalia's): one
+         * drawn over another is the same picture, but their light would add up. */
+        for (k = 0; k < o->wanted; ++k)
+            if (o->want[k].much == much && g_w.instances[o->want[k].ii].mesh == in->mesh
+                && memcmp(g_w.instances[o->want[k].ii].centre, in->centre, 12) == 0)
+                break;
+        if (k < o->wanted)
+            continue;
         k = o->wanted < 96 ? o->wanted++ : 95;
         for (; k > 0 && o->want[k - 1].much < much; --k)
             o->want[k] = o->want[k - 1];
@@ -5282,7 +5319,7 @@ static void lit_piece(struct LitSlot *o, uint32_t slot, uint32_t ii, uint32_t si
     const uint16_t *idx = g_w.indices + sub->first_index;
     DWORD *out = (DWORD *)(g_lit_memory + slot * (LIT_VERTICES * 4)) + o->vertices;
     float whole[3], part = 0.0f;
-    uint32_t i, k, most = 0;
+    uint32_t i, k, most = 0, base = 0;
     if (!q || sub->alpha == 2 || sub->indices == 0 || sub->vertices > LIT_MESH
         || o->vertices + sub->vertices > LIT_VERTICES || o->pieces == LIT_PIECES)
         return;
@@ -5316,6 +5353,24 @@ static void lit_piece(struct LitSlot *o, uint32_t slot, uint32_t ii, uint32_t si
         part = 1.0f - sqrtf(dot3(whole, whole)) / o->at[3];
         unit3(whole);
     }
+    /* The light it has already, of a few of its vertices (0x80 whole). */
+    {
+        const uint32_t first = g_w.meshes[in->mesh].first_submesh, step = sub->vertices / 8 + 1;
+        const uint8_t *own = (const uint8_t *)g_w.inst_c[ii];
+        uint32_t stride = 4, count = 0;
+        if (g_w.colour_stream_first[ii] == ~0u || !own) {
+            own = (const uint8_t *)((g_w.sub_streams[si].Data & 0x0FFFFFFFu) | 0x80000000u) + 12;
+            stride = 24;
+        } else {
+            for (k = first; k < si; ++k)
+                own += g_w.submeshes[k].vertices * 4;
+        }
+        for (i = 0; i < sub->vertices; i += step, ++count) {
+            const uint8_t *v = own + i * stride;
+            base += v[0] > v[1] ? (v[0] > v[2] ? v[0] : v[2]) : v[1] > v[2] ? v[1] : v[2];
+        }
+        base = count ? base / count : 0;
+    }
     for (i = 0; i < sub->vertices; ++i) {
         const float len = dot3(n[i], n[i]);
         float d = 0.0f;
@@ -5335,7 +5390,7 @@ static void lit_piece(struct LitSlot *o, uint32_t slot, uint32_t ii, uint32_t si
             c = 255;
         if (c > most)
             most = c;
-        out[i] = 0x80000000u | c << 16 | c << 8 | c;
+        out[i] = base << 24 | c << 16 | c << 8 | c;
     }
     if (most < 8)
         return; /* nothing one could see of it: its room is the next one's */
@@ -5349,15 +5404,14 @@ static void lit_piece(struct LitSlot *o, uint32_t slot, uint32_t ii, uint32_t si
 
 /* The level's pieces the point lights reach, once more, added. After the static level. */
 static void world_lights(const openrac_gs_world *c) {
-    uint32_t i, k, s, budget = LIT_PASS, last = ~0u;
-    int begun = 0;
-    if (!c->have_lights || g_no_lit || !g_w.cpos || !g_w.instances)
+    uint32_t i, k, s, budget = LIT_PASS, draws = LIT_DRAWS, last;
+    int begun = 0, found = 0;
+    if (!c->have_lights || g_no_lit || !g_shader_lit || !g_w.cpos || !g_w.instances)
         return;
     for (i = 0; i < LIT_SLOTS; ++i) {
         const float *l = c->points[i];
         struct LitSlot *o;
-        float colour[3], d[3], e[3];
-        DWORD blend = 0xFF000000u;
+        float colour[4], d[3], e[3];
         if (!(l[7] > 0.0f && l[7] < 1000.0f) || !(l[0] > 0.02f || l[1] > 0.02f || l[2] > 0.02f)
             || !sphere_in_view(c, l + 4, l[7]))
             continue;
@@ -5377,8 +5431,13 @@ static void world_lights(const openrac_gs_world *c) {
             d[k] = l[4 + k] - o->at[k];
             e[k] = c->eye[k] - o->eye[k];
         }
-        if (o->at[3] != l[7] || dot3(d, d) > 1.0f || dot3(e, e) > 16.0f)
-            lit_find(o, l, c->eye);
+        if (o->at[3] != l[7] || dot3(d, d) > 1.0f || dot3(e, e) > 16.0f) {
+            if (found && (o->at[3] != l[7] || dot3(d, d) > 1.0f))
+                continue; /* one a frame: its turn comes in the next */
+            if (!found)
+                lit_find(o, l, c->eye);
+            found = 1;
+        }
         while (o->next < o->wanted && budget) {
             const uint32_t ii = o->want[o->next++].ii;
             const XlvMesh *mesh = &g_w.meshes[g_w.instances[ii].mesh];
@@ -5396,18 +5455,17 @@ static void world_lights(const openrac_gs_world *c) {
             g_lit_pass = 1;
             g_fade = 0x80;
             D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
-            D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_CONSTANTCOLOR);
+            D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_ONE);
             D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
             D3DDevice_SetRenderState(D3DRS_FOGCOLOR, 0); /* what the fog leaves of it, not the fog once more */
-            D3DDevice_SetVertexShader(g_shader_inst);
+            D3DDevice_SetVertexShader(g_shader_lit);
         }
-        for (k = 0; k < 3; ++k) {
-            /* The picture's stage doubles (0x80 is whole there, 255 here), and a light may be over 1. */
-            colour[k] = l[k] * 127.5f;
-            blend |= (DWORD)(colour[k] <= 0.0f ? 0.0f : colour[k] > 255.0f ? 255.0f : colour[k]) << (16 - k * 8);
-        }
-        D3DDevice_SetRenderState(D3DRS_BLENDCOLOR, blend);
-        for (k = 0; k < o->pieces; ++k) {
+        for (k = 0; k < 3; ++k)
+            colour[k] = l[k] * 0.5f; /* the picture's stage doubles: 0x80 is whole there */
+        colour[3] = 0.0f;
+        D3DDevice_SetVertexShaderConstant(3, colour, 1);
+        last = ~0u;
+        for (k = 0; k < o->pieces && draws; ++k) {
             const struct LitPiece *p = &o->piece[k];
             const XlvInstance *in = &g_w.instances[p->ii];
             if (p->ii != last) {
@@ -5416,10 +5474,30 @@ static void world_lights(const openrac_gs_world *c) {
                         ++k;
                     continue;
                 }
+                {
+                    /* The PS2 clamps a surface's light at 243 (0x80 whole), all the lights on it added:
+                     * less, then, for what the lights before this one gave it. */
+                    float most[4] = {243.0f / 255.0f, 0.0f, 128.0f / 255.0f, 0.0f};
+                    uint32_t j;
+                    for (j = 0; j < i; ++j) {
+                        const float *b = c->points[j];
+                        const float u[3] = {in->centre[0] - b[4], in->centre[1] - b[5], in->centre[2] - b[6]};
+                        const float far2 = dot3(u, u), top = b[0] > b[1] ? b[0] : b[1];
+                        if (b[7] > 0.0f && far2 < b[7] * b[7] && top > 0.02f)
+                            most[0] -= top * 0.5f * (1.0f - sqrtf(far2) / b[7]);
+                    }
+                    if (most[0] < 0.05f) {
+                        while (k + 1 < o->pieces && o->piece[k + 1].ii == p->ii)
+                            ++k;
+                        continue;
+                    }
+                    D3DDevice_SetVertexShaderConstant(11, most, 1);
+                }
                 shader_matrix(in->matrix, NULL);
                 last = p->ii;
             }
             draw_submesh(&g_w.submeshes[p->si], &g_w.sub_streams[p->si], (D3DVertexBuffer *)&p->stream, 0);
+            --draws;
         }
     }
     if (begun) {
