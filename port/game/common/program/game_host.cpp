@@ -1005,8 +1005,8 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
             e.moby = moby;
             e.frame = g_frame;
             e.hash = hash;
-            e.pose = scene::moby_pose_matrices(
-                std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby
+            scene::moby_pose_matrices_into(
+                std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby, e.pose
             );
             found = &e.pose;
         }

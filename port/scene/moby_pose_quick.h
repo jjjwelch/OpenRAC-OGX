@@ -15,8 +15,8 @@ namespace openrac::scene {
 
 // Writes the joints of the moby at `moby` to `out`, 16 floats each (four rows; at most `room` joints):
 // its palette (each pose times its inverse bind matrix) when `bind`, else the poses alone. Returns
-// their count; -1 for what is not the usual case (a pose layer, as Ratchet's arm with a weapon, or
-// data the full evaluator must judge), `out` then unfinished. `alone`, when asked for: the poses alone
+// their count; -1 for what is not the usual case
+// (data the full evaluator must judge), `out` then unfinished. `alone`, when asked for: the poses alone
 // with a palette, 16 floats a joint, until the next call.
 int quick_moby_pose(
     const std::uint8_t* ram, std::size_t size, std::uint32_t moby, bool bind, float* out, int room,

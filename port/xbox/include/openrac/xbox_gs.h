@@ -97,11 +97,12 @@ typedef struct openrac_gs_own {
  * shadows, the planet a flight goes to): corners in game units, the strip 0 1 2, 1 2 3; colours
  * 0xAARRGGBB with 0x80 whole; `state` its texture, filter, wrapping and blend. */
 #define OPENRAC_GS_QUADS 1024 /* the callbacks' and the particles: at 640 the rain of Oltanis went out as lightning struck */
+#define OPENRAC_GS_LOOKS 128  /* different states among them */
 typedef struct openrac_gs_quad {
     float corner[4][3];
     uint32_t colour[4];
     float st[4][2];
-    openrac_gs_draw state;
+    uint32_t look; /* which of the world's looks */
 } openrac_gs_quad;
 
 /* A character's shadow: capsules on its joints, cast along `direction` onto the ground between the
@@ -161,13 +162,15 @@ typedef struct openrac_gs_world {
      * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
     uint32_t own_count;
     openrac_gs_own own[OPENRAC_GS_OWN];
-    uint32_t quad_count;
+    uint32_t quad_count, look_count;
     openrac_gs_quad quads[OPENRAC_GS_QUADS];
+    openrac_gs_draw looks[OPENRAC_GS_LOOKS];
     /* The game's own triangle strips in its world: water, seas, lava, overlays with scrolling
      * textures (gfx/gs_view.h's Strip). Each its state, `count` vertices from `first`, own 1 when
      * the GS's fog is on it. The vertices are the frame's own copy (gs_d3d.c). */
     uint32_t strip_count, strip_vertex_count;
     openrac_gs_draw strips[OPENRAC_GS_STRIPS];
+    float strip_spheres[OPENRAC_GS_STRIPS][4]; /* each one's middle and its reach round it */
     const openrac_gs_strip_vertex *strip_vertices;
     uint32_t shadow_count, capsule_count;
     openrac_gs_shadow shadows[OPENRAC_GS_SHADOWS];
@@ -255,11 +258,13 @@ void openrac_xbox_gs_expect_nothing(const char* why);
 void openrac_xbox_gs_expect_check(void);
 /* The game thread: a texture no frame uses any more. */
 void openrac_xbox_gs_evict(uint32_t id);
-/* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. */
+/* The game thread: a frame's draws in a `width` x `height` frame buffer, copied. The world's strip
+ * vertices are not: `strips`, malloc'd with room for `strips_room`, is taken as it is, and an older
+ * frame's put in its place. */
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
                             const openrac_gs_target *targets, uint32_t target_count,
-                            const openrac_gs_world *world);
+                            const openrac_gs_world *world, openrac_gs_strip_vertex **strips, uint32_t *strips_room);
 
 /* The render thread: draws the newest frame into the back buffer (between BeginScene and
  * EndScene, which it calls). Returns 0 when the game has drawn no frame in the last 2 seconds,

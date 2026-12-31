@@ -91,6 +91,10 @@ std::vector<assets::rac1::JointMatrix> moby_palette(
 std::vector<assets::rac1::JointMatrix> moby_pose_matrices(
     std::span<const std::uint8_t> ram, std::uint32_t moby
 );
+// The same into `out`, whose room is used again: the game asks for some twenty a tick.
+void moby_pose_matrices_into(
+    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<assets::rac1::JointMatrix>& out
+);
 
 // How far apart two frames of a class pose its joints: the largest turn of any joint (radians) and
 // the largest move of any joint's translation (packed model units). A joint a frame does not

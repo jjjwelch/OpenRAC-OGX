@@ -26,7 +26,9 @@
 #pragma once
 
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <unordered_map>
 #include <string>
@@ -99,14 +101,39 @@ struct Draw {
 // `first`, and the state the GS had for it.
 struct StripVertex {
     float x, y, z;       // The game's units.
-    std::uint32_t rgba;  // R low, 0x80 whole.
+    std::uint32_t argb;  // The backend's order: B low; 0x80 whole.
     float s, t;
+};
+// The frame's strip vertices, malloc'd: the backend takes them whole and gives back an old frame's
+// room (Batalia's sea is 100 KB a picture, copied twice more until boot143).
+struct StripVertices {
+    StripVertex* at = nullptr;
+    std::uint32_t count = 0, room = 0;
+    StripVertices() = default;
+    StripVertices(const StripVertices&) = delete;
+    StripVertices& operator=(const StripVertices&) = delete;
+    ~StripVertices() { std::free(at); }
+    // `n` more, not cleared; null with no memory for them.
+    StripVertex* more(std::uint32_t n) {
+        if (count + n > room) {
+            const std::uint32_t to = (std::max(count + n, room + room / 2) + 1023u) & ~1023u;
+            auto* grown = static_cast<StripVertex*>(std::realloc(at, to * sizeof(StripVertex)));
+            if (grown == nullptr) {
+                return nullptr;
+            }
+            at = grown;
+            room = to;
+        }
+        count += n;
+        return at + (count - n);
+    }
 };
 constexpr std::size_t kStrips = 256, kStripVertices = 16384;  // at most, a frame
 struct Strip {
     std::uint32_t first = 0, count = 0;
     DrawState state;
     bool fogged = false;  // PRIM.FGE
+    float sphere[4] = {};  // Its middle and its reach round it.
 };
 
 // What a frame left out or found, for the log.
@@ -142,7 +169,7 @@ struct Frame {
     // The strips the game sent its VU1 strip program (water, seas, lava, overlays with scrolling
     // textures, trails: docs/engine/systems/WORLD_ANIMATION.md), as they were at that moment.
     std::vector<Strip> strips;
-    std::vector<StripVertex> strip_vertices;
+    StripVertices strip_vertices;
     FrameStats stats;
 };
 

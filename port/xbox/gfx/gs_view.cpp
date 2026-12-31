@@ -2247,6 +2247,21 @@ struct Translator::Impl {
             ++next_held;
         }
     }
+    // Words `i` to `end`, read where they are: in the game's memory while one block of it has them all
+    // (its lists were copied here first until boot143, 200 KB a picture on Batalia).
+    const std::uint32_t* look(std::size_t i, std::size_t end) {
+        while (next_held < held.size() && held[next_held].first + held[next_held].count <= i) {
+            ++next_held;
+        }
+        if (next_held < held.size()) {
+            const Held& h = held[next_held];
+            if (h.first <= i && end <= h.first + h.count) {
+                return h.from + (i - h.first);
+            }
+            bring(i, end);
+        }
+        return &words[i];
+    }
     // Where each run of words read from one place starts: its first word and its address (the
     // VIF codes that align to a qword ask for a word's address; a word's own list of them was a
     // second copy of the whole stream, 2 MB a frame in the pause menu).
@@ -2443,7 +2458,7 @@ struct Translator::Impl {
     void strip_draw() {
         const bool whole = strip.tag && strip.st != nullptr && strip.rgba != nullptr && strip.xyz != nullptr;
         strip.tag = false;
-        if (!whole || unseen || out->strip_vertices.size() + strip.count > kStripVertices || out->strips.size() >= kStrips) {
+        if (!whole || unseen || out->strip_vertices.count + strip.count > kStripVertices || out->strips.size() >= kStrips) {
             return;
         }
         const u64 prim_was = prim;
@@ -2469,15 +2484,34 @@ struct Translator::Impl {
                                  && (static_cast<int>(te.afail) == 1 || static_cast<int>(te.afail) == 3);
         const bool sea = al.a == 0 && al.b == 1 && al.c == 2 && al.d == 1 && al.fix > 0x60;
         s.state.depth_write = !colour_only && !zb.zmsk && (sea || !s.state.blend);
-        s.first = static_cast<std::uint32_t>(out->strip_vertices.size());
+        s.first = out->strip_vertices.count;
         s.count = strip.count;
-        out->strip_vertices.resize(s.first + s.count);
-        StripVertex* v = &out->strip_vertices[s.first];
-        for (std::uint32_t k = 0; k < s.count; ++k) {
-            std::memcpy(&v[k].x, strip.xyz + k * 3, 12);
-            v[k].rgba = strip.rgba[k];
-            std::memcpy(&v[k].s, strip.st + k * 2, 8);
+        StripVertex* v = out->strip_vertices.more(s.count);
+        if (v == nullptr) {
+            return;
         }
+        float low[3] = {1.0e30f, 1.0e30f, 1.0e30f}, high[3] = {-1.0e30f, -1.0e30f, -1.0e30f};
+        for (std::uint32_t k = 0; k < s.count; ++k) {
+            float at[3];
+            std::memcpy(at, strip.xyz + k * 3, 12);
+            const std::uint32_t c = strip.rgba[k];
+            v[k].x = at[0];
+            v[k].y = at[1];
+            v[k].z = at[2];
+            v[k].argb = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
+            std::memcpy(&v[k].s, strip.st + k * 2, 8);
+            for (int i = 0; i < 3; ++i) {
+                low[i] = at[i] < low[i] ? at[i] : low[i];
+                high[i] = at[i] > high[i] ? at[i] : high[i];
+            }
+        }
+        float far2 = 0.0f;
+        for (int i = 0; i < 3; ++i) {
+            const float half = (high[i] - low[i]) * 0.5f;
+            s.sphere[i] = low[i] + half;
+            far2 += half * half;
+        }
+        s.sphere[3] = std::sqrt(far2);
         out->strips.push_back(s);
     }
 
@@ -2498,8 +2532,8 @@ struct Translator::Impl {
             while (next_mark < seen.size() && i >= seen[next_mark].word && gif.mode < 0) {
                 draw_mark(seen[next_mark++]);
             }
-            bring(i, i + 1);
-            const std::uint32_t w = words[i++];
+            const std::uint32_t w = *look(i, i + 1);
+            ++i;
             const std::uint32_t cmd = (w >> 24) & 0x7F;
             const std::uint32_t num = (w >> 16) & 0xFF;
             const std::uint32_t imm = w & 0xFFFF;
@@ -2509,8 +2543,7 @@ struct Translator::Impl {
                 const std::uint32_t read = wl <= cl ? count : cl * (count / wl) + std::min(count % wl, cl);
                 const std::uint32_t bits = (32u >> vl) * (vn + 1) * read;
                 if ((imm & 0x3FF) <= 3 && i + (bits + 31) / 32 <= n) {
-                    bring(i, i + (bits + 31) / 32);
-                    strip_unpack(imm & 0x3FF, vn, vl, count, &words[i]);
+                    strip_unpack(imm & 0x3FF, vn, vl, count, look(i, i + (bits + 31) / 32));
                 }
                 i += (bits + 31) / 32;
                 continue;
@@ -2584,8 +2617,7 @@ struct Translator::Impl {
                             i += std::size_t{k} * 4;
                             continue;
                         }
-                        bring(i, i + 4);
-                        gif_qword(&words[i]);
+                        gif_qword(look(i, i + 4));
                         i += 4;
                         --qw;
                     }
@@ -2648,7 +2680,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     out.world_at = -1;
     out.first_vu = -1;
     out.strips.clear();
-    out.strip_vertices.clear();
+    out.strip_vertices.count = 0;
     out.stats = FrameStats{};
     ++m->frame_no;
     m->forget_screens();

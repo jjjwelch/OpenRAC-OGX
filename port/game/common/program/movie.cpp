@@ -396,7 +396,7 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
             {0, 0, 0, 0, 0, 1, 0x80000000u},   {512, 0, 0, 0, 0, 1, 0x80000000u},   {0, 448, 0, 0, 0, 1, 0x80000000u},
             {512, 0, 0, 0, 0, 1, 0x80000000u}, {512, 448, 0, 0, 0, 1, 0x80000000u}, {0, 448, 0, 0, 0, 1, 0x80000000u},
         };
-        openrac_xbox_gs_submit(512, 448, at, 6, &black, 1, nullptr, 0, nullptr);
+        openrac_xbox_gs_submit(512, 448, at, 6, &black, 1, nullptr, 0, nullptr, nullptr, nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(3000));
     }
     int w = 0, h = 0;
@@ -477,7 +477,7 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
                 - std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count(),
             1.0 / fps
         ));
-        openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
+        openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr, nullptr, nullptr);
         ++presented;
         const auto asked = std::chrono::steady_clock::now();
         while (openrac_xbox_gs_drawn() == drawn
@@ -681,7 +681,7 @@ int play_movie_xbox(std::uint32_t lsn, std::uint32_t bytes, int start_skips) {
                 std::memset(argb + static_cast<std::size_t>(fh) * tw, 0, static_cast<std::size_t>(th - fh) * tw * 4);
                 const std::uint32_t drawn = openrac_xbox_gs_drawn();
                 openrac_xbox_gs_upload_argb(kMovieTexture, tw, th, argb);
-                openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr);
+                openrac_xbox_gs_submit(w, h, quad, 6, &draw, 1, nullptr, 0, nullptr, nullptr, nullptr);
                 ++presented;
                 // The picture's thread sits below this one: give it the processor until it has
                 // put this frame up (or 50 ms), or a busy decoder starves it and the movie stalls.

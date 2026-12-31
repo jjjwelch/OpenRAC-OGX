@@ -4559,12 +4559,6 @@ static void clip_fixed(void) {
     D3DDevice_FlushVertexCache();
 }
 
-static int same_look(const openrac_gs_draw *a, const openrac_gs_draw *b) {
-    return a->texture == b->texture && a->tcc == b->tcc && a->tfx == b->tfx && a->linear == b->linear
-           && a->clamp_u == b->clamp_u && a->clamp_v == b->clamp_v && a->a == b->a && a->b == b->b && a->c == b->c
-           && a->d == b->d && a->fix == b->fix;
-}
-
 /* The characters' shadows on the ground: closed volumes counted in the stencil, their fronts against
  * their backs, and what lies inside made a quarter darker, once, however many overlap: as the console
  * counts them in its picture's alpha (docs/engine/systems/SHADOWS.md, 5). Drawn over the level and
@@ -4713,17 +4707,46 @@ static __inline int planes_past(const ViewQuick *q, __m128 v) {
     return (close & 1) | out << 1 | ((close & 2) | drop ? 0x100 : 0);
 }
 
+/* A quad's corners after those waiting, in the order round it. */
+static __inline void quad_corners(const openrac_gs_quad *q) {
+    static const uint8_t round[4] = {1, 3, 2, 0};
+    ClipVertex *o;
+    int k;
+    if (!g_clip_quads || g_clip_count + 4 > sizeof g_clip / sizeof g_clip[0]) {
+        clip_flush(NULL, 0);
+        g_clip_quads = 1;
+    }
+    o = &g_clip[g_clip_count];
+    g_clip_count += 4;
+    for (k = 0; k < 4; ++k, ++o) {
+        const int r = round[k];
+        o->x = q->corner[r][0];
+        o->y = q->corner[r][1];
+        o->z = q->corner[r][2];
+        o->colour = q->colour[r];
+        o->u = q->st[r][0];
+        o->v = q->st[r][1];
+    }
+}
+
+static void clip_shader(void);
 /* openrac_gs_world's quads: clipped here (a quad may reach past the camera), drawn like the
  * clipped triangles, a run of one look at a time. No fog, as the game sends none with them. */
 static void world_quads(const openrac_gs_world *c) {
-    const openrac_gs_draw *look = NULL;
-    uint32_t i;
+    uint32_t i, look = ~0u;
     int k, ready = 0;
     ViewQuick quick;
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
-    clip_fixed();
+    /* Through the shader where the chip cuts what reaches past the camera (g_chip_now): then only those
+     * far away are looked at here. */
+    if (g_chip_now) {
+        clip_shader();
+        D3DDevice_SetRenderState(D3DRS_FOGENABLE, FALSE);
+    } else {
+        clip_fixed();
+    }
     view_quick(&quick);
     for (i = 0; i < c->quad_count; ++i) {
         const openrac_gs_quad *q = &c->quads[i];
@@ -4731,16 +4754,24 @@ static void world_quads(const openrac_gs_world *c) {
         __builtin_prefetch(q + 2, 0, 0);
         __builtin_prefetch((const char *)(q + 2) + 64, 0, 0);
         __builtin_prefetch((const char *)(q + 2) + 128, 0, 0);
-        if (!look || !same_look(look, &q->state)) {
+        if (q->look != look) {
             clip_flush(NULL, 0);
-            look = &q->state;
-            ready = openrac_xbox_gs_quad_state(look);
+            look = q->look;
+            ready = look < c->look_count && openrac_xbox_gs_quad_state(&c->looks[look]);
         }
         if (!ready)
             continue;
         {
             /* Most are wholly in view, or wholly past one of its sides: no triangle to clip. */
             int any = 0, all = 31;
+            if (g_chip_now) {
+                const float u[3] = {q->corner[0][0] - c->eye[0], q->corner[0][1] - c->eye[1], q->corner[0][2] - c->eye[2]};
+                const float v[3] = {q->corner[3][0] - c->eye[0], q->corner[3][1] - c->eye[1], q->corner[3][2] - c->eye[2]};
+                if (dot3(u, c->forward) < 1000.0f && dot3(v, c->forward) < 1000.0f) {
+                    quad_corners(q);
+                    continue;
+                }
+            }
             __m128 far4 = _mm_setzero_ps();
             for (k = 0; k < 4; ++k) {
                 const __m128 v = view_of(&quick, q->corner[k]);
@@ -4753,23 +4784,7 @@ static void world_quads(const openrac_gs_world *c) {
                 if (all)
                     continue;
                 if ((any & 31) == 0) {
-                    static const uint8_t round[4] = {1, 3, 2, 0};
-                    ClipVertex *o;
-                    if (!g_clip_quads || g_clip_count + 4 > sizeof g_clip / sizeof g_clip[0]) {
-                        clip_flush(NULL, 0);
-                        g_clip_quads = 1;
-                    }
-                    o = &g_clip[g_clip_count];
-                    g_clip_count += 4;
-                    for (k = 0; k < 4; ++k, ++o) {
-                        const int r = round[k];
-                        o->x = q->corner[r][0];
-                        o->y = q->corner[r][1];
-                        o->z = q->corner[r][2];
-                        o->colour = q->colour[r];
-                        o->u = q->st[r][0];
-                        o->v = q->st[r][1];
-                    }
+                    quad_corners(q);
                     continue;
                 }
             }
@@ -4833,9 +4848,13 @@ static void world_strips(const openrac_gs_world *c) {
         const openrac_gs_draw *s = &c->strips[i];
         const openrac_gs_strip_vertex *v = c->strip_vertices + s->first;
         int all = 31, any = 0;
-        if (s->first + s->count > c->strip_vertex_count)
+        if (s->first + s->count > c->strip_vertex_count
+            || !sphere_in_view(c, c->strip_spheres[i], c->strip_spheres[i][3] + 0.01f))
             continue;
-        for (k = 0; k < s->count && (all || !any); ++k) {
+        /* (Where the chip cuts what reaches past the camera, no corner is looked at.) */
+        if (g_chip_now)
+            all = 0;
+        for (k = 0; !g_chip_now && k < s->count && (all || !any); ++k) {
             const int out = planes_past(&quick, view_of(&quick, &v[k].x));
             all &= out;
             any |= out;
@@ -5247,7 +5266,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
 #define LIT_VERTICES 6144 /* a light's most, 4 bytes each */
 #define LIT_PIECES 192    /* and its most submeshes */
 #define LIT_PASS 2560     /* vertices worked out in one frame: 0.5 ms or so */
-#define LIT_DRAWS 256     /* drawn in one frame, all the lights together (Batalia has all 8 at once) */
+#define LIT_DRAWS 256     /* drawn in one frame, all the lights together (Umbris has all 8 at once) */
 #define LIT_MESH 1536     /* the most in one submesh (the levels' largest: 1444) */
 struct LitPiece {
     uint32_t ii, si;
@@ -5294,7 +5313,7 @@ static void lit_find(struct LitSlot *o, const float *l, const float *eye) {
         /* Into its place in the list. */
         if (o->wanted == 96 && o->want[95].much >= much)
             continue;
-        /* A level has some of its ties twice or three times in one place (a rock of Batalia's): one
+        /* A level has some of its ties twice or three times in one place (a rock of Umbris's): one
          * drawn over another is the same picture, but their light would add up. */
         for (k = 0; k < o->wanted; ++k)
             if (o->want[k].much == much && g_w.instances[o->want[k].ii].mesh == in->mesh

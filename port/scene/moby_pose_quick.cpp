@@ -133,6 +133,150 @@ void modify(Local& l, const std::uint8_t* node) {
     std::memcpy(l.move, t, 12);
 }
 
+// `a` and `b` weighted, `b` the shorter way round, brought to unit length; false where that is nothing.
+inline bool blend_turn(const float* a, const float* b, float u, float t, float* q) {
+    const float d = a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3];
+    const float sign = d < 0.0f ? -t : t;
+    float len = 0.0f, out[4];
+
+    for (int k = 0; k < 4; ++k) {
+        out[k] = a[k] * u + b[k] * sign;
+        len += out[k] * out[k];
+    }
+    if (!(len > 0.0f)) {
+        return false;
+    }
+    const float by = 1.0f / std::sqrt(len);
+    for (int k = 0; k < 4; ++k) {
+        q[k] = out[k] * by;
+    }
+    return true;
+}
+
+// What a pose layer's key has for a joint: its place (the rest's unless a record moves it), and its
+// scale where it has one.
+struct Channel {
+    float move[3], scale[3];
+    bool scaled;
+};
+
+void read_channels(const Key& key, const std::uint8_t* rest, const std::uint8_t* list, int count, int n, Channel* to) {
+    for (int i = 0; i < count; ++i) {
+        if (list[i] < n) {
+            std::memcpy(to[list[i]].move, rest + 0x10 * list[i], 12);
+            to[list[i]].scaled = false;
+        }
+    }
+    for (int r = 0; r < key.scale_count; ++r) {
+        const std::uint8_t* rec = key.scales + 8 * r;
+
+        if (rec[6] < n && (rec[7] & 0x80) != 0) {
+            scale_of(rec, to[rec[6]].scale);
+            to[rec[6]].scaled = true;
+        }
+    }
+    for (int r = 0; r < key.move_count; ++r) {
+        const std::uint8_t* rec = key.moves + 8 * r;
+
+        if (rec[6] < n) {
+            for (int k = 0; k < 3; ++k) {
+                to[rec[6]].move[k] = static_cast<float>(read<std::int16_t>(rec + 2 * k));
+            }
+        }
+    }
+}
+
+// The moby's pose layers (+0x60, the next at +0x1C: Ratchet's arm with a weapon in it), each blended over
+// the joints it lists, by its weight: as moby_pose.cpp's read_pose_layers and moby_animation.cpp's
+// blend_layer_joint. False: one of them is not plain memory, or not as the full evaluator has it.
+bool blend_layers(const Memory& m, std::uint32_t node_at, const std::uint8_t* rest, int n, Local* local) {
+    static Channel of_a[256], of_b[256];
+    int layers = 0, steps = 0;
+
+    for (const std::uint8_t* node; layers < 6 && steps < 64 && (node = m.at(node_at, 0x40)) != nullptr;
+         ++steps, node_at = read<std::uint32_t>(node + 0x1C)) {
+        const int count = read<std::uint16_t>(node + 2);
+        const std::uint8_t* list = count != 0 ? m.at(read<std::uint32_t>(node + 0xC), static_cast<std::size_t>(count)) : nullptr;
+        const float weight = read<float>(node + 8);
+        float t = read<float>(node + 0x24);
+        Key a{}, b{};
+
+        if (count == 0) {
+            continue;
+        }
+        if (count > kJoints || list == nullptr || !read_key(m, read<std::uint32_t>(node + 0x38), n, a)) {
+            return false;
+        }
+        if (!(t > 0.0f && t <= 1.0f)) {
+            t = 0.0f;
+        }
+        if (t != 0.0f && !read_key(m, read<std::uint32_t>(node + 0x3C), n, b)) {
+            return false;
+        }
+        ++layers;
+        if (!(weight > 0.0f)) {
+            continue;
+        }
+        const bool plain = node[0x22] == node[0x23] && node[0x21] == node[0x20] + 1;
+        const float u = 1.0f - t, rest_of = 1.0f - weight;
+        constexpr float kUnit = 1.0f / 32768.0f;
+
+        read_channels(a, rest, list, count, n, of_a);
+        if (t != 0.0f) {
+            read_channels(b, rest, list, count, n, of_b);
+        }
+        for (int i = 0; i < count; ++i) {
+            const int j = list[i];
+
+            if (j >= n) {
+                continue;
+            }
+            Local& l = local[j];
+            Channel c = of_a[j];
+            float q[4];
+
+            for (int k = 0; k < 4; ++k) {
+                q[k] = static_cast<float>(a.quats[4 * j + k]) * kUnit;
+            }
+            if (t != 0.0f) {
+                const Channel& d = of_b[j];
+                float qb[4];
+
+                for (int k = 0; k < 4; ++k) {
+                    qb[k] = static_cast<float>(b.quats[4 * j + k]) * kUnit;
+                }
+                if (plain) {
+                    for (int k = 0; k < 4; ++k) {
+                        q[k] = q[k] * u + qb[k] * t;
+                    }
+                } else if (!blend_turn(q, qb, u, t, q)) {
+                    return false;
+                }
+                for (int k = 0; k < 3; ++k) {
+                    if (c.scaled && d.scaled) {
+                        c.scale[k] = c.scale[k] * u + d.scale[k] * t;
+                    } else if (d.scaled) {
+                        c.scale[k] = d.scale[k];
+                    }
+                    c.move[k] = c.move[k] * u + d.move[k] * t;
+                }
+                c.scaled = c.scaled || d.scaled;
+            }
+            if (!blend_turn(l.quat, q, rest_of, weight, l.quat)) {
+                return false;
+            }
+            for (int k = 0; k < 3; ++k) {
+                if (c.scaled) {
+                    l.scale[k] = l.scale[k] * rest_of + c.scale[k] * weight;
+                    l.scaled = 1;
+                }
+                l.move[k] = l.move[k] * rest_of + c.move[k] * weight;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int quick_moby_pose(
@@ -149,8 +293,7 @@ int quick_moby_pose(
     const int n = cls[8];
     const std::uint8_t* fields = record + 0x50;
 
-    // A pose layer (+0x60): not here.
-    if (n == 0 || n >= kJoints || n > room || read<std::uint32_t>(fields + 0x10) != 0) {
+    if (n == 0 || n >= kJoints || n > room) {
         return -1;
     }
     const std::uint8_t* skeleton = m.at(read<std::uint32_t>(cls + 0x14), 0x40u * static_cast<unsigned>(n));
@@ -283,6 +426,11 @@ int quick_moby_pose(
                 }
             }
         }
+    }
+
+    if (const std::uint32_t layer = read<std::uint32_t>(fields + 0x10);
+        layer != 0 && !blend_layers(m, layer, rest, n, local)) {
+        return -1;
     }
 
     // The joint modifiers (+0x64, the next at +8), head first.

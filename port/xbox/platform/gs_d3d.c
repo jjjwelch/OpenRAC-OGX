@@ -219,8 +219,9 @@ static int strip_room(openrac_gs_strip_vertex **sv, uint32_t *cap, uint32_t need
 }
 
 /* A world copied: of its long lists (300 KB in all) only what is in use, and its strips' vertices
- * into the copy's own buffer. */
-static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openrac_gs_strip_vertex **sv, uint32_t *cap) {
+ * into the copy's own buffer; or, with `given`, that buffer exchanged for theirs. */
+static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openrac_gs_strip_vertex **sv, uint32_t *cap,
+                       openrac_gs_strip_vertex **given, uint32_t *given_cap) {
 #define COPY_TO(field) memcpy(at, from_at, (size_t)((const char *)from->field - from_at))
     char *at = (char *)to;
     const char *from_at = (const char *)from;
@@ -236,12 +237,22 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
     LIST(shrub_alpha, from->shrub_count < OPENRAC_GS_SHRUBS ? from->shrub_count : OPENRAC_GS_SHRUBS);
     LIST(own, from->own_count < OPENRAC_GS_OWN ? from->own_count : OPENRAC_GS_OWN);
     LIST(quads, from->quad_count < OPENRAC_GS_QUADS ? from->quad_count : OPENRAC_GS_QUADS);
+    LIST(looks, from->look_count < OPENRAC_GS_LOOKS ? from->look_count : OPENRAC_GS_LOOKS);
     LIST(strips, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
+    LIST(strip_spheres, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
     memcpy(at, from_at, (size_t)((const char *)(from + 1) - from_at));
 #undef LIST
 #undef COPY_TO
     to->strip_vertices = NULL;
-    if (from->strip_count && from->strip_vertices
+    if (from->strip_count && from->strip_vertices && given && *given == from->strip_vertices) {
+        openrac_gs_strip_vertex *was = *sv;
+        const uint32_t was_cap = *cap;
+        *sv = *given;
+        *cap = *given_cap;
+        *given = was;
+        *given_cap = was_cap;
+        to->strip_vertices = *sv;
+    } else if (from->strip_count && from->strip_vertices
         && strip_room(sv, cap, from->strip_vertex_count)) {
         memcpy(*sv, from->strip_vertices, from->strip_vertex_count * sizeof(openrac_gs_strip_vertex));
         to->strip_vertices = *sv;
@@ -258,6 +269,7 @@ static struct {
     uint32_t cap, count, vertices, at;
     int level;
     openrac_gs_draw strips[OPENRAC_GS_STRIPS];
+    float spheres[OPENRAC_GS_STRIPS][4];
 } g_strips_kept;
 static uint32_t g_submits;
 #define STRIPS_KEPT 30 /* frames */
@@ -270,6 +282,7 @@ static void keep_strips(const openrac_gs_world *coming) {
         return;
     memcpy(g_strips_kept.sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_strips_kept.sv);
     memcpy(g_strips_kept.strips, last->strips, last->strip_count * sizeof last->strips[0]);
+    memcpy(g_strips_kept.spheres, last->strip_spheres, last->strip_count * sizeof last->strip_spheres[0]);
     g_strips_kept.count = last->strip_count;
     g_strips_kept.vertices = last->strip_vertex_count;
     g_strips_kept.level = last->level;
@@ -283,6 +296,7 @@ static void snap_strips(void) {
         return;
     memcpy(g_snap_sv, g_strips_kept.sv, g_strips_kept.vertices * sizeof *g_snap_sv);
     memcpy(g_snap_world.strips, g_strips_kept.strips, g_strips_kept.count * sizeof g_strips_kept.strips[0]);
+    memcpy(g_snap_world.strip_spheres, g_strips_kept.spheres, g_strips_kept.count * sizeof g_strips_kept.spheres[0]);
     g_snap_world.strip_count = g_strips_kept.count;
     g_snap_world.strip_vertex_count = g_strips_kept.vertices;
     g_snap_world.strip_vertices = g_snap_sv;
@@ -296,7 +310,7 @@ void openrac_xbox_gs_show(long blank) {
 void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vertices, uint32_t vertex_count,
                             const openrac_gs_draw *draws, uint32_t draw_count,
                             const openrac_gs_target *targets, uint32_t target_count,
-                            const openrac_gs_world *world) {
+                            const openrac_gs_world *world, openrac_gs_strip_vertex **strips, uint32_t *strips_room) {
     box_init();
     EnterCriticalSection(&g_box);
     if (grow((void **)&g_next.v, &g_next.capv, vertex_count, sizeof(openrac_gs_vertex))
@@ -317,7 +331,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
         if (g_snap_wanted) {
             static int without;
             if (world && world->valid && world->world_at >= 0) {
-                world_copy(&g_snap_world, world, &g_snap_sv, &g_snap_capsv);
+                world_copy(&g_snap_world, world, &g_snap_sv, &g_snap_capsv, NULL, NULL);
                 snap_strips();
                 InterlockedExchange(&g_snap_due, 1);
                 InterlockedExchange(&g_snap_wanted, 0);
@@ -329,7 +343,7 @@ void openrac_xbox_gs_submit(int width, int height, const openrac_gs_vertex *vert
             }
         }
         if (world)
-            world_copy(&g_next.world, world, &g_next.sv, &g_next.capsv);
+            world_copy(&g_next.world, world, &g_next.sv, &g_next.capsv, strips, strips_room);
         else
             g_next.world.world_at = -1;
         g_next_fresh = 1;
@@ -747,7 +761,7 @@ void openrac_xbox_gs_snapshot_shown(int on) {
         const openrac_gs_world *last = g_next_fresh ? &g_next.world : g_now_p ? &g_now.world : NULL;
         const int whole = last && last->valid && last->world_at >= 0;
         if (whole) {
-            world_copy(&g_snap_world, last, &g_snap_sv, &g_snap_capsv);
+            world_copy(&g_snap_world, last, &g_snap_sv, &g_snap_capsv, NULL, NULL);
             snap_strips();
         }
         InterlockedExchange(&g_snap_wanted, 0);

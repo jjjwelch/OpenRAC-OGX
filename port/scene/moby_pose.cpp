@@ -548,6 +548,25 @@ std::vector<rac1::JointMatrix> moby_pose_matrices(
     return evaluate_moby(ram, moby, false, nullptr);
 }
 
+void moby_pose_matrices_into(
+    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<rac1::JointMatrix>& out
+) {
+#if defined(OPENRAC_XBOX)
+    if (g_pose_setup.anim_fields == 0x50 && g_pose_setup.extra_mods.empty()) {
+        const auto cls = at<std::uint32_t>(ram, moby + 0x24);
+        const std::size_t joints = inside(ram, cls, 0x48) ? at<std::uint8_t>(ram, cls + 0x08) : 0;
+
+        if (joints != 0) {
+            out.resize(joints);
+            if (quick_moby_pose(ram.data(), ram.size(), moby, false, out[0][0].data(), static_cast<int>(joints)) > 0) {
+                return;
+            }
+        }
+    }
+#endif
+    out = evaluate_moby(ram, moby, false, nullptr);
+}
+
 std::vector<rac1::JointMatrix> moby_pose_matrices(
     std::span<const std::uint8_t> ram, std::uint32_t moby, const AnimKeys& keys
 ) {
@@ -953,11 +972,9 @@ std::vector<rac1::JointMatrix> evaluate_moby(
         const int n = quick_moby_pose(ram.data(), ram.size(), moby, bind, joints, static_cast<int>(kMaxJoints));
 
         if (n > 0) {
-            std::vector<rac1::JointMatrix> out(static_cast<std::size_t>(n));
-
             static_assert(sizeof(rac1::JointMatrix) == 64);
-            std::memcpy(out.data(), joints, static_cast<std::size_t>(n) * sizeof(rac1::JointMatrix));
-            return out;
+            const auto* first = reinterpret_cast<const rac1::JointMatrix*>(joints);
+            return std::vector<rac1::JointMatrix>(first, first + n);
         }
     }
 #endif

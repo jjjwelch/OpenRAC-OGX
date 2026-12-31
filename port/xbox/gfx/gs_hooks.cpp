@@ -294,6 +294,26 @@ std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_
     return t.id;
 }
 
+// Which of g_world's looks `state` is, added when it is none of them; -1 with no room.
+int look_of(const openrac_gs_draw& state) {
+    static std::uint32_t last = 0;
+    if (last < g_world.look_count && std::memcmp(&g_world.looks[last], &state, sizeof state) == 0) {
+        return static_cast<int>(last);
+    }
+    for (std::uint32_t k = 0; k < g_world.look_count; ++k) {
+        if (std::memcmp(&g_world.looks[k], &state, sizeof state) == 0) {
+            last = k;
+            return static_cast<int>(k);
+        }
+    }
+    if (g_world.look_count == OPENRAC_GS_LOOKS) {
+        return -1;
+    }
+    last = g_world.look_count++;
+    std::memcpy(&g_world.looks[last], &state, sizeof state);
+    return static_cast<int>(last);
+}
+
 // The live particles the game's PartProc handed over since the last frame (openrac_gsview_particle).
 struct Particle {
     std::uint8_t r[0x40];
@@ -302,41 +322,48 @@ struct Particle {
 };
 std::vector<Particle> g_particles;
 
-// Particle `p` as a quad seen by g_world's camera, its depth for the order: the shapes the game's VU1
-// sprite program gives them (docs/engine/systems/PARTICLES.md 5; frontend/world.cpp's particle_quads,
-// adapted from ReRAC, ISC License, Copyright (c) 2026 ReRAC contributors). False: not seen.
-bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
-    const auto f32 = [&](int at) {
-        float v;
-        std::memcpy(&v, p.r + at, 4);
-        return v;
-    };
-    const auto u32 = [&](int at) {
-        std::uint32_t v;
-        std::memcpy(&v, p.r + at, 4);
-        return v;
-    };
+float f32_at(const Particle& p, int at) {
+    float v;
+    std::memcpy(&v, p.r + at, 4);
+    return v;
+}
+std::uint32_t u32_at(const Particle& p, int at) {
+    std::uint32_t v;
+    std::memcpy(&v, p.r + at, 4);
+    return v;
+}
+
+// Whether g_world's camera sees particle `p`: how far ahead it is, for the order and its size, and how
+// much of it shows at that distance (4096 whole).
+struct Seen {
+    float z;
+    std::uint16_t index, fade;
+};
+bool particle_seen(const Particle& p, Seen& o) {
     const auto& w = g_world;
     const int kind = p.r[1] & 3;
-    const float a[3] = {f32(0x10), f32(0x14), f32(0x18)}, b[3] = {f32(0x20), f32(0x24), f32(0x28)};
-    float at[3], half = 0.0f;
-    for (int i = 0; i < 3; ++i) {
-        at[i] = kind == 3 ? (a[i] + b[i]) * 0.5f : a[i];
-        if (kind >= 2) {
-            half += std::fabs(b[i] - a[i]);
-        }
-    }
+    float at[3] = {f32_at(p, 0x10), f32_at(p, 0x14), f32_at(p, 0x18)}, half;
     if (kind < 2) {
-        half = std::fabs(f32(0xC)) / 210000.0f * 1.0625f;
-    } else if (kind == 3) {
-        half += std::fabs(f32(0x1C)) * std::max(1.0f, std::fabs(f32(0x2C)));
+        half = std::fabs(f32_at(p, 0xC)) * (1.0625f / 210000.0f);
+    } else {
+        const float b[3] = {f32_at(p, 0x20), f32_at(p, 0x24), f32_at(p, 0x28)};
+        half = std::fabs(b[0] - at[0]) + std::fabs(b[1] - at[1]) + std::fabs(b[2] - at[2]);
+        if (kind == 3) {
+            for (int i = 0; i < 3; ++i) {
+                at[i] = (at[i] + b[i]) * 0.5f;
+            }
+            half += std::fabs(f32_at(p, 0x1C)) * std::max(1.0f, std::fabs(f32_at(p, 0x2C)));
+        }
     }
     const float d[3] = {at[0] - w.eye[0], at[1] - w.eye[1], at[2] - w.eye[2]};
     const float z = d[0] * w.forward[0] + d[1] * w.forward[1] + d[2] * w.forward[2];
+    // (Written so that a place that is no number is not seen.)
+    if (!(z > -half && z < 500.0f)) {
+        return false;
+    }
     const float x = std::fabs(d[0] * w.left[0] + d[1] * w.left[1] + d[2] * w.left[2]);
     const float y = std::fabs(d[0] * w.up[0] + d[1] * w.up[1] + d[2] * w.up[2]);
-    // (Written so that a place that is no number is not seen.)
-    if (!(z > -half && z < 500.0f && x < z * w.tan_x + half * 2.0f && y < z * w.tan_y + half * 2.0f)) {
+    if (!(x < z * w.tan_x + half * 2.0f && y < z * w.tan_y + half * 2.0f)) {
         return false;
     }
     const int z12 = static_cast<int>(z * 4096.0f), near12 = (p.r[9] & 0xF) << 10,
@@ -344,15 +371,34 @@ bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
     if (kind != 2 && (z12 <= near12 || z12 >= far12)) {
         return false;
     }
-    const int fade = std::clamp(std::min((far12 - z12) >> 4, z12 - near12), 0, 0x1000);
+    o.z = z;
+    o.fade = static_cast<std::uint16_t>(std::clamp(std::min((far12 - z12) >> 4, z12 - near12), 0, 0x1000));
+    return true;
+}
+
+// Particle `p`, seen as `at` says, as a quad: the shapes the game's VU1 sprite program gives them
+// (docs/engine/systems/PARTICLES.md 5; frontend/world.cpp's particle_quads, adapted from ReRAC, ISC
+// License, Copyright (c) 2026 ReRAC contributors). False: nothing to draw.
+bool particle_quad(const Particle& p, const Seen& at, openrac_gs_quad& o) {
+    const auto& w = g_world;
+    const int kind = p.r[1] & 3;
+    const float z = at.z;
+    const float a[3] = {f32_at(p, 0x10), f32_at(p, 0x14), f32_at(p, 0x18)};
     const auto colour = [&](std::uint32_t c) {  // RGBA to ARGB, the alpha faded
-        return ((c >> 24) * static_cast<std::uint32_t>(fade) >> 12) << 24 | (c & 0xFFu) << 16 | (c & 0xFF00u)
+        return ((c >> 24) * static_cast<std::uint32_t>(at.fade) >> 12) << 24 | (c & 0xFFu) << 16 | (c & 0xFF00u)
                | ((c >> 16) & 0xFFu);
     };
-    o.colour[0] = o.colour[1] = o.colour[2] = o.colour[3] = colour(u32(4));
+    o.colour[0] = o.colour[1] = o.colour[2] = o.colour[3] = colour(u32_at(p, 4));
     if (kind < 2) {
-        const float turn = static_cast<float>(p.r[8]) * 6.2831853f / 256.0f, c = std::cos(turn), s = std::sin(turn);
-        const float size = f32(0xC) / 210000.0f, h = kind == 0 ? size * (z / (z + 0.5f)) : size * 0.5f;
+        // A turn is a byte: 256 steps.
+        static float sines[256 + 64];
+        if (sines[64] == 0.0f) {
+            for (int i = 0; i < 256 + 64; ++i) {
+                sines[i] = std::sin(static_cast<float>(i) * 6.2831853f / 256.0f);
+            }
+        }
+        const float c = sines[p.r[8] + 64], s = sines[p.r[8]];
+        const float size = f32_at(p, 0xC) * (1.0f / 210000.0f), h = kind == 0 ? size * (z / (z + 0.5f)) : size * 0.5f;
         for (int i = 0; i < 3; ++i) {
             const float across = kind == 0 ? -w.left[i] : i == 0 ? 1.0f : 0.0f;
             const float down = kind == 0 ? -w.up[i] * 1.0625f : i == 1 ? 1.0f : 0.0f;
@@ -364,6 +410,7 @@ bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
         }
     } else {
         // Across the view from one end to the other: a ribbon's own widths, a line's one pixel.
+        const float b[3] = {f32_at(p, 0x20), f32_at(p, 0x24), f32_at(p, 0x28)};
         const float e[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
         const float m[3] = {(a[0] + b[0]) * 0.5f - w.eye[0], (a[1] + b[1]) * 0.5f - w.eye[1], (a[2] + b[2]) * 0.5f - w.eye[2]};
         const float n[3] = {e[1] * m[2] - e[2] * m[1], e[2] * m[0] - e[0] * m[2], e[0] * m[1] - e[1] * m[0]};
@@ -371,15 +418,17 @@ bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
         if (!(len > 0.0f)) {
             return false;
         }
-        const float w0 = kind == 3 ? f32(0x1C) : 0.5f * std::max(z, 0.0f) / 406.35f, w1 = kind == 3 ? w0 * f32(0x2C) : w0;
+        const float w0 = kind == 3 ? f32_at(p, 0x1C) : 0.5f * std::max(z, 0.0f) / 406.35f,
+                    w1 = kind == 3 ? w0 * f32_at(p, 0x2C) : w0;
+        const float by0 = w0 / len, by1 = w1 / len;
         for (int i = 0; i < 3; ++i) {
-            o.corner[0][i] = a[i] + n[i] / len * w0;
-            o.corner[1][i] = a[i] - n[i] / len * w0;
-            o.corner[2][i] = b[i] + n[i] / len * w1;
-            o.corner[3][i] = b[i] - n[i] / len * w1;
+            o.corner[0][i] = a[i] + n[i] * by0;
+            o.corner[1][i] = a[i] - n[i] * by0;
+            o.corner[2][i] = b[i] + n[i] * by1;
+            o.corner[3][i] = b[i] - n[i] * by1;
         }
         // (A line's second colour comes with no alpha: the first's.)
-        const std::uint32_t c2 = kind == 3 ? u32(0xC) : (u32(4) & 0xFF000000u) | (u32(0xC) & 0xFFFFFFu);
+        const std::uint32_t c2 = kind == 3 ? u32_at(p, 0xC) : (u32_at(p, 4) & 0xFF000000u) | (u32_at(p, 0xC) & 0xFFFFFFu);
         o.colour[2] = o.colour[3] = colour(c2);
     }
     for (int k = 0; k < 4; ++k) {
@@ -391,7 +440,6 @@ bool particle_quad(const Particle& p, openrac_gs_quad& o, float& depth) {
         o.st[k][0] = static_cast<float>(k & 1);
         o.st[k][1] = static_cast<float>(k >> 1);
     }
-    depth = z;
     return true;
 }
 
@@ -424,9 +472,10 @@ void take_glints(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
         const float sine = std::sin(g.turn) * half, cosine = std::cos(g.turn) * half;
         const float across[4] = {sine, cosine, -cosine, -sine}, down[4] = {cosine, -sine, sine, -cosine};
         openrac_gs_quad& o = g_world.quads[g_world.quad_count];
-        o.state = {};
-        o.state.texture = quad_texture(s, ram, ram_size, g.q);
-        if (o.state.texture == 0) {
+        openrac_gs_draw state;
+        std::memset(&state, 0, sizeof state);
+        state.texture = quad_texture(s, ram, ram_size, g.q);
+        if (state.texture == 0) {
             continue;
         }
         for (int k = 0; k < 4; ++k) {
@@ -437,15 +486,20 @@ void take_glints(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
             o.st[k][0] = static_cast<float>(k & 1);
             o.st[k][1] = static_cast<float>(k >> 1);
         }
-        o.state.tcc = (g.q.tex0 >> 34) & 1;
-        o.state.tfx = (g.q.tex0 >> 35) & 3;
-        o.state.linear = 1;
-        o.state.clamp_u = o.state.clamp_v = 1;
-        o.state.blend = 1;  // The colour times its alpha, added: 0x48.
-        o.state.a = 0;
-        o.state.b = 2;
-        o.state.c = 0;
-        o.state.d = 1;
+        state.tcc = (g.q.tex0 >> 34) & 1;
+        state.tfx = (g.q.tex0 >> 35) & 3;
+        state.linear = 1;
+        state.clamp_u = state.clamp_v = 1;
+        state.blend = 1;  // The colour times its alpha, added: 0x48.
+        state.a = 0;
+        state.b = 2;
+        state.c = 0;
+        state.d = 1;
+        const int look = look_of(state);
+        if (look < 0) {
+            continue;
+        }
+        o.look = static_cast<std::uint32_t>(look);
         ++g_world.quad_count;
     }
 }
@@ -453,58 +507,71 @@ void take_glints(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
 // The particles seen, after the frame's other quads, back to front; with more than there is room
 // for, the nearest.
 void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
-    struct Seen {
-        float depth;
-        std::uint32_t index;
-    };
     static std::vector<Seen> seen;
-    static std::vector<openrac_gs_quad> quads;
     seen.clear();
-    quads.clear();
-    for (const Particle& p : g_particles) {
-        const int kind = p.r[1] & 3;
-        openrac_gs_quad o;
-        float depth;
-        o.state = {};
-        if ((kind != 2 && (p.pixels == 0 || p.clut == 0)) || !particle_quad(p, o, depth)) {
+    for (std::size_t i = 0; i < g_particles.size(); ++i) {
+        const Particle& p = g_particles[i];
+        Seen o;
+        if (((p.r[1] & 3) != 2 && (p.pixels == 0 || p.clut == 0)) || !particle_seen(p, o)) {
             continue;
         }
-        if (kind != 2) {
-            openrac_game_quad q{};
-            q.tex0 = static_cast<std::uint64_t>(p.log2_side) << 26 | static_cast<std::uint64_t>(p.log2_side) << 30;
-            q.pixels = p.pixels;
-            q.clut = p.clut;
-            q.source = 1;
-            o.state.texture = quad_texture(s, ram, ram_size, q);
-            if (o.state.texture == 0) {
-                continue;
-            }
-        }
-        o.state.tcc = 1;
-        o.state.linear = 1;
-        o.state.clamp_u = o.state.clamp_v = 1;
-        o.state.blend = 1;
-        o.state.a = p.r[3] & 3;
-        o.state.b = (p.r[3] >> 2) & 3;
-        o.state.c = (p.r[3] >> 4) & 3;
-        o.state.d = (p.r[3] >> 6) & 3;
-        seen.push_back({depth, static_cast<std::uint32_t>(quads.size())});
-        quads.push_back(o);
+        o.index = static_cast<std::uint16_t>(i);
+        seen.push_back(o);
     }
     // (The higher index first where two are as far, as the game's buckets give them.)
     std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
-        return a.depth != b.depth ? a.depth > b.depth : a.index > b.index;
+        return a.z != b.z ? a.z > b.z : a.index > b.index;
     });
+    // A rain or a fire is hundreds of one look: those found this frame, by what makes them.
+    struct Known {
+        std::uint32_t pixels, clut, rest;
+        int look;
+    };
+    static Known known[64];
+    for (Known& k : known) {
+        k.look = -2;
+    }
     const std::size_t room = OPENRAC_GS_QUADS - g_world.quad_count;
     for (std::size_t k = seen.size() > room ? seen.size() - room : 0; k < seen.size(); ++k) {
-        g_world.quads[g_world.quad_count++] = quads[seen[k].index];
+        const Particle& p = g_particles[seen[k].index];
+        const bool plain = (p.r[1] & 3) == 2;
+        const std::uint32_t pixels = plain ? 0 : p.pixels, clut = plain ? 0 : p.clut,
+                            rest = p.r[3] | (plain ? 0x10000u : static_cast<std::uint32_t>(p.log2_side) << 8);
+        Known& at = known[((pixels >> 6) ^ (pixels >> 12) ^ (clut >> 6) ^ rest) & 63];
+        if (at.look == -2 || at.pixels != pixels || at.clut != clut || at.rest != rest) {
+            openrac_gs_draw state;
+            std::memset(&state, 0, sizeof state);
+            if (!plain) {
+                openrac_game_quad q{};
+                q.tex0 = static_cast<std::uint64_t>(p.log2_side) << 26 | static_cast<std::uint64_t>(p.log2_side) << 30;
+                q.pixels = p.pixels;
+                q.clut = p.clut;
+                q.source = 1;
+                state.texture = quad_texture(s, ram, ram_size, q);
+            }
+            state.tcc = 1;
+            state.linear = 1;
+            state.clamp_u = state.clamp_v = 1;
+            state.blend = 1;
+            state.a = p.r[3] & 3;
+            state.b = (p.r[3] >> 2) & 3;
+            state.c = (p.r[3] >> 4) & 3;
+            state.d = (p.r[3] >> 6) & 3;
+            at = Known{pixels, clut, rest, !plain && state.texture == 0 ? -1 : look_of(state)};
+        }
+        openrac_gs_quad& o = g_world.quads[g_world.quad_count];
+        if (at.look < 0 || !particle_quad(p, seen[k], o)) {
+            continue;
+        }
+        o.look = static_cast<std::uint32_t>(at.look);
+        ++g_world.quad_count;
     }
 }
 
 void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool keep) {
     drop_evicted(s);
     if (keep) {
-        g_world.quad_count = 0;
+        g_world.quad_count = g_world.look_count = 0;
         for (auto& [key, t] : g_quad_textures) {
             t.checked = false;
         }
@@ -527,22 +594,28 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
             if (!finite) {
                 continue;
             }
-            o.state = {};
-            o.state.texture = quad_texture(s, ram, ram_size, q);
-            if (o.state.texture == 0) {
+            openrac_gs_draw state;
+            std::memset(&state, 0, sizeof state);
+            state.texture = quad_texture(s, ram, ram_size, q);
+            if (state.texture == 0) {
                 continue;
             }
-            o.state.tcc = (q.tex0 >> 34) & 1;
-            o.state.tfx = (q.tex0 >> 35) & 3;
-            o.state.linear = (q.tex1 >> 5) & 1;
-            o.state.clamp_u = (q.clamp & 3) == 1 || (q.clamp & 3) == 2;
-            o.state.clamp_v = ((q.clamp >> 2) & 3) == 1 || ((q.clamp >> 2) & 3) == 2;
-            o.state.blend = 1;
-            o.state.a = q.alpha & 3;
-            o.state.b = (q.alpha >> 2) & 3;
-            o.state.c = (q.alpha >> 4) & 3;
-            o.state.d = (q.alpha >> 6) & 3;
-            o.state.fix = (q.alpha >> 32) & 0xFF;
+            state.tcc = (q.tex0 >> 34) & 1;
+            state.tfx = (q.tex0 >> 35) & 3;
+            state.linear = (q.tex1 >> 5) & 1;
+            state.clamp_u = (q.clamp & 3) == 1 || (q.clamp & 3) == 2;
+            state.clamp_v = ((q.clamp >> 2) & 3) == 1 || ((q.clamp >> 2) & 3) == 2;
+            state.blend = 1;
+            state.a = q.alpha & 3;
+            state.b = (q.alpha >> 2) & 3;
+            state.c = (q.alpha >> 4) & 3;
+            state.d = (q.alpha >> 6) & 3;
+            state.fix = (q.alpha >> 32) & 0xFF;
+            const int look = look_of(state);
+            if (look < 0) {
+                continue;
+            }
+            o.look = static_cast<std::uint32_t>(look);
             ++g_world.quad_count;
         }
         if (g_world.valid != 0) {
@@ -778,9 +851,9 @@ void hand_over(State& s, bool submit) {
     }
     // The world's strips, in the game's units and the render thread's colour order.
     g_world.strip_count = g_world.valid != 0 ? static_cast<std::uint32_t>(s.frame.strips.size()) : 0;
-    g_world.strip_vertex_count = g_world.strip_count != 0 ? static_cast<std::uint32_t>(s.frame.strip_vertices.size()) : 0;
+    g_world.strip_vertex_count = g_world.strip_count != 0 ? s.frame.strip_vertices.count : 0;
     static_assert(sizeof(StripVertex) == sizeof(openrac_gs_strip_vertex) && kStrips == OPENRAC_GS_STRIPS);
-    g_world.strip_vertices = reinterpret_cast<const openrac_gs_strip_vertex*>(s.frame.strip_vertices.data());
+    g_world.strip_vertices = reinterpret_cast<const openrac_gs_strip_vertex*>(s.frame.strip_vertices.at);
     for (std::uint32_t i = 0; i < g_world.strip_count; ++i) {
         const Strip& d = s.frame.strips[i];
         openrac_gs_draw& o = g_world.strips[i];
@@ -789,18 +862,15 @@ void hand_over(State& s, bool submit) {
         o.first = d.first;
         o.count = d.count;
         o.own = d.fogged ? 1 : 0;
-        for (std::uint32_t k = 0; k < d.count; ++k) {
-            StripVertex& v = s.frame.strip_vertices[d.first + k];
-            const std::uint32_t c = v.rgba;
-            v.rgba = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
-        }
+        std::memcpy(g_world.strip_spheres[i], d.sphere, sizeof d.sphere);
     }
     openrac_xbox_gs_submit(
         s.frame.width, s.frame.height,
         reinterpret_cast<const openrac_gs_vertex*>(s.frame.vertices.data()),
         static_cast<std::uint32_t>(s.frame.vertices.size()), g_draws.data(),
         static_cast<std::uint32_t>(g_draws.size()), g_targets.data(),
-        static_cast<std::uint32_t>(g_targets.size()), &g_world
+        static_cast<std::uint32_t>(g_targets.size()), &g_world,
+        reinterpret_cast<openrac_gs_strip_vertex**>(&s.frame.strip_vertices.at), &s.frame.strip_vertices.room
     );
     s.translator.handed_over();
 }
