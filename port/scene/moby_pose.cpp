@@ -549,7 +549,8 @@ std::vector<rac1::JointMatrix> moby_pose_matrices(
 }
 
 void moby_pose_matrices_into(
-    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<rac1::JointMatrix>& out
+    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<rac1::JointMatrix>& out,
+    [[maybe_unused]] const std::uint8_t* wanted
 ) {
 #if defined(OPENRAC_XBOX)
     if (g_pose_setup.anim_fields == 0x50 && g_pose_setup.extra_mods.empty()) {
@@ -558,7 +559,7 @@ void moby_pose_matrices_into(
 
         if (joints != 0) {
             out.resize(joints);
-            if (quick_moby_pose(ram.data(), ram.size(), moby, false, out[0][0].data(), static_cast<int>(joints)) > 0) {
+            if (quick_moby_pose(ram.data(), ram.size(), moby, false, out[0][0].data(), static_cast<int>(joints), nullptr, wanted) > 0) {
                 return;
             }
         }

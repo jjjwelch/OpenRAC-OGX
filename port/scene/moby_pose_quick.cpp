@@ -189,7 +189,9 @@ void read_channels(const Key& key, const std::uint8_t* rest, const std::uint8_t*
 // The moby's pose layers (+0x60, the next at +0x1C: Ratchet's arm with a weapon in it), each blended over
 // the joints it lists, by its weight: as moby_pose.cpp's read_pose_layers and moby_animation.cpp's
 // blend_layer_joint. False: one of them is not plain memory, or not as the full evaluator has it.
-bool blend_layers(const Memory& m, std::uint32_t node_at, const std::uint8_t* rest, int n, Local* local) {
+bool blend_layers(
+    const Memory& m, std::uint32_t node_at, const std::uint8_t* rest, int n, Local* local, const std::uint8_t* need
+) {
     static Channel of_a[256], of_b[256];
     int layers = 0, steps = 0;
 
@@ -228,7 +230,7 @@ bool blend_layers(const Memory& m, std::uint32_t node_at, const std::uint8_t* re
         for (int i = 0; i < count; ++i) {
             const int j = list[i];
 
-            if (j >= n) {
+            if (j >= n || !need[j]) {
                 continue;
             }
             Local& l = local[j];
@@ -281,7 +283,7 @@ bool blend_layers(const Memory& m, std::uint32_t node_at, const std::uint8_t* re
 
 int quick_moby_pose(
     const std::uint8_t* ram, std::size_t size, std::uint32_t moby, bool bind, float* out, int room,
-    const float** alone
+    const float** alone, const std::uint8_t* wanted
 ) {
     const Memory m{ram, size};
     const std::uint8_t* record = m.at(moby, 0x100);
@@ -316,6 +318,22 @@ int quick_moby_pose(
     }
     if (!has_a || !has_b || !(t > 0.0f && t <= 1.0f)) {
         t = 0.0f;
+    }
+
+    // The joints to work out: those wanted and their parents, which come before them.
+    static std::uint8_t need[kJoints];
+    if (wanted != nullptr) {
+        for (int j = 0; j < n; ++j) {
+            need[j] = wanted[j] != 0;
+        }
+        for (int j = n - 1; j > 0; --j) {
+            const std::uint32_t parent = read<std::uint32_t>(rest + 0x10 * j + 0xC);
+            if (need[j] && parent >= kScratchpad && (parent - kScratchpad) / 0x40 < static_cast<std::uint32_t>(j)) {
+                need[(parent - kScratchpad) / 0x40] = 1;
+            }
+        }
+    } else {
+        std::memset(need, 1, sizeof need);
     }
 
     // Only the game's thread poses mobys.
@@ -390,6 +408,9 @@ int quick_moby_pose(
     constexpr float kUnit = 1.0f / 32768.0f;
     if (t == 0.0f) {
         for (int j = 0; j < n; ++j) {
+            if (!need[j]) {
+                continue;
+            }
             for (int k = 0; k < 4; ++k) {
                 local[j].quat[k] = static_cast<float>(a.quats[4 * j + k]) * kUnit;
             }
@@ -399,6 +420,9 @@ int quick_moby_pose(
         const float ua = u * kUnit, tb = t * kUnit;
 
         for (int j = 0; j < n; ++j) {
+            if (!need[j]) {
+                continue;
+            }
             const std::int16_t *qa = a.quats + 4 * j, *qb = b.quats + 4 * j;
             float* q = local[j].quat;
             float sign = tb;
@@ -429,7 +453,7 @@ int quick_moby_pose(
     }
 
     if (const std::uint32_t layer = read<std::uint32_t>(fields + 0x10);
-        layer != 0 && !blend_layers(m, layer, rest, n, local)) {
+        layer != 0 && !blend_layers(m, layer, rest, n, local, need)) {
         return -1;
     }
 
@@ -444,7 +468,7 @@ int quick_moby_pose(
 
             if (read<std::uint32_t>(node + 4) >= kScratchpad && (slot & 0x3F) == 0) {
                 ++used;
-                if (const int j = static_cast<std::uint8_t>(slot / 0x40); j < n) {
+                if (const int j = static_cast<std::uint8_t>(slot / 0x40); j < n && need[j]) {
                     modify(local[j], node);
                 }
             }
@@ -453,6 +477,9 @@ int quick_moby_pose(
 
     // Each joint's matrix after its parent's.
     for (int j = 0; j < n; ++j) {
+        if (!need[j]) {
+            continue;
+        }
         const Local& l = local[j];
         const float x = l.quat[0], y = l.quat[1], z = l.quat[2], w = l.quat[3];
         const float x2 = x + x, y2 = y + y, z2 = z + z;
@@ -493,6 +520,9 @@ int quick_moby_pose(
     // The scales their children do not see.
     if (any_after) {
         for (int j = 0; j < n; ++j) {
+            if (!need[j]) {
+                continue;
+            }
             for (int i = 0; i < 3; ++i) {
                 pose[j].row[i] = _mm_mul_ps(pose[j].row[i], _mm_setr_ps(after[j][i], after[j][i], after[j][i], 1.0f));
             }
@@ -505,6 +535,9 @@ int quick_moby_pose(
     int good = 0xF;
 
     for (int j = 0; j < n; ++j, out += 16) {
+        if (!need[j]) {
+            continue;
+        }
         const Matrix& p = pose[j];
         __m128 row[4] = {p.row[0], p.row[1], p.row[2], p.row[3]};
 

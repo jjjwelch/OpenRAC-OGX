@@ -92,7 +92,12 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "gen/game/render/drawquad.c": ["-Dfunc_001F9478=func_001F9478__game"],
          # Replaced by xbox/game/fastmath.c.
          "gen/game/math/fastfunc.c": [f"-Dfunc_{a}=func_{a}__game" for a in (
-             "001F9EC0", "001F9EE8", "001FA1F8", "001FA218", "001FA238", "001FA540")],
+             "001F9EC0", "001F9EE8", "001FA1F8", "001FA218", "001FA238", "001FA540", "001FA8A8")],
+         # Replaced by xbox/game/particles.c.
+         "gen/game/render/partproc.c": ["-Dfunc_00218A80=func_00218A80__game"],
+         "gen/overlays/shared/particle_type_registry.c": ["-Dfunc_L00_00269BE8=func_L00_00269BE8__game"],
+         "gen/overlays/shared/follow_camera.c": ["-Dfunc_L00_002EAF50=func_L00_002EAF50__game"],
+         "gen/overlays/shared/mission_conditions.c": ["-Dfunc_L00_0024F7E0=func_L00_0024F7E0__game"],
          "gen/game/render/mobyproc.c": ["-Dfunc_0020ED48=func_0020ED48__game"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
          "gen/overlays/shared/level_runtime_and_menus.c": [

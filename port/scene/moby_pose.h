@@ -91,9 +91,11 @@ std::vector<assets::rac1::JointMatrix> moby_palette(
 std::vector<assets::rac1::JointMatrix> moby_pose_matrices(
     std::span<const std::uint8_t> ram, std::uint32_t moby
 );
-// The same into `out`, whose room is used again: the game asks for some twenty a tick.
+// The same into `out`, whose room is used again: the game asks for some twenty a tick. With `wanted`, a
+// byte for each of 0x70 joints, those with 0 may be left as they were.
 void moby_pose_matrices_into(
-    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<assets::rac1::JointMatrix>& out
+    std::span<const std::uint8_t> ram, std::uint32_t moby, std::vector<assets::rac1::JointMatrix>& out,
+    const std::uint8_t* wanted = nullptr
 );
 
 // How far apart two frames of a class pose its joints: the largest turn of any joint (radians) and

@@ -316,7 +316,7 @@ int look_of(const openrac_gs_draw& state) {
 
 // The live particles the game's PartProc handed over since the last frame (openrac_gsview_particle).
 struct Particle {
-    std::uint8_t r[0x40];
+    const std::uint8_t* r;  // its record, 0x40 bytes, in the game's memory: as it is until the next tick
     std::uint32_t pixels, clut;
     int log2_side;
 };
@@ -519,9 +519,24 @@ void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
         seen.push_back(o);
     }
     // (The higher index first where two are as far, as the game's buckets give them.)
-    std::sort(seen.begin(), seen.end(), [](const Seen& a, const Seen& b) {
-        return a.z != b.z ? a.z > b.z : a.index > b.index;
-    });
+    {
+        // In its steps, a quarter of a unit each, far to near.
+        static std::uint16_t first[2002];
+        static std::vector<Seen> sorted;
+        const auto step = [](const Seen& o) { return o.z > 0.0f ? 2000 - static_cast<int>(o.z * 4.0f) : 2000; };
+        std::memset(first, 0, sizeof first);
+        for (const Seen& o : seen) {
+            ++first[step(o) + 1];
+        }
+        for (std::size_t k = 1; k < 2002; ++k) {
+            first[k] = static_cast<std::uint16_t>(first[k] + first[k - 1]);
+        }
+        sorted.resize(seen.size());
+        for (std::size_t k = seen.size(); k-- > 0;) {
+            sorted[first[step(seen[k])]++] = seen[k];
+        }
+        seen.swap(sorted);
+    }
     // A rain or a fire is hundreds of one look: those found this frame, by what makes them.
     struct Known {
         std::uint32_t pixels, clut, rest;
@@ -1051,12 +1066,74 @@ extern "C" void openrac_gsview_quad(const openrac_game_quad* quad) {
     }
 }
 
+// Whether none of the `count` places (three floats each, the game's units) can be in the view the game has
+// now: its water, before it is put in its list. With room to spare for a list shown a tick later.
+std::uint32_t g_unseen_strips, g_seen_strips;
+extern "C" int openrac_gsview_unseen(const float* places, int count) {
+    static Camera cam;
+    static int of = -2;
+    static std::uint8_t was[0x3C];
+    const int level = openrac_game_loaded_overlay();
+    if (level < 0 || count <= 0) {
+        return 0;
+    }
+    const auto& a = openrac::game::rac1::rac1_addresses("rac1-pal", level);
+    const std::uint8_t* ram = reinterpret_cast<const std::uint8_t*>(openrac_guest_base);
+    std::uint8_t now[0x3C];
+    std::memcpy(now, ram + a.camera_position, 12);
+    std::memcpy(now + 12, ram + a.camera_rows, 0x30);
+    if (of != level || std::memcmp(now, was, sizeof now) != 0) {
+        cam = read_camera(ram, static_cast<std::uint32_t>(openrac_guest_ram_size), level, nullptr);
+        std::memcpy(was, now, sizeof now);
+        of = level;
+    }
+    if (!cam.valid) {
+        return 0;
+    }
+    float low[3] = {places[0], places[1], places[2]}, high[3] = {places[0], places[1], places[2]};
+    for (int k = 1; k < count; ++k) {
+        const float* p = places + 3 * k;
+        for (int i = 0; i < 3; ++i) {
+            low[i] = p[i] < low[i] ? p[i] : low[i];
+            high[i] = p[i] > high[i] ? p[i] : high[i];
+        }
+    }
+    float d[3], half[3];
+    for (int i = 0; i < 3; ++i) {
+        half[i] = (high[i] - low[i]) * 0.5f;
+        d[i] = low[i] + half[i] - cam.eye[i];
+    }
+    // The box against the view's sides, each turned a little outwards.
+    const auto past = [&](const float* n) {
+        const float at = d[0] * n[0] + d[1] * n[1] + d[2] * n[2];
+        const float reach = half[0] * std::fabs(n[0]) + half[1] * std::fabs(n[1]) + half[2] * std::fabs(n[2]);
+        return at + reach < -2.0f;
+    };
+    const float tx = cam.tan_x * 1.2f, ty = cam.tan_y * 1.2f;
+    float n[5][3];
+    for (int i = 0; i < 3; ++i) {
+        n[0][i] = cam.forward[i];
+        n[1][i] = cam.forward[i] * tx + cam.left[i];
+        n[2][i] = cam.forward[i] * tx - cam.left[i];
+        n[3][i] = cam.forward[i] * ty + cam.up[i];
+        n[4][i] = cam.forward[i] * ty - cam.up[i];
+    }
+    for (const auto& side : n) {
+        if (past(side)) {
+            ++g_unseen_strips;
+            return 1;
+        }
+    }
+    ++g_seen_strips;
+    return 0;
+}
+
 extern "C" void openrac_gsview_particle(
     const std::uint8_t* record, std::uint32_t pixels, std::uint32_t clut, int log2_side
 ) {
     if (g_particles.size() < 2048) {
         Particle& p = g_particles.emplace_back();
-        std::memcpy(p.r, record, sizeof p.r);
+        p.r = record;
         p.pixels = pixels;
         p.clut = clut;
         p.log2_side = log2_side;

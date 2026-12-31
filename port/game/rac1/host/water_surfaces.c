@@ -115,6 +115,11 @@ void func_L17_002F2BD8(unsigned int moby) {
     fleet_water_draw(func_L17_002F2BD8__game, moby, 3, 1);
 }
 
+#if defined(OPENRAC_XBOX)
+/* Whether none of `count` places can be in the game's view (xbox/gfx/gs_hooks.cpp). */
+int openrac_gsview_unseen(const float* places, int count);
+#endif
+
 /* draw_env_overlay_mesh: inside a Fleet pool's draw, only the first scroll pass. */
 void func_L00_001FDE48(
     int count, unsigned int vertices, unsigned int colours, unsigned int uv, int mode
@@ -129,6 +134,28 @@ void func_L00_001FDE48(
         --fleet_water_strips;
     }
 
+#if defined(OPENRAC_XBOX)
+    /* One wholly out of view (most of a sea) is not copied into the list and out of it again: in its
+     * place a program start with nothing sent before it, after which the packets of a second layer that
+     * bring texture places alone find no strip of theirs to go with. */
+    if (count >= 3 && openrac_gsview_unseen((const float*)G(vertices), count)) {
+        const gaddr cursor = OPENRAC_LDATA(0, RAC1_LADDR(00, 0x00161280u));
+        const gaddr at = GREF(gaddr, cursor);
+
+        if (packet_address(at)) {
+            GREF(uint32_t, at) = 0x10000001u;
+            GREF(uint32_t, at + 4) = 0;
+            GREF(uint32_t, at + 8) = 0;
+            GREF(uint32_t, at + 12) = 0;
+            GREF(uint32_t, at + 16) = 0x15000000u | (((unsigned)mode & 1u) * 2u + 12u);
+            GREF(uint32_t, at + 20) = 0x11000000u;
+            GREF(uint32_t, at + 24) = 0;
+            GREF(uint32_t, at + 28) = 0;
+            GREF(gaddr, cursor) = at + 32;
+            return;
+        }
+    }
+#endif
     func_L00_001FDE48__game(count, vertices, colours, uv, mode);
 }
 

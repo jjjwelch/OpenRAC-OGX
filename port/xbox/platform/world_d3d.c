@@ -5021,6 +5021,10 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     for (nth = 0; nth < count; ++nth) {
         /* (Of those seen, nothing is read a second time: their entries have left the cache by now.) */
         const struct WordCull *const cull = g_w.wcull && !seen ? &g_w.wcull[from + nth] : NULL;
+        if (cull) {
+            /* Read in order and mostly passed over: a few ahead, or each waits for the memory. */
+            __builtin_prefetch(cull + 6);
+        }
         const uint32_t ii = seen ? g_w.word_seen[nth].ii : cull ? cull->ii : g_w.word_list[from + nth];
         D3DPushBuffer *const pb = seen ? g_w.word_seen[nth].pb : g_w.inst_pb ? g_w.inst_pb[ii] : NULL;
         const int has_colours = seen ? (int)g_w.word_seen[nth].colours : cull ? (int)cull->colours : g_w.colour_stream_first[ii] != ~0u;

@@ -972,6 +972,7 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
             gaddr moby = 0;
             long frame = -1;
             std::uint64_t hash = 0;
+            std::uint8_t has[0x70] = {};  // the joints worked out
             decltype(scene::moby_pose_matrices(std::span<const std::uint8_t>{}, 0u)) pose;
         };
         static Kept kept[64];
@@ -983,9 +984,25 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
                 hash = (hash ^ rec[k]) * 1099511628211ull;
             }
         }
+        // Only the joints it marks are its: a third of them, as it goes.
+        std::uint8_t wanted[0x70];
+        {
+            const auto* mark = guest_at<const std::uint8_t>(marks);
+            for (std::size_t j = 0; j < sizeof wanted; ++j) {
+                wanted[j] = j < mark[0x7F] && mark[j] != 0 ? 1 : 0;
+            }
+        }
+        const auto has_all = [&wanted](const Kept& e) {
+            for (std::size_t j = 0; j < sizeof wanted; ++j) {
+                if (wanted[j] > e.has[j]) {
+                    return false;
+                }
+            }
+            return true;
+        };
         const decltype(Kept::pose)* found = nullptr;
         for (const Kept& e : kept) {
-            if (e.moby == moby && e.frame == g_frame && e.hash == hash) {
+            if (e.moby == moby && e.frame == g_frame && e.hash == hash && has_all(e)) {
                 found = &e.pose;
                 break;
             }
@@ -1005,8 +1022,9 @@ void openrac_game_moby_chain(gaddr moby, gaddr marks) {
             e.moby = moby;
             e.frame = g_frame;
             e.hash = hash;
+            std::memcpy(e.has, wanted, sizeof wanted);
             scene::moby_pose_matrices_into(
-                std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby, e.pose
+                std::span<const std::uint8_t>(ram, runtime::Memory::get().ram_size()), moby, e.pose, wanted
             );
             found = &e.pose;
         }
