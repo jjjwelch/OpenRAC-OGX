@@ -66,6 +66,8 @@ typedef struct openrac_gs_moby {
     float matrix[16]; /* column-major, game units, its scale included */
     uint32_t address;  /* its record in the game's memory (the same from frame to frame) */
     uint32_t fade;     /* its distance fade times its alpha, 0x80 whole (MobyProc's), 0 not drawn */
+    uint32_t effect;   /* 0: a thing. An explosion's flashes and the like, after everything solid, which
+                        * leave no depth: 1 blended at `fade`, 2 added at it */
     openrac_gs_light light;
 } openrac_gs_moby;
 /* What stays the same of a shrub through a level (game/rac1/shrub_proc.h's ShrubStatic): its
@@ -131,6 +133,9 @@ typedef struct openrac_gs_world {
      * B, direction B; have_lights 0: not read (mobys are drawn unlit). */
     uint32_t have_lights;
     float light_sets[16][4][4];
+    /* The game's 8 point lights (blasts; LIGHTING.md, 5): colour (1 whole), a back face's part, place,
+     * radius (0: none). */
+    float points[8][8];
     uint32_t moby_count; /* the mobys the game's moby renderer draws this frame */
     openrac_gs_moby mobys[OPENRAC_GS_MOBYS];
     /* The posed mobys' joint palettes (the game's animation, scene/moby_pose.h's moby_palette):

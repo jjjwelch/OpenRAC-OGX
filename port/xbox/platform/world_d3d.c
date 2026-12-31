@@ -408,8 +408,10 @@ static void near_forget(void);
 static void shine_unload(void);
 static void shine_load(int number);
 static void shine_reserve(void);
+static void lit_forget(void);
 static void unload(void) {
     uint32_t i;
+    lit_forget();
     near_forget();
     InterlockedExchange(&g_skinned_count, 0);
     InterlockedExchange(&g_skinned_level, -1);
@@ -2182,6 +2184,10 @@ static const float g_fog_none[4] = {0.0f, 1.0f, 1.0f, 1.0f};
 /* The see-through surfaces' solid texels alone (a window's frame, in the same picture as its panes),
  * with their depth. */
 static int g_glass_solid;
+/* An effect moby (openrac_gs_moby.effect) being drawn: all of it blended, no depth left. */
+static int g_effect;
+/* The point lights' pass over the level (world_lights). */
+static int g_lit_pass;
 
 static void submesh_state(const XlvSubmesh *sub, int sky) {
     D3DTexture *tex = (sub->texture >= 0 && (uint32_t)sub->texture < g_w.h.textures.count)
@@ -2189,9 +2195,9 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
     const int textured = tex != NULL;
     const int shrub_cut = g_shrub_pass && sub->alpha == 1;
     const int solid = g_glass_solid && sub->alpha == 2 && !sky;
-    const int alpha_test = sub->alpha == 1 || solid,
-              blend = (sub->alpha == 2 && !solid) || sky || shrub_cut || g_fade < 0x80,
-              zwrite = !sky && (sub->alpha != 2 || solid),
+    const int alpha_test = (sub->alpha == 1 || solid) && !g_effect,
+              blend = (sub->alpha == 2 && !solid) || sky || shrub_cut || g_fade < 0x80 || g_effect || g_lit_pass,
+              zwrite = !sky && (sub->alpha != 2 || solid) && !g_effect && !g_lit_pass,
               aref = ((solid ? 0xE0 : shrub_cut ? 0x40 : 0x80) * (int)g_fade) >> 7;
     fade_state();
 
@@ -5200,6 +5206,300 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     g_shrub_pass = 0;
 }
 
+/* ---- Point lights on the level ----
+ *
+ * A blast's flash on the ground and the walls round it (LIGHTING.md, 5). The PS2 works the colours of the
+ * vertices in a light's reach out again every tick; here those are the level's recorded buffers. What a light
+ * adds to a vertex is its colour, which changes every tick, times a part that depends on places only: that
+ * part is worked out once, a colour stream beside the mesh's own vertices, and the lit pieces are drawn once
+ * more, added, the light's colour the blend's constant.
+ * The level file has no normals but a moby's: they are made from the triangles here, turned to the
+ * camera, as the file's go round either way; a face is lit where the light is on the side seen. */
+#define LIT_SLOTS 8
+#define LIT_VERTICES 6144 /* a light's most, 4 bytes each */
+#define LIT_PIECES 192    /* and its most submeshes */
+#define LIT_PASS 2560     /* vertices worked out in one frame: 0.5 ms or so */
+#define LIT_MESH 1536     /* the most in one submesh (the levels' largest: 1444) */
+struct LitPiece {
+    uint32_t ii, si;
+    D3DVertexBuffer stream;
+};
+static struct LitSlot {
+    float at[4], eye[3]; /* the light and the camera it was worked out for; at[3] 0: none */
+    uint32_t vertices, pieces;
+    uint32_t wanted, next; /* the instances in its reach, the most lit first, and how far it has got */
+    struct { uint32_t ii; float much; } want[96];
+    struct LitPiece piece[LIT_PIECES];
+} *g_lit_slots;
+static uint8_t *g_lit_memory;
+static int g_lit_tried;
+volatile int g_no_lit; /* from a debugger */
+
+static void lit_forget(void) {
+    int i;
+    for (i = 0; g_lit_slots && i < LIT_SLOTS; ++i)
+        g_lit_slots[i].at[3] = 0.0f;
+}
+
+/* Which of the level's terrain and ties the light `l` reaches. (Its shrubs, the last the PS2 lights, are
+ * left as they are.) */
+static void lit_find(struct LitSlot *o, const float *l, const float *eye) {
+    uint32_t i, k;
+    memcpy(o->at, l + 4, 16);
+    memcpy(o->eye, eye, 12);
+    o->vertices = o->pieces = o->wanted = o->next = 0;
+    for (i = 0; i < g_w.h.instances.count; ++i) {
+        const XlvInstance *in = &g_w.instances[i];
+        float d[3], d2, reach = l[7], much;
+        if (in->kind > 1)
+            continue;
+        d[0] = in->centre[0] - l[4];
+        d[1] = in->centre[1] - l[5];
+        d[2] = in->centre[2] - l[6];
+        d2 = dot3(d, d);
+        if (in->kind == 0)
+            reach += in->radius;
+        if (d2 >= reach * reach || g_w.colour_stream_first == NULL)
+            continue;
+        much = 1.0f - sqrtf(d2) / reach;
+        /* Into its place in the list. */
+        if (o->wanted == 96 && o->want[95].much >= much)
+            continue;
+        k = o->wanted < 96 ? o->wanted++ : 95;
+        for (; k > 0 && o->want[k - 1].much < much; --k)
+            o->want[k] = o->want[k - 1];
+        o->want[k].ii = i;
+        o->want[k].much = much;
+    }
+}
+
+/* One submesh of an instance: what the light adds to each vertex, 255 whole. */
+static void lit_piece(struct LitSlot *o, uint32_t slot, uint32_t ii, uint32_t si) {
+    static float at[LIT_MESH][3], n[LIT_MESH][3];
+    const XlvInstance *in = &g_w.instances[ii];
+    const XlvSubmesh *sub = &g_w.submeshes[si];
+    const float *q = g_w.sub_cpos[si], *m = in->matrix;
+    const uint16_t *idx = g_w.indices + sub->first_index;
+    DWORD *out = (DWORD *)(g_lit_memory + slot * (LIT_VERTICES * 4)) + o->vertices;
+    float whole[3], part = 0.0f;
+    uint32_t i, k, most = 0;
+    if (!q || sub->alpha == 2 || sub->indices == 0 || sub->vertices > LIT_MESH
+        || o->vertices + sub->vertices > LIT_VERTICES || o->pieces == LIT_PIECES)
+        return;
+    for (i = 0; i < sub->vertices; ++i, q += 3) {
+        for (k = 0; k < 3; ++k) {
+            at[i][k] = m[k] * q[0] + m[4 + k] * q[1] + m[8 + k] * q[2] + m[12 + k];
+            n[i][k] = 0.0f;
+        }
+    }
+    for (i = 0; i + 2 < sub->indices; i += 3) {
+        const float *a = at[idx[i]], *b = at[idx[i + 1]], *c = at[idx[i + 2]];
+        const float u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]}, v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+        float x[3] = {u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+        if (x[0] * (o->eye[0] - a[0]) + x[1] * (o->eye[1] - a[1]) + x[2] * (o->eye[2] - a[2]) < 0.0f) {
+            x[0] = -x[0];
+            x[1] = -x[1];
+            x[2] = -x[2];
+        }
+        for (k = 0; k < 3; ++k) {
+            float *t = n[idx[i + k]];
+            t[0] += x[0];
+            t[1] += x[1];
+            t[2] += x[2];
+        }
+    }
+    if (in->kind == 1) {
+        /* A tie: one direction and one distance, its centre's. */
+        whole[0] = o->at[0] - in->centre[0];
+        whole[1] = o->at[1] - in->centre[1];
+        whole[2] = o->at[2] - in->centre[2];
+        part = 1.0f - sqrtf(dot3(whole, whole)) / o->at[3];
+        unit3(whole);
+    }
+    for (i = 0; i < sub->vertices; ++i) {
+        const float len = dot3(n[i], n[i]);
+        float d = 0.0f;
+        uint32_t c;
+        if (in->kind == 1) {
+            d = dot3(n[i], whole) * part;
+        } else {
+            const float v[3] = {o->at[0] - at[i][0], o->at[1] - at[i][1], o->at[2] - at[i][2]};
+            const float far2 = dot3(v, v);
+            if (far2 < o->at[3] * o->at[3] && far2 > 0.0f) {
+                const float away = sqrtf(far2);
+                d = dot3(n[i], v) * (1.0f - away / o->at[3]) / away;
+            }
+        }
+        c = d > 0.0f && len > 0.0f ? (uint32_t)(d / sqrtf(len) * 255.0f) : 0;
+        if (c > 255)
+            c = 255;
+        if (c > most)
+            most = c;
+        out[i] = 0x80000000u | c << 16 | c << 8 | c;
+    }
+    if (most < 8)
+        return; /* nothing one could see of it: its room is the next one's */
+    o->piece[o->pieces].ii = ii;
+    o->piece[o->pieces].si = si;
+    XGSetVertexBufferHeader(sub->vertices * 4, 0, 0, 0, &o->piece[o->pieces].stream, o->vertices * 4);
+    D3DResource_Register((D3DResource *)&o->piece[o->pieces].stream, g_lit_memory + slot * (LIT_VERTICES * 4));
+    ++o->pieces;
+    o->vertices += sub->vertices;
+}
+
+/* The level's pieces the point lights reach, once more, added. After the static level. */
+static void world_lights(const openrac_gs_world *c) {
+    uint32_t i, k, s, budget = LIT_PASS, last = ~0u;
+    int begun = 0;
+    if (!c->have_lights || g_no_lit || !g_w.cpos || !g_w.instances)
+        return;
+    for (i = 0; i < LIT_SLOTS; ++i) {
+        const float *l = c->points[i];
+        struct LitSlot *o;
+        float colour[3], d[3], e[3];
+        DWORD blend = 0xFF000000u;
+        if (!(l[7] > 0.0f && l[7] < 1000.0f) || !(l[0] > 0.02f || l[1] > 0.02f || l[2] > 0.02f)
+            || !sphere_in_view(c, l + 4, l[7]))
+            continue;
+        if (!g_lit_tried) {
+            g_lit_tried = 1;
+            g_lit_slots = (struct LitSlot *)calloc(LIT_SLOTS, sizeof *g_lit_slots);
+            if (g_lit_slots)
+                g_lit_memory = (uint8_t *)XPhysicalAlloc(LIT_SLOTS * LIT_VERTICES * 4, MAXULONG_PTR, 0,
+                                                         PAGE_READWRITE | PAGE_WRITECOMBINE);
+            if (!g_lit_memory)
+                log_line("world: no memory for the blasts' light on the level", 0, 0, 0);
+        }
+        if (!g_lit_memory)
+            return;
+        o = &g_lit_slots[i];
+        for (k = 0; k < 3; ++k) {
+            d[k] = l[4 + k] - o->at[k];
+            e[k] = c->eye[k] - o->eye[k];
+        }
+        if (o->at[3] != l[7] || dot3(d, d) > 1.0f || dot3(e, e) > 16.0f)
+            lit_find(o, l, c->eye);
+        while (o->next < o->wanted && budget) {
+            const uint32_t ii = o->want[o->next++].ii;
+            const XlvMesh *mesh = &g_w.meshes[g_w.instances[ii].mesh];
+            for (s = 0; s < mesh->submeshes; ++s) {
+                const uint32_t n = g_w.submeshes[mesh->first_submesh + s].vertices;
+                lit_piece(o, i, ii, mesh->first_submesh + s);
+                budget = budget > n ? budget - n : 0;
+            }
+        }
+        if (!o->pieces)
+            continue;
+        if (!begun) {
+            begun = 1;
+            forget_state();
+            g_lit_pass = 1;
+            g_fade = 0x80;
+            D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+            D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_CONSTANTCOLOR);
+            D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_ONE);
+            D3DDevice_SetRenderState(D3DRS_FOGCOLOR, 0); /* what the fog leaves of it, not the fog once more */
+            D3DDevice_SetVertexShader(g_shader_inst);
+        }
+        for (k = 0; k < 3; ++k) {
+            /* The picture's stage doubles (0x80 is whole there, 255 here), and a light may be over 1. */
+            colour[k] = l[k] * 127.5f;
+            blend |= (DWORD)(colour[k] <= 0.0f ? 0.0f : colour[k] > 255.0f ? 255.0f : colour[k]) << (16 - k * 8);
+        }
+        D3DDevice_SetRenderState(D3DRS_BLENDCOLOR, blend);
+        for (k = 0; k < o->pieces; ++k) {
+            const struct LitPiece *p = &o->piece[k];
+            const XlvInstance *in = &g_w.instances[p->ii];
+            if (p->ii != last) {
+                if (!sphere_in_view(c, in->centre, in->radius)) {
+                    while (k + 1 < o->pieces && o->piece[k + 1].ii == p->ii)
+                        ++k;
+                    continue;
+                }
+                shader_matrix(in->matrix, NULL);
+                last = p->ii;
+            }
+            draw_submesh(&g_w.submeshes[p->si], &g_w.sub_streams[p->si], (D3DVertexBuffer *)&p->stream, 0);
+        }
+    }
+    if (begun) {
+        g_lit_pass = 0;
+        forget_state();
+        D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        D3DDevice_SetRenderState(D3DRS_FOGCOLOR, c->fog_colour | 0xFF000000u);
+    }
+}
+
+/* The mobys that are effects (openrac_gs_moby.effect), in the game's order, over the solid world and the
+ * water: a blast's balls of smoke and fire. How many. */
+static uint32_t effect_mobys(const openrac_gs_world *c) {
+    uint32_t v, k, drawn = 0;
+    for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
+        const openrac_gs_moby *m = &c->mobys[v];
+        const XlvMesh *mesh;
+        float scale, reach;
+        if (!m->effect || m->fade == 0)
+            continue;
+        for (k = 0; k < g_w.h.moby_classes.count; ++k)
+            if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
+                break;
+        if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
+            continue;
+        mesh = &g_w.meshes[g_w.moby_classes[k].mesh];
+        scale = sqrtf(m->matrix[0] * m->matrix[0] + m->matrix[1] * m->matrix[1] + m->matrix[2] * m->matrix[2]);
+        reach = scale * (mesh->radius + sqrtf(dot3(mesh->centre, mesh->centre)));
+        if (!sphere_in_view(c, &m->matrix[12], reach * 1.1f + 0.1f))
+            continue;
+        if (!drawn) {
+            forget_state();
+            D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
+            D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
+            D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
+            D3DDevice_SetRenderState(D3DRS_SRCBLEND, D3DBLEND_SRCALPHA);
+        }
+        ++drawn;
+        D3DDevice_SetRenderState(D3DRS_DESTBLEND, m->effect == 2 ? D3DBLEND_ONE : D3DBLEND_INVSRCALPHA);
+        g_effect = 1;
+        g_fade = m->fade < 0x80 ? m->fade : 0x80;
+        moby_light(c, &m->light, m->matrix);
+        moby_light_set();
+        D3DDevice_SetVertexShader(g_shader_moby);
+        g_moby_vs = 0;
+        shader_matrix(m->matrix, NULL);
+        if (c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
+            int done;
+            g_posed_guard = needs_clip(&m->matrix[12], reach * 1.3f);
+            done = draw_posed(k, (const float(*)[12])c->joints[c->palette_first[v]], c->palette_joints[v], m->matrix);
+            g_posed_guard = 0;
+            if (done)
+                continue;
+            D3DDevice_SetVertexShader(g_shader_moby);
+            shader_matrix(m->matrix, NULL);
+        }
+        if (needs_clip(&m->matrix[12], reach) && mesh->submeshes && g_w.sub_cpos[mesh->first_submesh]) {
+            const uint32_t from = g_drop_count;
+            draw_mesh_guarded(mesh, ~0u, m->matrix, 0);
+            g_drop_count = from;
+            clip_shader();
+            g_clip_lit = 1;
+            clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0, 0);
+            g_clip_lit = 0;
+        } else {
+            D3DDevice_FlushVertexCache();
+            draw_mesh(mesh, ~0u, 0);
+        }
+    }
+    if (drawn) {
+        g_effect = 0;
+        g_fade = 0x80;
+        fade_state();
+        D3DDevice_SetRenderState(D3DRS_DESTBLEND, D3DBLEND_INVSRCALPHA);
+        forget_state();
+    }
+    return drawn;
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     PHASE("world: drawing");
     static const DWORD decl[] = {
@@ -5521,6 +5821,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
 
         draw_words(c, 0, shaders);
         draw_words(c, 1, shaders);
+        g_shrub_pass = 0;
+        world_lights(c);
     }
 
     PART(2);
@@ -5548,6 +5850,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         uint32_t k;
         if (m->fade == 0)
             continue; /* past its draw distance (kept from an earlier frame's list) */
+        if (m->effect && shaders)
+            continue; /* effect_mobys */
         g_fade = m->fade < 0x80 ? m->fade : 0x80;
         for (k = 0; k < g_w.h.moby_classes.count; ++k)
             if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
@@ -5646,9 +5950,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     break;
             moby_light(c, &m->light, m->matrix);
             g_clip_lit = 1;
+            g_fade = m->fade < 0x80 ? m->fade : 0x80;
             clip_mesh(m->matrix, NULL, g_w.moby_classes[k].mesh, NULL, 0, 0);
         }
         g_clip_lit = 0;
+        g_fade = 0x80;
+        fade_state();
     }
 
     /* Their shine, over all of them. */
@@ -5682,6 +5989,9 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     } else if (c->strip_count && c->strip_vertices && shaders) {
         world_strips(c);
     }
+
+    if (shaders)
+        mobys_drawn += effect_mobys(c);
 
     /* The pictures the game's callbacks put in the world, in its order. */
     if (c->quad_count && shaders)

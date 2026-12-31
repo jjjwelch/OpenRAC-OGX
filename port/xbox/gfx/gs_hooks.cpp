@@ -589,6 +589,7 @@ std::uint32_t read_light_bank(const std::uint8_t* ram, std::uint32_t ram_size) {
         return 0;
     }
     std::memcpy(g_world.light_sets, ram + bank, sizeof g_world.light_sets);
+    std::memcpy(g_world.points, ram + bank + 0x400, sizeof g_world.points);
     g_world.have_lights = 1;
     return bank;
 }
@@ -1231,11 +1232,18 @@ extern "C" void openrac_gsview_frame(
             // from the moby's own draw distance only, and the game's cap, nearer, cut Veldin's
             // plants off while they still showed whole.
             o.fade = 0x80;
+            o.effect = 0;
             if (m.address + 0x100 <= ram_size) {
                 read_light(ram, bank, m.address, o.light);
                 const std::uint8_t* b = ram + m.address;
                 const auto fade = openrac::game::rac1::moby_distance_fade(b, view_state);
                 o.fade = fade ? std::min<unsigned>((static_cast<unsigned>(*fade) * b[0x23]) >> 7, 0x80u) : 0u;
+                // MobyProc's blending: mode bit 0x200 adds it; one whose alpha is under its alpha
+                // test's reference (0x60; a fading one's is 0x08) blends over the picture and
+                // writes no depth. A blast is five balls one in another: with depth, the
+                // outermost, its smoke, hid the fire in it (seen up to boot142).
+                const unsigned mode = b[0x34] | b[0x35] << 8;
+                o.effect = (mode & 0x200) != 0 ? 2u : fade && *fade >= 0x80 && (mode & 8) == 0 && b[0x23] < 0x60 ? 1u : 0u;
             }
         }
         begin_shadows(ram, ram_size, OPENRAC_DATA(0x001CAE00u), cam, g_world);
