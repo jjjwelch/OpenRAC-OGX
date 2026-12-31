@@ -16,6 +16,15 @@ void func_L00_002688A8(gaddr particle); /* KillPart */
 float func_L00_002644E0(gaddr place);   /* the height of the ground there, from the level's map */
 unsigned long long func_001FA8A8__game(unsigned from, unsigned to, float t);
 void func_L00_002EAF50__game(int a);
+void func_L00_002EA3F0(int a);
+void func_L00_002E9E60(gaddr a, gaddr x, gaddr y);
+void func_L00_002EA068(int a, float x, float y);
+void func_L00_002E91D0(int a);
+void func_L00_002EABD0(int a);
+void func_L00_002E9828(int a);
+void func_L00_002EA4C0(int a);
+/* Where the levels have what the retail game left of its profiler: a function that does nothing. */
+extern const uint32_t openrac_places_6cac78d6e925541e[];
 
 /* UpdateParts: each live particle's own update, by its type. Their records come into the cache a few
  * ahead (64 bytes each, 128 KB in all, and nothing else keeps them there). */
@@ -107,9 +116,18 @@ void func_L00_00269BE8(gaddr particle) {
     vel[3] = ground + GREF(float, OPENRAC_LDATA(0, 0x00160318u));
 }
 
-/* Each tick, what of kind 5 there is in the level's 64 x 64 cells: most levels have none, and the game's
- * walk (which goes on where there is one) reads the table's address again for each cell. */
+/* Each tick, what of kind 5 there is in the level's 64 x 64 cells, to call a function that does nothing:
+ * left out where that is the function. */
 void func_L00_002EAF50(int a) {
+    const gaddr called =
+        openrac_folded_call(openrac_places_6cac78d6e925541e, 882, OPENRAC_LCODE(0, 0x002EAF50u), 272u, 0);
+
+    /* (The level's own code there: "jr ra; nop". The function found for it can be the port's stand-in for
+     * any such, so it is no help to compare that.) */
+    if (called != 0 && GREF(uint32_t, called) == 0x03E00008u && GREF(uint32_t, called + 4) == 0) {
+        return;
+    }
+
     const gaddr table = GREF(gaddr, OPENRAC_LDATA(0, 0x0015F080u));
     const gaddr* cells = (const gaddr*)G(table);
 
@@ -130,6 +148,21 @@ void func_L00_002EAF50(int a) {
             }
         }
     }
+}
+
+/* The follow camera's tick, as the game has it: here for the first call, which its own file makes to the
+ * walk above under the name the build gives that one. */
+void func_L00_002EB060(int a) {
+    GFRAME(frame, 16);
+
+    func_L00_002EAF50(a);
+    func_L00_002EA3F0(a);
+    func_L00_002E9E60((gaddr)a, frame, frame + 4);
+    func_L00_002EA068(a, GREF(float, frame), GREF(float, frame + 4));
+    func_L00_002E91D0(a);
+    func_L00_002EABD0(a);
+    func_L00_002E9828(a);
+    func_L00_002EA4C0(a);
 }
 
 /* How many mobys are gone and their time up: those of state 0xFE and 0xFF whose tick (+0x38) has come, and

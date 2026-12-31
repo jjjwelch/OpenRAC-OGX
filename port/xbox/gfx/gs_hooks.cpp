@@ -8,6 +8,8 @@
 // writes those frames to /tmp/gsview_<frame>.ppm through the software rasteriser (gs_soft.h).
 // Every 600 frames a line of the frame's figures goes to the log.
 
+#include <xmmintrin.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -259,11 +261,17 @@ std::uint32_t quad_texture(State& s, const std::uint8_t* ram, std::uint32_t ram_
     const std::uint64_t key = (std::uint64_t{pixels} << 32) ^ (std::uint64_t{clut} << 4) ^ static_cast<unsigned>(lw)
                               ^ (static_cast<unsigned>(lh) << 28);
     QuadTexture& t = g_quad_textures[key];
+    const bool lately = t.id != 0 && t.last_used + 1 >= s.frames;
     t.last_used = s.frames;
     if (t.checked) {
         return t.id;
     }
     t.checked = true;
+    // In use since the last frame: looked over once in four frames, each in its turn (the palettes and
+    // pixels of thirty of them, read each frame, were 1.5% of the game's thread on Batalia).
+    if (lately && ((s.frames + (pixels >> 6)) & 3) != 0) {
+        return t.id;
+    }
     const int w = 1 << lw, h = 1 << lh;
     std::uint32_t hash = 2166136261u, word;
     for (std::uint32_t k = 0; k < 1024; k += 4) {
@@ -512,6 +520,10 @@ void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
     for (std::size_t i = 0; i < g_particles.size(); ++i) {
         const Particle& p = g_particles[i];
         Seen o;
+        if (i + 6 < g_particles.size()) {
+            __builtin_prefetch(g_particles[i + 6].r);
+            __builtin_prefetch(g_particles[i + 6].r + 32);
+        }
         if (((p.r[1] & 3) != 2 && (p.pixels == 0 || p.clut == 0)) || !particle_seen(p, o)) {
             continue;
         }
@@ -549,6 +561,10 @@ void take_particles(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
     const std::size_t room = OPENRAC_GS_QUADS - g_world.quad_count;
     for (std::size_t k = seen.size() > room ? seen.size() - room : 0; k < seen.size(); ++k) {
         const Particle& p = g_particles[seen[k].index];
+        if (k + 4 < seen.size()) {
+            __builtin_prefetch(g_particles[seen[k + 4].index].r);
+            __builtin_prefetch(g_particles[seen[k + 4].index].r + 32);
+        }
         const bool plain = (p.r[1] & 3) == 2;
         const std::uint32_t pixels = plain ? 0 : p.pixels, clut = plain ? 0 : p.clut,
                             rest = p.r[3] | (plain ? 0x10000u : static_cast<std::uint32_t>(p.log2_side) << 8);
@@ -1090,13 +1106,18 @@ extern "C" int openrac_gsview_unseen(const float* places, int count) {
     if (!cam.valid) {
         return 0;
     }
-    float low[3] = {places[0], places[1], places[2]}, high[3] = {places[0], places[1], places[2]};
-    for (int k = 1; k < count; ++k) {
-        const float* p = places + 3 * k;
-        for (int i = 0; i < 3; ++i) {
-            low[i] = p[i] < low[i] ? p[i] : low[i];
-            high[i] = p[i] > high[i] ? p[i] : high[i];
+    float low[4], high[4];
+    {
+        // The last alone: four floats are read of each of the others.
+        const float* end = places + 3 * (count - 1);
+        __m128 l = _mm_setr_ps(end[0], end[1], end[2], 0.0f), h = l;
+        for (const float* p = places; p < end; p += 3) {
+            const __m128 at = _mm_loadu_ps(p);
+            l = _mm_min_ps(at, l);
+            h = _mm_max_ps(at, h);
         }
+        _mm_storeu_ps(low, l);
+        _mm_storeu_ps(high, h);
     }
     float d[3], half[3];
     for (int i = 0; i < 3; ++i) {

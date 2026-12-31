@@ -5601,6 +5601,91 @@ static uint32_t effect_mobys(const openrac_gs_world *c) {
     return drawn;
 }
 
+/* ---- The chip's time, by the picture's parts ----
+ *
+ * The chip writes its clock and the pixels that passed the depth test where a visibility test ends:
+ * one ends at each mark, so the time between two is the time of what was drawn between them. In one
+ * picture of eight (each end also sends the chip what waits), read when it has long been drawn; every
+ * 10 s in the log. What the processor's own profile cannot tell: which part the chip is slow at. */
+#define CHIP_MARKS 16
+#define CHIP_KEPT 4
+#define CHIP_FIRST 0x300 /* (the tests' numbers, of the library's 4096) */
+static const char *const g_chip_part[CHIP_MARKS] = {"start", "sky", "level", "shrubs", "lights", "shadows", "mobys", "clipped and shine",
+                                                    "glass, solid", "strips", "glass", "effects", "particles", "2D", "then until the next picture"};
+extern volatile LONG openrac_xbox_chip_waits, openrac_xbox_chip_wait_ms; /* d3d_wait.c */
+static struct { uint16_t marked; uint8_t waiting; } g_chip_kept[CHIP_KEPT];
+static uint32_t g_chip_at, g_chip_on, g_chip_pictures;
+static uint64_t g_chip_ns[CHIP_MARKS], g_chip_pixels[CHIP_MARKS];
+
+static void chip_read(uint32_t k) {
+    uint64_t last = 0;
+    int m;
+    if (!g_chip_kept[k].waiting)
+        return;
+    g_chip_kept[k].waiting = 0;
+    for (m = 0; m < CHIP_MARKS; ++m) {
+        UINT pixels = 0;
+        ULONGLONG at = 0;
+        if (!(g_chip_kept[k].marked & 1u << m))
+            continue;
+        if (D3DDevice_GetVisibilityTestResult(CHIP_FIRST + k * CHIP_MARKS + (uint32_t)m, &pixels, &at) != S_OK)
+            return;
+        if (last && at >= last && at - last < 200000000u) {
+            g_chip_ns[m] += at - last;
+            g_chip_pixels[m] += pixels;
+        }
+        last = at;
+    }
+    ++g_chip_pictures;
+}
+
+/* The part `m` is drawn (0: the picture starts). */
+void openrac_xbox_chip_mark(int m) {
+    static uint32_t pictures;
+    if (m == 0) {
+        /* (What the chip did not do between the timed picture and this: nothing, or wait for a buffer.) */
+        if (g_chip_on && D3DDevice_EndVisibilityTest(CHIP_FIRST + g_chip_at * CHIP_MARKS + 14) == S_OK)
+            g_chip_kept[g_chip_at].marked |= 1u << 14;
+        g_chip_on = (++pictures & 7) == 0;
+        if (g_chip_on) {
+            g_chip_at = (g_chip_at + 1) % CHIP_KEPT;
+            chip_read(g_chip_at); /* of 32 pictures ago */
+            g_chip_kept[g_chip_at].marked = 0;
+            g_chip_kept[g_chip_at].waiting = 1;
+        }
+    }
+    if (!g_chip_on)
+        return;
+    if (D3DDevice_EndVisibilityTest(CHIP_FIRST + g_chip_at * CHIP_MARKS + (uint32_t)m) == S_OK)
+        g_chip_kept[g_chip_at].marked |= (uint16_t)(1u << m);
+    D3DDevice_BeginVisibilityTest();
+}
+
+static void chip_report(void) {
+    char line[700];
+    int at, m;
+    uint64_t whole = 0;
+    if (!g_chip_pictures)
+        return;
+    for (m = 0; m < 14; ++m)
+        whole += g_chip_ns[m];
+    at = _snprintf(line, sizeof line, "chip: %lu us a picture (thousand pixels):", (unsigned long)(whole / g_chip_pictures / 1000));
+    for (m = 1; m < CHIP_MARKS && g_chip_part[m] && at > 0 && at < (int)sizeof line - 60; ++m)
+        at += _snprintf(line + at, sizeof line - (size_t)at, "%s %s %lu (%lu)", m > 1 ? "," : "", g_chip_part[m],
+                        (unsigned long)(g_chip_ns[m] / g_chip_pictures / 1000),
+                        (unsigned long)(g_chip_pixels[m] / g_chip_pictures / 1000));
+    line[sizeof line - 1] = 0;
+    openrac_xbox_log_info(line);
+    _snprintf(line, sizeof line, "chip: %lu pictures timed; the drawing thread waited for it %ld times in 10 s, %ld ms in all",
+              (unsigned long)g_chip_pictures, openrac_xbox_chip_waits, openrac_xbox_chip_wait_ms);
+    line[sizeof line - 1] = 0;
+    openrac_xbox_log_info(line);
+    openrac_xbox_chip_waits = openrac_xbox_chip_wait_ms = 0;
+    memset(g_chip_ns, 0, sizeof g_chip_ns);
+    memset(g_chip_pixels, 0, sizeof g_chip_pixels);
+    g_chip_pictures = 0;
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     PHASE("world: drawing");
     static const DWORD decl[] = {
@@ -5883,6 +5968,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
     PART(0);
+    openrac_xbox_chip_mark(1);
     if (shaders && fog_sky)
         D3DDevice_SetVertexShaderConstant(10, g_fog_k, 1);
     if (shaders)
@@ -5921,9 +6007,12 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         current_decl = -1;
 
         draw_words(c, 0, shaders);
+        openrac_xbox_chip_mark(2);
         draw_words(c, 1, shaders);
+        openrac_xbox_chip_mark(3);
         g_shrub_pass = 0;
         world_lights(c);
+        openrac_xbox_chip_mark(4);
     }
 
     PART(2);
@@ -5935,6 +6024,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
     if (c->shadow_count)
         world_shadows(c);
+    openrac_xbox_chip_mark(5);
     tint(0xFF808000u);
     mobys_drawn = 0;
     mobys_posed = 0;
@@ -6035,6 +6125,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     g_fade = 0x80;
     fade_state();
     PART(3);
+    openrac_xbox_chip_mark(6);
     /* The mobys' triangles the shader dropped, clipped. */
     tint(0xFF800080u);
     if (nclipped && g_debug != 3) {
@@ -6074,11 +6165,16 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* The see-through surfaces' solid parts, the game's strips (water, seas), then the see-through
      * parts over all of those. The solid ones keep their depth: the ships' trails, drawn last, went
      * over the frame of Novalis's window. */
+    openrac_xbox_chip_mark(7);
     if (use_cells && g_w.wcull && g_w.word_glass_from < g_w.word_count) {
         int k;
         for (k = 0; k < 2; ++k) {
+            if (k)
+                openrac_xbox_chip_mark(8);
             if (k && c->strip_count && c->strip_vertices)
                 world_strips(c);
+            if (k)
+                openrac_xbox_chip_mark(9);
             record_start();
             forget_state();
             D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
@@ -6090,13 +6186,16 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     } else if (c->strip_count && c->strip_vertices && shaders) {
         world_strips(c);
     }
+    openrac_xbox_chip_mark(10);
 
     if (shaders)
         mobys_drawn += effect_mobys(c);
+    openrac_xbox_chip_mark(11);
 
     /* The pictures the game's callbacks put in the world, in its order. */
     if (c->quad_count && shaders)
         world_quads(c);
+    openrac_xbox_chip_mark(12);
 
     /* Every 10 s: how the world went (the picture's rate, its cost, what it drew). */
     PART(4);
@@ -6146,6 +6245,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)(g_shrub_fades[4] / frames), g_shrub_static ? "" : "; the game's shrub data not here");
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        chip_report();
         memset(g_shrub_fades, 0, sizeof g_shrub_fades);
         g_run_miss[0] = g_run_miss[1] = 0;
         g_pose_cycles = g_posedraw_cycles = 0;

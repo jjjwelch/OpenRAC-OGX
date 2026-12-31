@@ -96,7 +96,9 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          # Replaced by xbox/game/particles.c.
          "gen/game/render/partproc.c": ["-Dfunc_00218A80=func_00218A80__game"],
          "gen/overlays/shared/particle_type_registry.c": ["-Dfunc_L00_00269BE8=func_L00_00269BE8__game"],
-         "gen/overlays/shared/follow_camera.c": ["-Dfunc_L00_002EAF50=func_L00_002EAF50__game"],
+         # (And the caller, in the same file: the name is changed there too.)
+         "gen/overlays/shared/follow_camera.c": ["-Dfunc_L00_002EAF50=func_L00_002EAF50__game",
+                                                 "-Dfunc_L00_002EB060=func_L00_002EB060__game"],
          "gen/overlays/shared/mission_conditions.c": ["-Dfunc_L00_0024F7E0=func_L00_0024F7E0__game"],
          "gen/game/render/mobyproc.c": ["-Dfunc_0020ED48=func_0020ED48__game"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).

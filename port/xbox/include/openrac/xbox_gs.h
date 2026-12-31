@@ -182,6 +182,8 @@ typedef struct openrac_gs_world {
 /* The render thread: the world drawn with the hardware's transform (xbox/platform/world_d3d.c),
  * the level loaded first when it changed. */
 void openrac_xbox_world_render(const openrac_gs_world *world);
+/* The chip's time by the picture's parts: before part `m` + 1 is drawn, after `m` (world_d3d.c). */
+void openrac_xbox_chip_mark(int m);
 /* One shadow's volumes, closed: every corner they have, 3 floats each, and how many (0: none); and their
  * surface as one triangle strip, 3 floats a vertex (gfx/shadows.cpp). */
 uint32_t openrac_xbox_shadow_volume(const openrac_gs_world *w, const openrac_gs_shadow *s, const float **corners,
