@@ -34,6 +34,7 @@
 #include "media/movie.h"
 #include "media/mpeg2.h"
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_wide.h"
 #include "openrac/xbox_xmv.h"
 #endif
 
@@ -378,6 +379,17 @@ std::string xmv_path_for(std::uint32_t lsn) {
             }
             char hd[64];
             std::snprintf(hd, sizeof hd, "D:\\data\\xbox\\movies_hd\\%03d.xmv", n);
+            // One made 16:9, for the widescreen picture.
+            char wide[64];
+            std::snprintf(wide, sizeof wide, "D:\\data\\xbox\\movies_wide\\%03d.xmv", n);
+            openrac_xbox_movie_wide = 0;
+            if (openrac_xbox_wide != 0) {
+                if (std::FILE* f = std::fopen(wide, "rb")) {
+                    std::fclose(f);
+                    openrac_xbox_movie_wide = 1;
+                    return wide;
+                }
+            }
             for (const std::string& path : {std::string(hd), "D:\\data\\xbox\\movies\\" + number + ".xmv"}) {
                 if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
                     std::fclose(f);
