@@ -6090,8 +6090,10 @@ static void billboards_draw(void) {
         uint32_t left = g_bb_count, from = 0;
         while (left) {
             const XlvSubmesh *sub;
-            const float *corner[4] = {NULL, NULL, NULL, NULL};
-            uint32_t mesh, i, v;
+            /* (Copies: the vertices lie in memory the processor reads a word at a time and slowly. Read there for
+             * every billboard, they were a quarter of the drawing thread's time in Batalia (boot154).) */
+            float corner[4][6];
+            uint32_t mesh, i, v, have = 0;
             while (from < g_bb_count && g_bb[from].mesh == ~0u)
                 ++from;
             if (from == g_bb_count)
@@ -6100,11 +6102,14 @@ static void billboards_draw(void) {
             sub = &g_w.submeshes[g_w.meshes[mesh].first_submesh];
             /* Its four corners: y a half to one side or the other, z 0 or 1. */
             for (v = 0; v < sub->vertices; ++v) {
-                const float *p = (const float *)(g_w.sub_v[g_w.meshes[mesh].first_submesh] + v * 24);
-                corner[p[2] < 0.5f ? (p[1] < 0.0f ? 0 : 1) : p[1] < 0.0f ? 3 : 2] = p;
+                float p[6];
+                memcpy(p, g_w.sub_v[g_w.meshes[mesh].first_submesh] + v * 24, sizeof p);
+                i = p[2] < 0.5f ? (p[1] < 0.0f ? 0 : 1) : p[1] < 0.0f ? 3 : 2;
+                memcpy(corner[i], p, sizeof p);
+                have |= 1u << i;
             }
             n = 0;
-            if (corner[0] && corner[1] && corner[2] && corner[3]) {
+            if (have == 15) {
                 submesh_state(sub, 0);
                 D3DDevice_SetRenderState(D3DRS_ALPHAREF, g_set.aref = pass ? 1 : 0x60);
                 D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, g_set.zwrite = !pass);
@@ -6117,7 +6122,7 @@ static void billboards_draw(void) {
                 }
                 if (b == g_bb_count)
                     break;
-                if (g_bb[b].mesh != mesh || (g_bb[b].alpha >= 0x80) == (pass != 0) || !corner[0] || !corner[1] || !corner[2] || !corner[3])
+                if (g_bb[b].mesh != mesh || (g_bb[b].alpha >= 0x80) == (pass != 0) || have != 15)
                     continue;
                 for (i = 0; i < 4; ++i) {
                     const float *m = g_bb[b].m, *p = corner[i];
@@ -7042,6 +7047,7 @@ static void chip_report(void) {
 #define SWAY_AWAY 77.5f    /* not */
 #define SWAY_STEP 6.0f
 #define SWAY_TALL 20.0f
+#define SWAY_CLOSE 25.0f
 typedef struct Sway {
     float at[3];     /* where it stands (here too, so that the many out of reach cost no look at theirs) */
     uint32_t ii[3];  /* the instance and its level-of-detail copies, ~0 for none */
@@ -7053,7 +7059,8 @@ static Sway *g_sway;
 static uint32_t g_sway_count, g_sway_level = ~0u;
 static const openrac_gs_sway *g_sway_from;
 static float g_sway_sine[256];
-static uint16_t *g_sway_near; /* those within reach of g_sway_eye */
+static uint16_t *g_sway_near, *g_sway_seen; /* those within reach of g_sway_eye; of them, this picture's */
+static uint32_t g_sway_turn;
 static uint32_t g_sway_near_count;
 static int g_sway_near_known;
 static float g_sway_eye[3];
@@ -7090,7 +7097,8 @@ static void sway_begin(const openrac_gs_world *c) {
     /* The nth tie and the nth shrub, in the game's order, which the level file keeps. */
     of[0] = (uint32_t *)malloc((g_w.h.instances.count + 1) * 8);
     g_sway = (Sway *)malloc(c->sway_count * sizeof *g_sway);
-    g_sway_near = (uint16_t *)malloc(c->sway_count * sizeof *g_sway_near);
+    g_sway_near = (uint16_t *)malloc(c->sway_count * 2 * sizeof *g_sway_near);
+    g_sway_seen = g_sway_near ? g_sway_near + c->sway_count : NULL;
     if (!of[0] || !g_sway) {
         free(of[0]);
         return;
@@ -7132,7 +7140,7 @@ static void sway_begin(const openrac_gs_world *c) {
 
 static void sway(const openrac_gs_world *c) {
     const uint32_t tick = c->wind;
-    uint32_t i;
+    uint32_t i, seen = 0;
     if (g_sway_level != (uint32_t)c->level || g_sway_from != c->sway) {
         /* The same level's again: as the file has them first. */
         if (g_sway_level == (uint32_t)c->level)
@@ -7159,13 +7167,32 @@ static void sway(const openrac_gs_world *c) {
             g_sway_near_known = 1;
         }
     }
+    /* Those in view, and of the further ones every other each time (half a hundredth of a unit a step): then
+     * they are moved, their matrices asked for ahead. */
+    ++g_sway_turn;
     for (i = 0; i < g_sway_near_count; ++i) {
-        Sway *s = &g_sway[g_sway_near[i]];
-        const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]}, d2 = dot3(d, d);
+        const uint16_t which = g_sway_near[i];
+        const Sway *s = &g_sway[which];
+        const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]};
         const float z = dot3(d, c->forward);
+        if (i + 4 < g_sway_near_count)
+            __builtin_prefetch(&g_sway[g_sway_near[i + 4]], 0, 0);
         /* Out of the view with all it may reach: as it was. */
         if (z < -SWAY_TALL || fabsf(dot3(d, c->left)) > z * c->tan_x + SWAY_TALL * (1.0f + c->tan_x))
             continue;
+        if (((i ^ g_sway_turn) & 1) && dot3(d, d) > SWAY_CLOSE * SWAY_CLOSE)
+            continue;
+        g_sway_seen[seen++] = which;
+    }
+    for (i = 0; i < seen; ++i) {
+        Sway *s = &g_sway[g_sway_seen[i]];
+        const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]}, d2 = dot3(d, d);
+        if (i + 3 < seen) {
+            const Sway *const next = &g_sway[g_sway_seen[i + 3]];
+            const char *const m = (const char *)g_w.instances[next->ii[0]].matrix;
+            __builtin_prefetch(m, 0, 0);
+            __builtin_prefetch(m + 32, 0, 0);
+        }
         if (d2 > SWAY_REACH) {
             if (s->leans)
                 lean(s, 0.0f, 0.0f);
