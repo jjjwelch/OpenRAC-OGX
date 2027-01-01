@@ -102,6 +102,7 @@ typedef struct openrac_gs_quad {
     float corner[4][3];
     uint32_t colour[4];
     float st[4][2];
+    float lean[4]; /* per corner: how much nearer its depth is than its place, 1 / part - 1 (0: as it is) */
     uint32_t look; /* which of the world's looks */
 } openrac_gs_quad;
 

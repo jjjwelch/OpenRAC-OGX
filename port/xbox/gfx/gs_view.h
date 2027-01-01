@@ -156,6 +156,7 @@ struct FrameStats {
 // One frame's draws.
 struct Frame {
     int width = 512, height = 448;  // The frame buffer's size.
+    int usual_height = 0;  // The lines of the last frames, when this one does not show its own (0: not known).
     std::vector<Vertex> vertices;
     std::vector<Draw> draws;
     std::vector<Target> targets;  // The off-screen targets drawn into this frame.

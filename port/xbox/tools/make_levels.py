@@ -66,9 +66,9 @@ mid distance with the first, nearer than its far distance with the second and be
 (port/renderer/world/tie_lod.h). The Xbox then draws those in place of the .xlv's ties (--lods-only
 writes the .lod files alone; they go with the .xlv files of the same export). Little-endian:
 
-  header   "OXLD", u32 version (1), u32 level, u32 instances and u32 textures of the .xlv, then for classes,
-           meshes, submeshes, vertices, deltas, blends, slots, indices, ties, palettes: u32 count,
-           u32 offset
+  header   "OXLD", u32 version (2), u32 level, u32 instances and u32 textures of the .xlv, then for classes,
+           meshes, submeshes, vertices, deltas, blends, slots, indices, ties, palettes, normals, ground
+           (version 1: not the last two): u32 count, u32 offset
   class    u32 mesh in the .xlv, u32 mesh[3] (0xFFFFFFFF: nothing to draw), f32 near, mid, far, f32 move[2]
            (what a delta of 1.0 is in the first and the second, 0: no vertex moves), f32 centre[3]
   mesh, submesh, vertex, index: as the .xlv's, the numbers from the start of this file's own
@@ -77,6 +77,8 @@ writes the .lod files alone; they go with the .xlv files of the same export). Li
   slot     u8 per vertex: its light slot
   tie      u32 instance in the .xlv, u32 class
   palette  u32[64] per tie: its colour for each light slot (0xAARRGGBB)
+  normal   u32[64] per class: its normal for each light slot, packed as a delta (1.0 whole)
+  ground   u32 per vertex of the .xlv's terrain meshes, the first in it: its normal, the same way
 """
 
 import io
@@ -513,7 +515,13 @@ def cache_order(tris, cache=14):
     return np.array(out, np.uint32)
 
 
-def write_lods(w, disc, level, mesh_of_class, ties, out):
+def packed3(v):
+    """Vectors from -1 to 1 in 32 bits each: x and y in 11, z in 10."""
+    d = np.rint(np.clip(v, -1, 1) * np.array([1023, 1023, 511])).astype(np.int64)
+    return ((d[:, 0] & 2047) | (d[:, 1] & 2047) << 11 | (d[:, 2] & 1023) << 22).astype("<u4")
+
+
+def write_lods(w, disc, level, mesh_of_class, ties, ground, out):
     """level_NN.lod (the top of this file) for the level `w` has."""
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "extractor"))
     import level as levels
@@ -522,7 +530,7 @@ def write_lods(w, disc, level, mesh_of_class, ties, out):
     world = levels.load_title(disc, disc.survey()) if level == 99 else levels.load_flight(disc, disc.survey()) \
         if level == 98 else levels.load_level(disc, disc.survey()["levels"][level])
     classes, meshes, submeshes, class_at = [], [], [], {}
-    vertices, deltas, blends, slots, indices = [], [], [], [], []
+    vertices, deltas, blends, slots, indices, normals = [], [], [], [], [], []
     nv = ni = 0
     for entry in world.table(0x20, 32):
         start, number = struct.unpack_from("<II", entry)
@@ -569,8 +577,7 @@ def write_lods(w, disc, level, mesh_of_class, ties, out):
                 verts["c"] = 0x80808080
                 verts["t"] = [k[1] for k in chosen]
                 d = np.array([k[3][0] for k in chosen], np.float64) / (far or 1.0)
-                d = np.rint(d * np.array([1023, 1023, 511])).astype(np.int64)
-                deltas.append(((d[:, 0] & 2047) | (d[:, 1] & 2047) << 11 | (d[:, 2] & 1023) << 22).astype("<u4"))
+                deltas.append(packed3(d))
                 blends.append(np.array([k[3][1] for k in chosen], np.uint8))
                 slots.append(np.array([k[2] for k in chosen], np.uint8))
                 submeshes.append((nv, len(chosen), ni, tris.size, texture, alpha))
@@ -586,6 +593,8 @@ def write_lods(w, disc, level, mesh_of_class, ties, out):
             meshes.append((sub_first, len(submeshes) - sub_first, *centre.tolist(),
                            float(np.sqrt(((allp - centre) ** 2).sum(1).max()))))
         class_at[number] = len(classes)
+        at = struct.unpack_from("<I", data, 0x0C)[0]
+        normals.append(packed3(np.frombuffer(data, "<i2", 256, at).reshape(64, 4)[:, :3] / 32767.0))
         classes.append((mesh_of_class[number], *of, *struct.unpack_from("<3f", data, 0x10), *move[:2],
                         *struct.unpack_from("<3f", data, 0x30)))
     ties = [(k, class_at[number], palette) for k, number, palette in ties if number in class_at]
@@ -602,9 +611,10 @@ def write_lods(w, disc, level, mesh_of_class, ties, out):
         (nv, joined(vertices)), (nv, joined(deltas)), (nv, joined(blends)), (nv, joined(slots)), (ni, joined(indices)),
         (len(ties), b"".join(struct.pack("<II", k, c) for k, c, _ in ties)),
         (len(ties), palettes.astype("<u4").tobytes()),
+        (len(classes), joined(normals)), (len(ground), ground.tobytes()),
     ]
     at = align(20 + 8 * len(sections))
-    head, body = struct.pack("<4s4I", b"OXLD", 1, level, len(w.instances), len(w.textures)), b""
+    head, body = struct.pack("<4s4I", b"OXLD", 2, level, len(w.instances), len(w.textures)), b""
     for count, blob in sections:
         head += struct.pack("<II", count, at + len(body))
         body += blob + b"\0" * (align(len(blob)) - len(blob))
@@ -652,11 +662,17 @@ def convert(level_dir, out_dir, disc=None, lods_only=False):
         return int(pvs.get("ties", {}).get(str(int(inst["occlusion_index"])), ALWAYS))
 
     # The terrain: one mesh per fragment, where it is.
+    ground = []
     terrain = Glb(level_dir / manifest["terrain"])
     for node in terrain.json.get("nodes", []):  # the flight has no terrain
         if "mesh" not in node:
             continue
+        before = w.vertex_count
         mesh, _ = w.add_mesh(terrain, terrain.json["meshes"][node["mesh"]])
+        for prim in terrain.json["meshes"][node["mesh"]]["primitives"]:
+            ground.append(packed3(terrain.accessor(prim["attributes"]["NORMAL"]).astype(np.float64)))
+        if sum(len(g) for g in ground) != w.vertex_count or before > w.vertex_count:
+            raise SystemExit("the ground's normals do not go with its vertices")
         matrix = node.get("matrix", [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, *node.get("translation", [0, 0, 0]), 1])
         w.instance(mesh, "terrain", matrix, occlusion=terrain_word(node.get("name", "")))
 
@@ -700,7 +716,7 @@ def convert(level_dir, out_dir, disc=None, lods_only=False):
     background = 0xFF000000 | (r << 16) | (g << 8) | b
 
     if disc is not None and placed:
-        write_lods(w, disc, level, tie_meshes, placed, out_dir / f"level_{level:02d}.lod")
+        write_lods(w, disc, level, tie_meshes, placed, np.concatenate(ground) if ground else np.zeros(0, "<u4"), out_dir / f"level_{level:02d}.lod")
     if lods_only:
         return
     out = out_dir / f"level_{level:02d}.xlv"

@@ -416,7 +416,24 @@ bool particle_quad(const Particle& p, const Seen& at, openrac_gs_quad& o) {
             o.corner[2][i] = a[i] - p1;
             o.corner[3][i] = a[i] - p0;
         }
+        // A big one leans: its depth, not its place, comes nearer by half its size, and its lower corners'
+        // to where the level ground under its middle is, so that the wall behind it and the ground no
+        // longer cut it in a straight line. (The PS2 has all of it at its middle's depth, and the cut.)
+        const float above = w.eye[2] - a[2];
+        for (int i = 0; i < 4; ++i) {
+            float part = 1.0f;
+            if (kind == 0 && h > 0.25f && z > 1.0f) {
+                const float below = a[2] - o.corner[i][2];
+                part = (z - h * 0.5f) / z;
+                if (below > 0.0f && above > 0.0f) {
+                    part = std::min(part, above / (above + below));
+                }
+                part = std::max(part, 0.4f);
+            }
+            o.lean[i] = 1.0f / part - 1.0f;
+        }
     } else {
+        o.lean[0] = o.lean[1] = o.lean[2] = o.lean[3] = 0.0f;
         // Across the view from one end to the other: a ribbon's own widths, a line's one pixel.
         const float b[3] = {f32_at(p, 0x20), f32_at(p, 0x24), f32_at(p, 0x28)};
         const float e[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
@@ -621,6 +638,7 @@ void take_quads(State& s, const std::uint8_t* ram, std::uint32_t ram_size, bool 
                 o.colour[k] = (c & 0xFF00FF00u) | ((c & 0xFFu) << 16) | ((c >> 16) & 0xFFu);
                 o.st[k][0] = q.st[k][0];
                 o.st[k][1] = q.st[k][1];
+                o.lean[k] = 0.0f;
             }
             if (!finite) {
                 continue;
@@ -969,6 +987,10 @@ extern "C" void openrac_gsview_world_drawn(long frame_number) {
 // A frame of a level that drew its world: the world goes after the frame's clear, the untextured
 // opaque fills its 2D path starts with on the screen (the port's world marker places it
 // exactly when the frame carries one).
+// For a debugger: frames of the world given the last frames' lines, and those left at the display's.
+extern "C" {
+volatile unsigned openrac_height_seen[2];
+}
 static void place_world(Frame& f) {
     if (f.world_at >= 0) {
         return;
@@ -1272,6 +1294,12 @@ extern "C" void openrac_gsview_frame(
 #endif
     if (frame_number - s.world_frame <= 3) {
         place_world(s.frame);
+    }
+    if (s.frame.world_at >= 0 && s.frame.usual_height >= 200 && s.frame.usual_height < s.frame.height) {
+        s.frame.height = s.frame.usual_height;
+        openrac_height_seen[0] = openrac_height_seen[0] + 1;
+    } else if (s.frame.world_at >= 0 && s.frame.height == 448) {
+        openrac_height_seen[1] = openrac_height_seen[1] + 1;
     }
     if (s.frames % 600 == 0) {
         const FrameStats& st = s.frame.stats;

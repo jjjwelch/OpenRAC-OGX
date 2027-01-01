@@ -2705,13 +2705,15 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     // The picture is drawn in fewer lines than the display shows (stretched by the copy left
     // out): the frame's height is those lines, so the backend stretches them over the screen as
     // the copy did (the menus' and the HUD's bottom 32 lines were cut off, the pause shadow short).
-    // A frame of the 3D world shown without that copy, right after one with it, has as many lines (the last
-    // step of the fade when the ship takes off: 32 lines at the bottom stayed bright).
+    // A frame without that copy, soon after one with it, says how many lines that had: the world's are the
+    // same (the last step of the fade when the ship takes off: 32 lines at the bottom stayed bright). Whether
+    // it has the world is the caller's to know: some have no marker for it.
+    out.usual_height = 0;
     if (m->drawn_height != 0) {
         m->last_height = m->drawn_height;
         m->last_height_frame = m->frame_no;
-    } else if (out.world_at >= 0 && m->frame_no - m->last_height_frame <= 4) {
-        m->drawn_height = m->last_height;
+    } else if (m->frame_no - m->last_height_frame <= 12) {
+        out.usual_height = m->last_height;
     }
     if (m->drawn_height >= 200 && m->drawn_height < out.height) {
         out.height = m->drawn_height;
