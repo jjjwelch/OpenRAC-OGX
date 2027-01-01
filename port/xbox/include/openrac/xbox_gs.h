@@ -212,8 +212,6 @@ void openrac_xbox_world_release(void);
 void openrac_xbox_gs_release_world(void);
 /* Before the Direct3D device is made: the wait for the chip of d3d_wait.c in place of its own. */
 void openrac_xbox_d3d_wait_install(void);
-/* Switches the world between its recorded cells and drawing each instance directly. */
-void openrac_xbox_world_toggle(void);
 
 /* The game thread: a texture's texels (RGBA8, R in the low byte, alpha doubled), copied. */
 void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *rgba);

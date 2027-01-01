@@ -222,11 +222,29 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     pp.BackBufferCount = 2; /* one waits for its blank while the next is drawn: pace.c */
     pp.SwapEffect = D3DSWAPEFFECT_DISCARD;
     pp.FullScreen_PresentationInterval = D3DPRESENT_INTERVAL_ONE;
+    /* 480p where the console has it on and its cable carries it (component, or HDMI inside it); boot146 and
+     * before asked for nothing, which is 480i. */
+    const int progressive = XGetAVPack() == XC_AV_PACK_HDTV && (XGetVideoFlags() & XC_VIDEO_FLAGS_HDTV_480p) != 0;
+    if (progressive)
+        pp.Flags = D3DPRESENTFLAG_PROGRESSIVE;
     openrac_xbox_d3d_wait_install();
     Direct3D_SetPushBufferSize(256 * 1024, (256 * 1024) / 16);
     if (FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
-                                     D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)))
-        return 1;
+                                     D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev))) {
+        pp.Flags = 0;
+        if (!progressive
+            || FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
+                                            D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)))
+            return 1;
+    }
+    {
+        char line[120];
+        _snprintf(line, sizeof line, "display: 640x480 %s (cable %lu, video flags 0x%lx)",
+                  pp.Flags & D3DPRESENTFLAG_PROGRESSIVE ? "progressive (480p)" : "interlaced (480i)",
+                  (unsigned long)XGetAVPack(), (unsigned long)XGetVideoFlags());
+        line[sizeof line - 1] = 0;
+        openrac_xbox_log_info(line);
+    }
     if (FAILED(XFONT_OpenDefaultFont(&font)))
         font = NULL;
 

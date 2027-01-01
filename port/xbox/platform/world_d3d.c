@@ -128,6 +128,8 @@ static struct {
     void *skin_blocks[64];           /* the same where the chip reads them (skin_streams), unused joints'
                                      * weights 0, each submesh's whole in one of these blocks */
     uint32_t skin_block_count;
+    uint16_t *sub_single;           /* per submesh: how many of its indices are of the triangles whose vertices
+                                     * have one joint each (they come first) */
     D3DVertexBuffer *skin_streams;  /* per submesh of a skinned class: its vertices' joints and weights */
     uint8_t *class_joints;          /* per class: 1 when every submesh's joints fit the constants */
     uint32_t *sub_joint_first;      /* per submesh of a skinned class: its joints' place in sub_joints */
@@ -181,28 +183,21 @@ static struct {
     uint32_t inst_at, inst_room;
 } g_w = {-1};
 
-/* Off: the direct path (an instance a draw), as before the command buffers; Black and White
- * together switch (openrac_xbox_world_toggle). */
+/* Off: the direct path (an instance a draw), as before the command buffers. */
 static int g_use_cells = 1;
 /* The debug view (openrac_xbox_world_debug, from a debugger): 0 normal; 1 each kind
  * tinted (terrain red, ties green, shrubs blue, clipped pieces magenta, mobys yellow); 2 no
  * terrain; 3 no clipped pieces. 1-3 draw directly (the recorded buffers cannot be tinted). */
 static volatile int g_debug; /* volatile: views 5-7 are set from a debugger */
 
-/* Who cuts what reaches behind the camera or far aside. 1: the chip. It works out its pixels in
- * homogeneous coordinates, a corner behind the eye included, and with D3DDCC_CULLPRIMITIVE leaves
- * out those behind the eye or nearer than the near plane (its CULL_IGNORE_W is there to turn that
- * off). 0: the processor, as from boot36 to boot137 (the shader drops such triangles, clip_* draws
- * what shows of them): half of Kerwan's drawing time. That was made against streaks seen before
- * this depth mode was set and before the vertices kept by index were known of (both the same
- * night). Black and White together switch, to compare on the console: the emulator shows no
- * difference either way. g_chip_clips is what is asked for, g_chip_now what this frame does. */
-static volatile int g_chip_clips = 1;
-static int g_chip_now = 1;
-#define GUARD 3.0f        /* the shader's (c9.x): screens' halves aside, 1 being the screen's edge */
-#define NEAR_NONE (-1.0e30f) /* c8.y and c9.y with which the shader drops nothing */
-#define GUARD_NONE (-1.0e10f)
-static float guard_side(void) { return g_chip_now ? GUARD_NONE : 1.0f / GUARD; }
+/* What reaches behind the camera or far aside is cut by the chip. It works out its pixels in homogeneous
+ * coordinates, a corner behind the eye included, and with D3DDCC_CULLPRIMITIVE leaves out those behind the
+ * eye or nearer than the near plane (its CULL_IGNORE_W is there to turn that off). From boot36 to boot137
+ * the processor did (the shader dropped such triangles, clip_* drew what shows of them), half of Kerwan's
+ * drawing time, and a button pair chose until boot146; what is left of that asks g_chip_now. */
+enum { g_chip_now = 1 };
+#define GUARD 3.0f        /* leaves_guard's: screens' halves aside, 1 being the screen's edge */
+#define NEAR_NONE (-1.0e30f)
 
 /* Set from a debugger only: an instance not drawn (-1 none), and 1 to draw every shrub triangle
  * through the CPU clipping (none through the shader). */
@@ -210,42 +205,25 @@ static volatile int g_debug_hide = -1, g_debug_shrub_cpu;
 static DWORD g_tint; /* 0: none; else the colour the next draws are tinted with */
 
 /* The vertex shader of the recorded path: the instance's matrix in c0-c2 (rows), the camera's
- * view and projection in c4-c7 (rows for column vectors), c8 = (1, the near plane, 0, -1). Two
- * handles: colours from the vertices (stream 0), or an instance's own (stream 1).
- *
- * A corner nearer than the near plane (or behind the eye) gets a depth whose quotient by w is
- * negative, so D3DDCC_CULLPRIMITIVE drops its triangle: the chip does not clip at the near plane,
- * and the reciprocal of w that Direct3D's appended viewport code takes is clamped, so such a
- * corner landed near the middle of the screen (the band from a building to Ratchet's feet). */
+ * view and projection in c4-c7 (rows for column vectors), the fog's line in c10. Two handles: colours
+ * from the vertices (stream 0), or an instance's own (stream 1). */
 static DWORD g_shader_own, g_shader_inst, g_shader_posed;
 static int g_shader_tried;
-/* The shader for the level's meshes: c0-c2 the instance's rows, c4-c7 the camera's, c8 (1, near,
- * 0, -1), c9 (guard, 1 / guard, z scale, w scale: 1, 0 for depth as is; 0, 0.5 for the sky, at mid depth
- * whatever its distance). A corner nearer than the near plane, or further aside than `guard`
- * screens' halves, gets depth -1, so the chip drops its triangle (D3DDCC_CULLPRIMITIVE): the chip
- * neither clips at the near plane nor rasterises corners far off screen (streaks across the
- * picture); what such triangles show is clipped on the CPU and drawn apart. */
+/* The shader for the level's meshes. Its length is the chip's time: the scenery and the mobys are 100,000s of
+ * vertices a picture, few pixels each (boot146's timings: 8 to 20 ms of a picture's 15 to 28). Until then
+ * it also dropped the triangles with a corner behind the camera or far aside, which the processor clipped;
+ * the chip has cut those itself since boot138 (g_chip_now), and it was a third of the program. The sky's
+ * depth, the same wherever its shells are, is in the camera's third row now (depth_row). */
 static const char kShader[] =
     "xvs.1.1\n"
     "dp4 r0.x, v0, c0\n"
     "dp4 r0.y, v0, c1\n"
     "dp4 r0.z, v0, c2\n"
-    "mov r0.w, c8.x\n"
-    "dp4 r1.x, r0, c4\n"
-    "dp4 r1.y, r0, c5\n"
-    "dp4 r1.z, r0, c6\n"
-    "dp4 r1.w, r0, c7\n"
-    "mul r3.x, r1.z, c9.z\n"
-    "mad r3.x, r1.w, c9.w, r3.x\n"
-    "max r5.xy, r1.xy, -r1.xy\n"
-    "mul r5.xy, r5.xy, c9.y\n"
-    "max r5.x, r5.x, r5.y\n"
-    "max r5.x, r5.x, c8.y\n"
-    "slt r2.x, r1.w, r5.x\n"
-    "mad r2.y, r1.w, c8.w, -r3.x\n"
-    "mad oPos.z, r2.x, r2.y, r3.x\n"
-    "mov oPos.xyw, r1\n"
-    "mad r4.x, r1.w, c10.x, c10.y\n"
+    "dph oPos.x, r0, c4\n"
+    "dph oPos.y, r0, c5\n"
+    "dph oPos.z, r0, c6\n"
+    "dph oPos.w, r0, c7\n"
+    "mad r4.x, r12.w, c10.x, c10.y\n"
     "max r4.x, r4.x, c10.z\n"
     "min oFog.x, r4.x, c10.w\n"
     "mov oD0, v3\n"
@@ -269,11 +247,18 @@ static const char kLitColour[] =
  * then their weights, a byte each, as D3DCOLORs, so .z .y .x .w in that order; the game's meshes
  * have three at most), then as kShader, and its normal by the same joints, then lit.
  * The palette from c-36, three rows a joint, places 0-39 to c83, places 40-56 from c-96 (c-38 and
- * c-37 are Direct3D's own, the viewport's; the device in its 192-constant mode); c84 (765, -35.75,
- * 83, -180: a joint place's first row, past place 39 moved down to c-96, a0 taking the floor);
- * c90-c93 the camera's rows times the moby's, c94 as c8, c95
- * as c9 (the shared camera constants copied up, out of the palette's way). */
+ * c-37 are Direct3D's own, the viewport's; the device in its 192-constant mode). A vertex's joint number is
+ * its first row's, 96 more (joint_row), so that c84 (255, -95.75) gives a0 (which takes the floor);
+ * c90-c93 the camera's rows times the moby's.
+ *
+ * Two programs, one for vertices of one joint, which are five in six: a third of the work. A submesh's
+ * triangles of such vertices only come first in its indices (sub_single). Both stay in the chip while
+ * mobys are drawn (skin_vs), and two more like them for a moby that glows. */
 #define SKIN_JOINTS 57
+/* The number a vertex has for the joint at `place` of its submesh's list. */
+static uint8_t joint_row(uint32_t place) {
+    return (uint8_t)(place < 40 ? 60 + place * 3 : place < SKIN_JOINTS ? (place - 40) * 3 : 60);
+}
 /* A moby's light (LIGHTING.md, 4): the normal, in the model's space, in r9; the three lights'
  * directions to them c-45 to c-43, their colours c-42 to c-40, how much of each a back face takes
  * c-39 (its w 0.5), the ambient c86 (w the alpha), the glow colour c87 (w 1 when the moby glows).
@@ -290,17 +275,26 @@ static const char kLitColour[] =
     "max r6.xyz, r6, r7\n" \
     "mul r7.xyz, r6.x, c-42\n" \
     "mad r7.xyz, r6.y, c-41, r7\n" \
-    "mad r7.xyz, r6.z, c-40, r7\n" \
+    "mad r7.xyz, r6.z, c-40, r7\n"
+/* ...and of a moby that glows, the parts whose vertices have no alpha the glow's colour. */
+#define VSH_LIT "add oD0.xyz, r7, c86\n" "mov oD0.w, c86.w\n"
+#define VSH_LIT_GLOW \
     "add r7.xyz, r7, c86\n" \
     "mad r10.x, v3.w, -c87.w, c87.w\n" \
     "add r11.xyz, c87, -r7\n" \
     "mad oD0.xyz, r10.x, r11, r7\n" \
     "mov oD0.w, c86.w\n"
 /* A posed vertex: its place out, its normal in the model's space in r9. */
+#define VSH_POSED_OUT \
+    "dph oPos.x, r8, c90\n" \
+    "dph oPos.y, r8, c91\n" \
+    "dph oPos.z, r8, c92\n" \
+    "dph oPos.w, r8, c93\n" \
+    "mad r4.x, r12.w, c85.x, c85.y\n" \
+    "max r4.x, r4.x, c85.z\n" \
+    "min oFog.x, r4.x, c85.w\n"
 #define VSH_POSED \
     "mad r6, v1.zyxw, c84.x, c84.y\n" \
-    "sge r9, r6, c84.z\n" \
-    "mad r6, r9, c84.w, r6\n" \
     "add r4.xyz, v3, -c-39.w\n" \
     "mov a0.x, r6.x\n" \
     "dp4 r7.x, v0, c[a0.x+0]\n" \
@@ -329,29 +323,25 @@ static const char kLitColour[] =
     "dp3 r10.z, r4, c[a0.x+2]\n" \
     "mad r8.xyz, r7.xyz, v2.x, r8.xyz\n" \
     "mad r9.xyz, r10.xyz, v2.x, r9.xyz\n" \
-    "mov r8.w, c94.x\n" \
-    "dp4 r1.x, r8, c90\n" \
-    "dp4 r1.y, r8, c91\n" \
-    "dp4 r1.z, r8, c92\n" \
-    "dp4 r1.w, r8, c93\n" \
-    "mul r3.x, r1.z, c95.z\n" \
-    "mad r3.x, r1.w, c95.w, r3.x\n" \
-    "max r5.xy, r1.xy, -r1.xy\n" \
-    "mul r5.xy, r5.xy, c95.y\n" \
-    "max r5.x, r5.x, r5.y\n" \
-    "max r5.x, r5.x, c94.y\n" \
-    "slt r2.x, r1.w, r5.x\n" \
-    "mad r2.y, r1.w, c94.w, -r3.x\n" \
-    "mad oPos.z, r2.x, r2.y, r3.x\n" \
-    "mov oPos.xyw, r1\n" \
-    "mad r4.x, r1.w, c85.x, c85.y\n" \
-    "max r4.x, r4.x, c85.z\n" \
-    "min oFog.x, r4.x, c85.w\n"
-static const char kShaderSkin[] =
-    "xvs.1.1\n"
-    VSH_POSED
-    VSH_LIGHT
-    "mov oT0, v9\n";
+    VSH_POSED_OUT
+/* The same of a vertex of one joint, its weight whole. */
+#define VSH_POSED_ONE \
+    "mad r6.x, v1.z, c84.x, c84.y\n" \
+    "add r4.xyz, v3, -c-39.w\n" \
+    "mov a0.x, r6.x\n" \
+    "dp4 r8.x, v0, c[a0.x+0]\n" \
+    "dp4 r8.y, v0, c[a0.x+1]\n" \
+    "dp4 r8.z, v0, c[a0.x+2]\n" \
+    "dp3 r9.x, r4, c[a0.x+0]\n" \
+    "dp3 r9.y, r4, c[a0.x+1]\n" \
+    "dp3 r9.z, r4, c[a0.x+2]\n" \
+    VSH_POSED_OUT
+/* By [glows][one joint]. */
+static const char *const kShaderSkin[2][2] = {
+    {"xvs.1.1\n" VSH_POSED VSH_LIGHT VSH_LIT "mov oT0, v9\n",
+     "xvs.1.1\n" VSH_POSED_ONE VSH_LIGHT VSH_LIT "mov oT0, v9\n"},
+    {"xvs.1.1\n" VSH_POSED VSH_LIGHT VSH_LIT_GLOW "mov oT0, v9\n",
+     "xvs.1.1\n" VSH_POSED_ONE VSH_LIGHT VSH_LIT_GLOW "mov oT0, v9\n"}};
 /* A moby's shine (draw_shine): posed as above, the normal as the camera sees it for the coordinates
  * (c-45 and c-44, half the camera's right and up in the model's space, and the half), one colour, c86. */
 static const char kShaderShine[] =
@@ -377,31 +367,32 @@ static const char kShaderMoby[] =
     "dp4 r0.x, v0, c0\n"
     "dp4 r0.y, v0, c1\n"
     "dp4 r0.z, v0, c2\n"
-    "mov r0.w, c8.x\n"
-    "dp4 r1.x, r0, c4\n"
-    "dp4 r1.y, r0, c5\n"
-    "dp4 r1.z, r0, c6\n"
-    "dp4 r1.w, r0, c7\n"
-    "mul r3.x, r1.z, c9.z\n"
-    "mad r3.x, r1.w, c9.w, r3.x\n"
-    "max r5.xy, r1.xy, -r1.xy\n"
-    "mul r5.xy, r5.xy, c9.y\n"
-    "max r5.x, r5.x, r5.y\n"
-    "max r5.x, r5.x, c8.y\n"
-    "slt r2.x, r1.w, r5.x\n"
-    "mad r2.y, r1.w, c8.w, -r3.x\n"
-    "mad oPos.z, r2.x, r2.y, r3.x\n"
-    "mov oPos.xyw, r1\n"
-    "mad r4.x, r1.w, c10.x, c10.y\n"
+    "dph oPos.x, r0, c4\n"
+    "dph oPos.y, r0, c5\n"
+    "dph oPos.z, r0, c6\n"
+    "dph oPos.w, r0, c7\n"
+    "mad r4.x, r12.w, c10.x, c10.y\n"
     "max r4.x, r4.x, c10.z\n"
     "min oFog.x, r4.x, c10.w\n"
     "add r9.xyz, v3, -c-39.w\n"
     VSH_LIGHT
+    VSH_LIT_GLOW
     "mov oT0, v9\n";
 static DWORD g_shader_moby;
 /* The camera's rows (c4-c7) as last set: the posing shader's c90-c93 are these times the moby's. */
 static float g_cam_rows[16];
-static DWORD g_shader_skin;
+static const float g_skin_k[4] = {255.0f, -95.75f, 0.0f, 0.0f}; /* c84: joint_row's numbers to a0 */
+/* The camera's third row, the depth's (c6): the sky's shells all half way, however far they are. */
+static void depth_row(int sky) {
+    float row[4];
+    int i;
+    for (i = 0; i < 4; ++i)
+        row[i] = sky ? 0.5f * g_cam_rows[12 + i] : g_cam_rows[8 + i];
+    D3DDevice_SetVertexShaderConstant(6, row, 1);
+}
+static DWORD g_shader_skin; /* g_skin_vs[0][0]: there is one */
+static DWORD g_skin_vs[2][2];
+static uint32_t g_skin_length[2][2]; /* in steps, of the chip's 136 */
 static const DWORD kDeclSkin[] = {
     D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3),
     D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR), D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
@@ -492,6 +483,7 @@ static void unload(void) {
     free(g_w.skins);
     for (i = 0; i < g_w.skin_block_count; ++i)
         XPhysicalFree(g_w.skin_blocks[i]);
+    free(g_w.sub_single);
     free(g_w.skin_streams);
     free(g_w.class_joints);
     free(g_w.sub_joint_first);
@@ -1544,6 +1536,32 @@ static void cpos_make(void) {
     }
 }
 
+/* A submesh's triangles whose three vertices have one joint each first in its indices, the others after, both
+ * in the order they had (the chip keeps vertices by it), and how many indices those are. `skin`: its vertices'
+ * joints and weights, 8 bytes each. */
+static void singles_first(uint32_t si, const uint8_t *skin) {
+    const XlvSubmesh *sub = &g_w.submeshes[si];
+    uint16_t *ix = g_w.indices + sub->first_index, *rest;
+    uint32_t i, front = 0, back = 0;
+    if (!g_w.sub_single || sub->indices > 0xFFFF)
+        return;
+    rest = (uint16_t *)malloc((size_t)sub->indices * 2 + 2);
+    if (!rest)
+        return;
+    for (i = 0; i + 2 < sub->indices; i += 3) {
+        const uint16_t t[3] = {ix[i], ix[i + 1], ix[i + 2]};
+        const int lone = skin[t[0] * 8 + 4] == 255 && skin[t[1] * 8 + 4] == 255 && skin[t[2] * 8 + 4] == 255;
+        uint16_t *to = lone ? ix + front : rest + back;
+        to[0] = t[0];
+        to[1] = t[1];
+        to[2] = t[2];
+        *(lone ? &front : &back) += 3;
+    }
+    memcpy(ix + front, rest, (size_t)back * 2);
+    free(rest);
+    g_w.sub_single[si] = (uint16_t)front;
+}
+
 static int load(int number) {
     char path[64];
     HANDLE f;
@@ -1848,6 +1866,7 @@ static int load(int number) {
     if (g_w.skins && g_w.h.skins.count) {
         g_w.skin_streams = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof(D3DVertexBuffer));
         g_w.class_joints = (uint8_t *)calloc(g_w.h.moby_classes.count + 1, 1);
+        g_w.sub_single = (uint16_t *)calloc(g_w.h.submeshes.count + 1, 2);
         if (!g_w.skin_streams || !g_w.class_joints) {
             free(g_w.skin_streams);
             free(g_w.class_joints);
@@ -1892,7 +1911,7 @@ static int load(int number) {
                     uint8_t place[256];
                     uint32_t n = 0;
                     if (sub->glass) {
-                        const uint32_t whole = si - sub->glass;
+                        const uint32_t whole = si - sub->glass; /* (blended: its triangles keep their order) */
                         g_w.sub_joint_first[si] = g_w.sub_joint_first[whole];
                         g_w.sub_joint_count[si] = g_w.sub_joint_count[whole];
                         g_w.skin_streams[si] = g_w.skin_streams[whole];
@@ -1916,6 +1935,8 @@ static int load(int number) {
                         }
                     }
                     g_w.sub_joint_count[si] = (uint8_t)n;
+                    if (fits && sub->alpha != 2)
+                        singles_first(si, g_w.skins + (size_t)(k->first_skin + sub->first_vertex - first) * 8);
                     /* Where the chip reads them: blocks as the vertices' are (in one piece, 1.1 MB for
                      * Novalis, there was no memory for them and nobody moved: boot108, boot109). */
                     if (block_used + sub->vertices * 8 > block_room) {
@@ -1934,7 +1955,15 @@ static int load(int number) {
                     }
                     {
                         uint8_t *to = (uint8_t *)g_w.skin_blocks[g_w.skin_block_count - 1] + block_used;
-                        memcpy(to, g_w.skins + (size_t)(k->first_skin + sub->first_vertex - first) * 8, sub->vertices * 8);
+                        const uint8_t *from = g_w.skins + (size_t)(k->first_skin + sub->first_vertex - first) * 8;
+                        for (e2 = 0; e2 < sub->vertices; ++e2) {
+                            uint8_t v8[8];
+                            int j;
+                            memcpy(v8, from + (size_t)e2 * 8, 8);
+                            for (j = 0; j < 4; ++j)
+                                v8[j] = joint_row(v8[j]);
+                            memcpy(to + (size_t)e2 * 8, v8, 8);
+                        }
                         block_used += sub->vertices * 8;
                         XGSetVertexBufferHeader(sub->vertices * 8, 0, 0, 0, &g_w.skin_streams[si], 0);
                         D3DResource_Register((D3DResource *)&g_w.skin_streams[si], to);
@@ -2481,10 +2510,32 @@ static void posed_clip(uint32_t k, const float (*joints)[12], uint32_t nj, const
  * Direct3D's own copy with it: twice for each posed moby until boot140. */
 static DWORD g_moby_vs;
 static int g_moby_loop;
+static int g_skin_loaded; /* the two posing programs in the chip: 0 none, else 1 + whether those that glow */
 static void moby_vs(DWORD shader) {
     if (g_moby_vs != shader) {
         D3DDevice_SetVertexShader(shader);
         g_moby_vs = shader;
+        g_skin_loaded = 0;
+    }
+}
+/* The chip's program not known any more. */
+static void moby_vs_lost(void) {
+    g_moby_vs = 0;
+    g_skin_loaded = 0;
+}
+/* The posing program for vertices of `one` joint or of any: both sent once, then only pointed at. */
+static void skin_vs(int lone) {
+    const int glows = g_lit.glow[3] != 0.0f;
+    const DWORD *pair = g_skin_vs[glows];
+    if (g_skin_loaded != 1 + glows) {
+        D3DDevice_LoadVertexShader(pair[0], 0);
+        D3DDevice_LoadVertexShader(pair[1], g_skin_length[glows][0]);
+        g_skin_loaded = 1 + glows;
+        g_moby_vs = 0;
+    }
+    if (g_moby_vs != pair[lone]) {
+        D3DDevice_SelectVertexShader(pair[lone], lone ? g_skin_length[glows][0] : 0);
+        g_moby_vs = pair[lone];
     }
 }
 
@@ -2511,10 +2562,8 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
         g_posed_vertices += count;
         t1 = cycles_now();
         g_pose_cycles += t1 - t0;
-        if (g_moby_loop)
-            moby_vs(g_shader_skin);
-        else
-            D3DDevice_SetVertexShader(g_shader_skin);
+        if (!g_moby_loop)
+            moby_vs_lost();
         for (s = 0; s < mesh->submeshes; ++s) {
             const uint32_t si = mesh->first_submesh + s;
             const XlvSubmesh *sub = &g_w.submeshes[si];
@@ -2546,16 +2595,33 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
             D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
             D3DDevice_SetStreamSource(1, &g_w.skin_streams[si], 8);
             submesh_state(sub, 0);
-            D3DDevice_FlushVertexCache();
-            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n, indices);
-            ++g_draws;
+            {
+                /* Of one joint first; a few such alone are not worth a draw of their own. */
+                uint32_t single = !guarded && g_w.sub_single ? g_w.sub_single[si] : 0;
+                if (single < 24 && single < n)
+                    single = 0;
+                if (single) {
+                    skin_vs(1);
+                    D3DDevice_FlushVertexCache();
+                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, single, indices);
+                    ++g_draws;
+                }
+                if (n > single) {
+                    skin_vs(0);
+                    D3DDevice_FlushVertexCache();
+                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n - single, indices + single);
+                    ++g_draws;
+                }
+            }
         }
         if (guarded) {
             posed_clip(k, joints, nj, mm);
-            g_moby_vs = 0;
+            moby_vs_lost();
         }
-        if (!g_moby_loop)
+        if (!g_moby_loop) {
             D3DDevice_SetVertexShader(g_shader_moby);
+            moby_vs_lost();
+        }
         ++g_skinned_on_chip;
         g_posedraw_cycles += cycles_now() - t1;
         return 1;
@@ -2572,7 +2638,7 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
     g_ring_at += bytes;
     t1 = cycles_now();
     g_pose_cycles += t1 - t0;
-    g_moby_vs = 0;
+    moby_vs_lost();
     D3DDevice_SetVertexShader(g_shader_posed);
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
@@ -2721,9 +2787,13 @@ static void shine_load(int number) {
                  && read_at(f, entry[1] + h[6], g_shine.tables, class_bytes)
                  && read_at(f, entry[1] + h[7], g_shine.tables + class_bytes, part_bytes)
                  && read_at(f, entry[1] + h[9], g_shine.tables + class_bytes + part_bytes, index_bytes);
-            for (i = 0; ok && i < h[2] * 24; i += 32768) {
-                const uint32_t n = h[2] * 24 - i < 32768 ? h[2] * 24 - i : 32768;
+            for (i = 0; ok && i < h[2] * 24; i += 32760) {
+                const uint32_t n = h[2] * 24 - i < 32760 ? h[2] * 24 - i : 32760;
+                uint32_t v;
                 ok = read_at(f, entry[1] + h[8] + i, piece, n);
+                for (v = 0; v + 24 <= n; v += 24) /* the joints as the posing programs have them */
+                    for (k = 16; k < 20; ++k)
+                        piece[v + k] = joint_row(piece[v + k]);
                 memcpy(g_shine.vertices + i, piece, n);
             }
             for (k = 0; ok && k < 2; ++k) {
@@ -2783,12 +2853,9 @@ static float shine_of(uint32_t k, const float *mm) {
 
 /* What every shine is drawn with: blended over the moby, its depth tested and left as it is. */
 static void shine_begin(void) {
-    /* The depth a little nearer (MobyProc's pull), so that the moby's own surface does not hide it. */
-    const float pulled[4] = {GUARD, guard_side(), 1.0f, -1.0e-4f};
     g_fade = 0x80;
     fade_state();
     D3DDevice_SetVertexShader(g_shader_shine);
-    D3DDevice_SetVertexShaderConstant(95, pulled, 1);
     D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG1, D3DTA_TEXTURE);
     D3DDevice_SetTextureStageState(0, D3DTSS_COLORARG2, D3DTA_DIFFUSE);
     D3DDevice_SetTextureStageState(0, D3DTSS_ALPHAARG1, D3DTA_TEXTURE);
@@ -2801,8 +2868,6 @@ static void shine_begin(void) {
 }
 
 static void shine_end(void) {
-    const float plain[4] = {GUARD, guard_side(), 1.0f, 0.0f};
-    D3DDevice_SetVertexShaderConstant(95, plain, 1);
     D3DDevice_SetTexture(0, NULL);
     D3DDevice_SetVertexShader(g_shader_moby);
     forget_state();
@@ -2822,6 +2887,9 @@ static void draw_shine(uint32_t k, const float (*joints)[12], uint32_t nj, const
         for (q = 0; q < 4; ++q)
             mrow[r * 4 + q] = g_cam_rows[r * 4] * mm[q * 4] + g_cam_rows[r * 4 + 1] * mm[q * 4 + 1]
                               + g_cam_rows[r * 4 + 2] * mm[q * 4 + 2] + (q == 3 ? g_cam_rows[r * 4 + 3] : 0.0f);
+    /* The depth a little nearer (MobyProc's pull), so that the moby's own surface does not hide it. */
+    for (q = 0; q < 4; ++q)
+        mrow[8 + q] -= 1.0e-4f * mrow[12 + q];
     D3DDevice_SetVertexShaderConstant(90, mrow, 4);
     for (q = 0; q < 3; ++q) {
         /* The matrix's columns, their length out: a moby's scale is one number for all three. */
@@ -2926,23 +2994,35 @@ static int make_shaders(void) {
         /* c-96 to c95 for the posing shader's palette; the fixed pipeline (the 2D picture's
          * transformed vertices) still works in this mode. */
         D3DDevice_SetShaderConstantMode(D3DSCM_192CONSTANTSANDFIXEDPIPELINE);
-        if (SUCCEEDED(XGAssembleShader("skin.vsh", kShaderSkin, sizeof kShaderSkin - 1, 0, NULL, &code, &errors, NULL,
-                                       NULL, NULL, NULL)) && code) {
-            if (FAILED(D3DDevice_CreateVertexShader(kDeclSkin, (const DWORD *)XGBuffer_GetBufferPointer(code),
-                                                    &g_shader_skin, 0)))
-                g_shader_skin = 0;
-        } else {
-            char line[240];
-            _snprintf(line, sizeof line, "world: the posing shader did not assemble (posed on the processor): %s",
-                      errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
-            line[sizeof line - 1] = 0;
-            openrac_xbox_log_info(line);
+        {
+            int glows, lone, made = 1;
+            for (glows = 0; glows < 2; ++glows)
+                for (lone = 0; lone < 2; ++lone) {
+                    const char *text = kShaderSkin[glows][lone];
+                    if (FAILED(XGAssembleShader("skin.vsh", text, strlen(text), 0, NULL, &code, &errors, NULL, NULL, NULL,
+                                                NULL)) || !code
+                        || FAILED(D3DDevice_CreateVertexShader(kDeclSkin, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                               &g_skin_vs[glows][lone], 0))) {
+                        char line[240];
+                        _snprintf(line, sizeof line, "world: a posing shader did not assemble: %s",
+                                  errors ? (const char *)XGBuffer_GetBufferPointer(errors) : "(no log)");
+                        line[sizeof line - 1] = 0;
+                        openrac_xbox_log_info(line);
+                        made = 0;
+                    } else {
+                        /* (The program's own first word has its length in the upper half.) */
+                        g_skin_length[glows][lone] = ((const DWORD *)XGBuffer_GetBufferPointer(code))[0] >> 16;
+                    }
+                    if (code)
+                        XGBuffer_Release(code);
+                    if (errors)
+                        XGBuffer_Release(errors);
+                    code = errors = NULL;
+                }
+            g_shader_skin = made ? g_skin_vs[0][0] : 0;
+            log_line("world: posing programs of %d and %d steps (%d with a glow)", (int)g_skin_length[0][0],
+                     (int)g_skin_length[0][1], (int)g_skin_length[1][0]);
         }
-        if (code)
-            XGBuffer_Release(code);
-        if (errors)
-            XGBuffer_Release(errors);
-        code = errors = NULL;
         if (g_shader_skin
             && (FAILED(XGAssembleShader("shine.vsh", kShaderShine, sizeof kShaderShine - 1, 0, NULL, &code, &errors, NULL,
                                         NULL, NULL, NULL)) || !code
@@ -3751,13 +3831,6 @@ static void pvs_update(const float *eye) {
 static int pvs_visible(unsigned word) {
     const unsigned byte = word >> 8, bit = word & 255;
     return byte >= 128 || !bit || (bit & (bit - 1)) || (g_w.mask[byte] & bit);
-}
-
-/* Black and White together: who cuts at the edges of the view (g_chip_clips), to compare. */
-void openrac_xbox_world_toggle(void) {
-    g_chip_clips = !g_chip_clips;
-    openrac_xbox_console_say(g_chip_clips ? "Edges cut by the graphics chip (new)" : "Edges cut by the processor (as before)");
-    openrac_xbox_log_info(g_chip_clips ? "world: edges cut by the chip" : "world: edges cut by the processor");
 }
 
 /* The next debug view: from a debugger (it was Back and Black together until boot134). */
@@ -4739,8 +4812,8 @@ static void world_quads(const openrac_gs_world *c) {
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
-    /* Through the shader where the chip cuts what reaches past the camera (g_chip_now): then only those
-     * far away are looked at here. */
+    /* Through the shader where the chip cuts what reaches past the view (g_chip_now): then only those
+     * far away or across the near plane are looked at here. */
     if (g_chip_now) {
         clip_shader();
         D3DDevice_SetRenderState(D3DRS_FOGENABLE, FALSE);
@@ -4767,7 +4840,12 @@ static void world_quads(const openrac_gs_world *c) {
             if (g_chip_now) {
                 const float u[3] = {q->corner[0][0] - c->eye[0], q->corner[0][1] - c->eye[1], q->corner[0][2] - c->eye[2]};
                 const float v[3] = {q->corner[3][0] - c->eye[0], q->corner[3][1] - c->eye[1], q->corner[3][2] - c->eye[2]};
-                if (dot3(u, c->forward) < 1000.0f && dot3(v, c->forward) < 1000.0f) {
+                const float w1[3] = {q->corner[1][0] - c->eye[0], q->corner[1][1] - c->eye[1], q->corner[1][2] - c->eye[2]};
+                const float w2[3] = {q->corner[2][0] - c->eye[0], q->corner[2][1] - c->eye[1], q->corner[2][2] - c->eye[2]};
+                const float du = dot3(u, c->forward), dv = dot3(v, c->forward);
+                /* (Across the near plane: cut below, as world_strips does.) */
+                if (du < 1000.0f && dv < 1000.0f && du > CLIP_NEAR && dv > CLIP_NEAR && dot3(w1, c->forward) > CLIP_NEAR
+                    && dot3(w2, c->forward) > CLIP_NEAR) {
                     quad_corners(q);
                     continue;
                 }
@@ -4851,9 +4929,22 @@ static void world_strips(const openrac_gs_world *c) {
         if (s->first + s->count > c->strip_vertex_count
             || !sphere_in_view(c, c->strip_spheres[i], c->strip_spheres[i][3] + 0.01f))
             continue;
-        /* (Where the chip cuts what reaches past the camera, no corner is looked at.) */
-        if (g_chip_now)
+        /* The chip cuts what reaches past the view's sides. One that crosses the near plane, a ship's trail
+         * as it goes by, is cut here: left to the chip (boot144 to boot146) such a one could flash over
+         * the screen for a picture. */
+        if (g_chip_now) {
+            const float *b = c->strip_spheres[i];
+            const float to[3] = {b[0] - c->eye[0], b[1] - c->eye[1], b[2] - c->eye[2]};
             all = 0;
+            if (dot3(to, c->forward) - b[3] < CLIP_NEAR) {
+                int ahead = 0;
+                for (k = 0; k < s->count; ++k) {
+                    const float d[3] = {v[k].x - c->eye[0], v[k].y - c->eye[1], v[k].z - c->eye[2]};
+                    *(dot3(d, c->forward) < CLIP_NEAR ? &any : &ahead) = 1;
+                }
+                all = !ahead;
+            }
+        }
         for (k = 0; !g_chip_now && k < s->count && (all || !any); ++k) {
             const int out = planes_past(&quick, view_of(&quick, &v[k].x));
             all &= out;
@@ -5566,7 +5657,7 @@ static uint32_t effect_mobys(const openrac_gs_world *c) {
         moby_light(c, &m->light, m->matrix);
         moby_light_set();
         D3DDevice_SetVertexShader(g_shader_moby);
-        g_moby_vs = 0;
+        moby_vs_lost();
         shader_matrix(m->matrix, NULL);
         if (c->palette_joints[v] && g_w.class_vertices && g_w.class_vertices[k]) {
             int done;
@@ -5711,9 +5802,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         float much;
     } shining[OPENRAC_GS_MOBYS];
     uint32_t nshining = 0;
-    static const float guard_sky[4] = {GUARD, 1.0f / GUARD, 0.0f, 0.5f}; /* cut at load: dropped as ever */
-    g_chip_now = g_chip_clips && g_debug == 0;
-    const float guard_normal[4] = {GUARD, guard_side(), 1.0f, 0.0f};
     DWORD t0 = GetTickCount();
     static DWORD report_at, frames, spent;
     uint64_t tp, tn;
@@ -5814,7 +5902,6 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         cam[19] = -1.0f;
         memcpy(g_cam_rows, cam, sizeof g_cam_rows);
         D3DDevice_SetVertexShaderConstant(4, cam, 5);
-        D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
         /* The fog (c10, the posing shader's c85): the GS's F from the depth, as the game's
          * programs make it (renderer/world/fog.h: a line from F at the near depth to F at the far
          * one, clamped to [far F, max(near F, far F)]), scaled to Direct3D's 0..1 (1: none). The
@@ -5842,7 +5929,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             }
             D3DDevice_SetVertexShaderConstant(10, fog, 1);
             memcpy(g_shared_k[0], cam, 5 * sizeof g_shared_k[0]);
-            memcpy(g_shared_k[5], guard_normal, sizeof g_shared_k[5]);
+            memset(g_shared_k[5], 0, sizeof g_shared_k[5]);
             memcpy(g_shared_k[6], fog, sizeof g_shared_k[6]);
             g_shared_lost = 0;
             if (g_shader_skin)
@@ -5852,10 +5939,8 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on);
         }
         if (g_shader_skin) {
-            static const float skin_k[4] = {765.0f, -35.75f, 83.0f, -180.0f};
-            D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
+            D3DDevice_SetVertexShaderConstant(84, g_skin_k, 1);
             D3DDevice_SetVertexShaderConstant(90, cam, 5);
-            D3DDevice_SetVertexShaderConstant(95, guard_normal, 1);
         }
     }
     g_words_drawn = g_words_run = 0;
@@ -5895,7 +5980,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
             /* Through the shader (its near and guard tests; what it drops is clipped below), the
              * sky at mid depth however far its shells are. */
             D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
-            D3DDevice_SetVertexShaderConstant(9, sky ? guard_sky : guard_normal, 1);
+            depth_row(sky);
             if (own_colours != current_decl) {
                 D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
                 current_decl = own_colours;
@@ -5972,7 +6057,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (shaders && fog_sky)
         D3DDevice_SetVertexShaderConstant(10, g_fog_k, 1);
     if (shaders)
-        D3DDevice_SetVertexShaderConstant(9, guard_normal, 1);
+        depth_row(0);
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
 
@@ -6033,6 +6118,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     /* Through the shader when there is one (its near-plane test; the parts in front of what it
      * drops are clipped after), else the fixed pipeline. */
     D3DDevice_SetVertexShader(shaders ? g_shader_moby : (D3DFVF_XYZ | D3DFVF_DIFFUSE | D3DFVF_TEX1));
+    moby_vs_lost();
     g_moby_vs = shaders ? g_shader_moby : 0;
     g_moby_loop = shaders;
     for (v = 0; v < c->moby_count && v < OPENRAC_GS_MOBYS; ++v) {
@@ -6311,8 +6397,7 @@ int openrac_xbox_own_begin(int level, const void *place) {
 
 void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, float surface_w, float surface_h,
                            float frame_w, float frame_h, int on_screen, float ox, float oy) {
-    static const float guard[4] = {GUARD, 1.0f / GUARD, 1.0f, 0.0f}, no_fog[4] = {0.0f, 1.0f, 1.0f, 1.0f};
-    static const float skin_k[4] = {765.0f, -35.75f, 83.0f, -180.0f};
+    static const float no_fog[4] = {0.0f, 1.0f, 1.0f, 1.0f};
     const float r[3] = {-o->left[0], -o->left[1], -o->left[2]}, *u = o->up, *f = o->forward;
     const float n_plane = 0.05f, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     /* The frame's pixels on the surface: stretched over the screen, one to one in a picture. */
@@ -6346,16 +6431,14 @@ void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, f
     moby_light(w, &o->light, o->matrix);
     moby_light_set();
     D3DDevice_SetVertexShaderConstant(4, cam, 5);
-    D3DDevice_SetVertexShaderConstant(9, guard, 1);
     D3DDevice_SetVertexShaderConstant(10, no_fog, 1);
     if (g_shader_skin) {
-        D3DDevice_SetVertexShaderConstant(84, skin_k, 1);
+        D3DDevice_SetVertexShaderConstant(84, g_skin_k, 1);
         D3DDevice_SetVertexShaderConstant(85, no_fog, 1);
         D3DDevice_SetVertexShaderConstant(90, cam, 5);
-        D3DDevice_SetVertexShaderConstant(95, guard, 1);
     }
     memcpy(g_shared_k[0], cam, sizeof cam);
-    memcpy(g_shared_k[5], guard, sizeof guard);
+    memset(g_shared_k[5], 0, sizeof g_shared_k[5]);
     memcpy(g_shared_k[6], no_fog, sizeof no_fog);
     g_shared_lost = 0;
     g_fade = o->alpha < 0x80 ? o->alpha : 0x80;
