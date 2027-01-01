@@ -86,15 +86,16 @@ struct LodClass {
     float near_to, mid_to, far_to, move[2], centre[3];
 };
 #pragma pack(pop)
-#define LOD_COLOURS 0xFFFFFFFEu /* an instance's first_colour: its colours are made from its palette */
+#define LOD_COLOURS 0xFFFFFFFEu /* an instance's first_colour, and its colour_stream_first: its colours are made
+                                 * from its palette when it is drawn (tie_colours) */
 /* A tie with its levels of detail. */
-struct TieLod { /* 32 bytes */
+struct TieLod {
     float centre[3]; /* its class's, in the world: the PS2 goes by this one's depth */
     uint32_t ii[2];  /* the instances that stand for it in the second and the third (~0: nothing) */
     uint32_t base;   /* its instance, the first */
     uint16_t cls;
-    uint16_t spare;
-    uint16_t page[2]; /* where the colours its first two levels change to are, of blend_mem's pages (blend_colours) */
+    uint16_t towards_piece[2]; /* the colours its first two levels change to, and the piece of memory they are in */
+    const uint8_t *towards[2]; /* (blend_colours); NULL: not made */
 };
 
 void openrac_xbox_log_info(const char *text); /* xbox/platform/xbox_main.cpp */
@@ -122,15 +123,17 @@ static struct {
     uint32_t lod_first_mesh, lod_first_sub, all_instances;
     uint8_t **sub_m;                /* per submesh: how far each vertex moves towards the next level (4 bytes) */
     D3DVertexBuffer *sub_morph;     /* their streams */
-    /* The colours the vertices change to on the way (blend_colours). Per mesh that changes: where in blends
-     * it starts, ~0 for none; there, the vertex that has each light slot (64 numbers), then two slots a
-     * vertex. And the ties' that are changing now, in pages. */
+    /* What a tie's colours are made from: 64 of them per tie, each vertex's light slot, the two slots each
+     * vertex of a mesh that changes goes towards (from mesh_blends on, ~0 for none), and a class's 64
+     * normals for the point lights. What is made is kept beside the blocks (piece_room) while it is drawn. */
+    uint32_t *palettes_of, *class_normals;
+    uint8_t *lod_slots, *blends;
     uint32_t *mesh_blends;
-    uint8_t *blends, *blend_mem;
-    struct { uint32_t owner, used; uint16_t head; } blend_page[192];
-    uint32_t blend_next;
-    /* For the point lights: a normal per vertex of the ground and the ties, a stream per submesh (Data 0 for
-     * none), in pieces of memory; how many instances are the ground's (the first), and those and the ties. */
+    uint16_t *mesh_class, *inst_piece, *mesh_piece;
+    const uint8_t **mesh_normals;
+    uint8_t *plain;                 /* grey for the biggest mesh: when there is no memory to make colours in */
+    /* For the point lights: a normal per vertex of the ground, a stream per submesh (Data 0 for none), in pieces
+     * of memory; how many instances are the ground's (the first), and those and the ties. */
     D3DVertexBuffer *sub_normals;
     void *normal_mem[64];
     uint32_t normal_pieces, ground, ground_ties;
@@ -566,8 +569,15 @@ static void unload(void) {
     free(g_w.sub_normals);
     for (i = 0; i < g_w.normal_pieces; ++i)
         XPhysicalFree(g_w.normal_mem[i]);
-    if (g_w.blend_mem)
-        XPhysicalFree(g_w.blend_mem);
+    free(g_w.palettes_of);
+    free(g_w.class_normals);
+    free(g_w.lod_slots);
+    free(g_w.mesh_class);
+    free(g_w.inst_piece);
+    free(g_w.mesh_piece);
+    free(g_w.mesh_normals);
+    if (g_w.plain)
+        XPhysicalFree(g_w.plain);
     free(g_w.lods);
     free(g_w.lod_classes);
     free(g_w.inst_c);
@@ -1668,7 +1678,6 @@ static HANDLE lods_open(int number) {
         in->pad[2] = (uint8_t)((i + 1) >> 16);
         for (k = 0; k < 3; ++k)
             l->centre[k] = m[k] * at[0] + m[4 + k] * at[1] + m[8 + k] * at[2] + m[12 + k];
-        l->page[0] = l->page[1] = 0xFFFF;
         l->cls = (uint16_t)ties[i * 2 + 1];
         l->base = ties[i * 2];
         for (k = 0; k < 2; ++k) {
@@ -1742,104 +1751,57 @@ static uint32_t mesh_vertices(uint32_t mesh) {
     return n;
 }
 
-/* Each tie's colours in each of its levels, a colour per vertex from its palette by the vertex's light
- * slot. 1: made; 0: no memory, or the file ends. */
-static int lods_colours(HANDLE lf, uint32_t cap) {
-    uint8_t *slots = (uint8_t *)alloc_read(lf, g_w.lh.slots.offset, g_w.lh.slots.count);
-    uint32_t *palettes = (uint32_t *)malloc(64 * 256), i, k, v, room = 0, used = 0;
-    uint8_t *mem = NULL;
-    int ok = 0;
-    if (!slots || !palettes)
-        goto done;
-    for (i = 0; i < g_w.lh.ties.count; ++i) {
-        const struct TieLod *l = &g_w.lods[i];
-        const uint32_t *pal = palettes + (i & 63) * 64;
-        if ((i & 63) == 0 && !read_at(lf, g_w.lh.palettes.offset + i * 256, palettes,
-                                      (g_w.lh.ties.count - i < 64 ? g_w.lh.ties.count - i : 64) * 256))
-            goto done;
-        for (k = 0; k < 3; ++k) {
-            const uint32_t ii = k ? l->ii[k - 1] : l->base;
-            uint32_t n, *to;
-            const uint8_t *slot;
-            if (ii == ~0u)
-                continue;
-            n = mesh_vertices(g_w.instances[ii].mesh);
-            slot = slots + g_w.submeshes[g_w.meshes[g_w.instances[ii].mesh].first_submesh].first_vertex;
-            if (used + n * 4 > room) {
-                mem = NULL;
-                for (room = CHUNK; room >= 32u * 1024u && room >= n * 4 && !mem; room >>= 1)
-                    mem = (uint8_t *)XPhysicalAlloc(room, MAXULONG_PTR, 0, PAGE_READWRITE);
-                room <<= 1;
-                if (!mem || g_w.chunk_count == cap) {
-                    if (mem)
-                        XPhysicalFree(mem);
-                    goto done;
-                }
-                g_w.chunk_size[g_w.chunk_count] = room;
-                g_w.chunks[g_w.chunk_count++] = mem;
-                used = 0;
-            }
-            to = (uint32_t *)(mem + used);
-            g_w.inst_c[ii] = mem + used;
-            for (v = 0; v < n; ++v)
-                to[v] = pal[slot[v] & 63];
-            used += n * 4;
-        }
-    }
-    ok = 1;
-done:
-    free(slots);
-    free(palettes);
-    return ok;
-}
-
-#define BLEND_PAGE 2048u /* 512 vertices' colours */
-#define BLEND_PAGES (sizeof g_w.blend_page / sizeof g_w.blend_page[0])
-/* What blend_colours works from, for the meshes that change. Without it (no memory) their shape changes alone. */
-static void blends_load(HANDLE lf) {
-    uint8_t *slots = (uint8_t *)alloc_read(lf, g_w.lh.slots.offset, g_w.lh.slots.count);
-    uint8_t *pairs = (uint8_t *)alloc_read(lf, g_w.lh.blends.offset, g_w.lh.blends.count * 2);
-    uint32_t c, d, v, n = 0, pass;
+/* What the ties' colours are made from. 1: read; 0: no memory, or the file ends. */
+static int lods_colours(HANDLE lf) {
+    uint8_t *pairs;
+    uint32_t c, d, v, most = 1, n = 0;
+    g_w.palettes_of = (uint32_t *)alloc_read(lf, g_w.lh.palettes.offset, g_w.lh.ties.count * 256);
+    g_w.lod_slots = (uint8_t *)alloc_read(lf, g_w.lh.slots.offset, g_w.lh.slots.count);
+    g_w.inst_piece = (uint16_t *)calloc(g_w.all_instances + 1, 2);
+    g_w.mesh_class = (uint16_t *)calloc(g_w.lh.meshes.count + 1, 2);
+    g_w.mesh_piece = (uint16_t *)calloc(g_w.lh.meshes.count + 1, 2);
+    g_w.mesh_normals = (const uint8_t **)calloc(g_w.lh.meshes.count + 1, sizeof *g_w.mesh_normals);
     g_w.mesh_blends = (uint32_t *)malloc(g_w.lh.meshes.count * 4 + 4);
-    if (slots && pairs && g_w.mesh_blends) {
-        memset(g_w.mesh_blends, 0xFF, g_w.lh.meshes.count * 4);
-        for (pass = 0; pass < 2; ++pass) {
-            n = 0;
-            for (c = 0; c < g_w.lh.classes.count; ++c)
-                for (d = 0; d < 2; ++d) {
-                    const struct LodClass *k = &g_w.lod_classes[c];
-                    uint32_t from, count;
-                    if (k->of[d] == ~0u || !(k->move[d] > 0.0f))
-                        continue;
-                    count = mesh_vertices(g_w.lod_first_mesh + k->of[d]);
-                    from = g_w.submeshes[g_w.meshes[g_w.lod_first_mesh + k->of[d]].first_submesh].first_vertex;
-                    if (pass) {
-                        uint16_t *at = (uint16_t *)(g_w.blends + n);
-                        memset(at, 0, 128);
-                        for (v = count; v-- > 0;)
-                            at[slots[from + v] & 63] = (uint16_t)v;
-                        memcpy(at + 64, pairs + from * 2, count * 2);
-                        g_w.mesh_blends[k->of[d]] = n;
-                    }
-                    n += 128 + count * 2;
-                }
-            if (!pass && !(g_w.blends = (uint8_t *)malloc(n + 1)))
-                break;
+    if (!g_w.palettes_of || !g_w.lod_slots || !g_w.inst_piece || !g_w.mesh_class || !g_w.mesh_piece || !g_w.mesh_normals
+        || !g_w.mesh_blends)
+        return 0;
+    memset(g_w.mesh_blends, 0xFF, g_w.lh.meshes.count * 4);
+    for (c = 0; c < g_w.lh.classes.count; ++c)
+        for (d = 0; d < 3; ++d) {
+            const struct LodClass *k = &g_w.lod_classes[c];
+            uint32_t count;
+            if (k->of[d] >= g_w.lh.meshes.count)
+                continue;
+            count = mesh_vertices(g_w.lod_first_mesh + k->of[d]);
+            g_w.mesh_class[k->of[d]] = (uint16_t)c;
+            if (count > most)
+                most = count;
+            if (d < 2 && k->move[d] > 0.0f) {
+                g_w.mesh_blends[k->of[d]] = n;
+                n += count * 2;
+            }
         }
-    }
-    free(slots);
+    /* (Without these, or memory for them, a tie's shape changes alone.) */
+    pairs = (uint8_t *)alloc_read(lf, g_w.lh.blends.offset, g_w.lh.blends.count * 2);
+    g_w.blends = pairs ? (uint8_t *)malloc(n + 1) : NULL;
+    for (c = 0; g_w.blends && c < g_w.lh.meshes.count; ++c)
+        if (g_w.mesh_blends[c] != ~0u)
+            memcpy(g_w.blends + g_w.mesh_blends[c],
+                   pairs + 2 * g_w.submeshes[g_w.meshes[g_w.lod_first_mesh + c].first_submesh].first_vertex,
+                   mesh_vertices(g_w.lod_first_mesh + c) * 2);
     free(pairs);
-    if (g_w.blends)
-        g_w.blend_mem = (uint8_t *)XPhysicalAlloc(BLEND_PAGES * BLEND_PAGE, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
-    log_line("world: the colours of changing ties from %d KB (%d pages)", (int)(n / 1024), g_w.blend_mem ? (int)BLEND_PAGES : 0, 0);
+    g_w.plain = (uint8_t *)XPhysicalAlloc(most * 4, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    for (v = 0; g_w.plain && v < most; ++v)
+        ((uint32_t *)g_w.plain)[v] = 0x80404040u;
+    log_line("world: the ties' colours are made from %d KB as they are drawn", (int)((g_w.lh.ties.count * 256 + g_w.lh.slots.count + n) / 1024), 0, 0);
+    return g_w.plain != NULL;
 }
 
 #define NORMAL_PIECE (64u * 1024u)
-/* The point lights' normals (world_lights): the ground's as the file has them, a tie's vertices' by their
- * light slots. Without them, or memory for them, blasts light only the characters. */
+/* The point lights' normals (world_lights): the ground's, and what the ties' are made from. Without them, or
+ * memory for them, blasts light only the characters. */
 static void normals_load(HANDLE lf) {
-    uint8_t *slots = NULL;
-    uint32_t *classes = NULL, *ground = NULL, i, k, d, v, used = NORMAL_PIECE, bytes = 0;
+    uint32_t *ground = NULL, i, v, used = NORMAL_PIECE, bytes = 0;
     while (g_w.ground < g_w.h.instances.count && g_w.instances[g_w.ground].kind == 0)
         ++g_w.ground;
     for (g_w.ground_ties = g_w.ground; g_w.ground_ties < g_w.h.instances.count && g_w.instances[g_w.ground_ties].kind == 1;)
@@ -1848,37 +1810,15 @@ static void normals_load(HANDLE lf) {
         log_line("world: this level's .lod file has no normals (an older one): blasts do not light the level", 0, 0, 0);
         return;
     }
-    slots = (uint8_t *)alloc_read(lf, g_w.lh.slots.offset, g_w.lh.slots.count);
-    classes = (uint32_t *)alloc_read(lf, g_w.lh.normals.offset, g_w.lh.normals.count * 256);
+    g_w.class_normals = (uint32_t *)alloc_read(lf, g_w.lh.normals.offset, g_w.lh.normals.count * 256);
     ground = (uint32_t *)alloc_read(lf, g_w.lh.ground.offset, g_w.lh.ground.count * 4);
     g_w.sub_normals = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_normals);
-    for (i = 0; slots && classes && ground && g_w.sub_normals && i < g_w.h.submeshes.count; ++i) {
+    for (i = 0; g_w.class_normals && ground && g_w.sub_normals && i < g_w.h.submeshes.count; ++i) {
         const XlvSubmesh *sub = &g_w.submeshes[i];
         const uint32_t size = sub->vertices * 4;
-        const uint32_t *of = NULL;
         uint32_t *to;
-        if (!size || sub->glass || size > NORMAL_PIECE)
+        if (!size || sub->glass || size > NORMAL_PIECE || of_lod(i) || sub->first_vertex + sub->vertices > g_w.lh.ground.count)
             continue;
-        if (of_lod(i)) {
-            static uint32_t at_class, at_level; /* the submeshes come class by class, level by level */
-            for (k = 0; k < g_w.lh.classes.count && !of; ++k) {
-                const uint32_t c = (at_class + k) % g_w.lh.classes.count;
-                for (d = 0; d < 3; ++d) {
-                    const uint32_t m = g_w.lod_classes[c].of[d];
-                    if (m != ~0u && i >= g_w.meshes[g_w.lod_first_mesh + m].first_submesh
-                        && i < g_w.meshes[g_w.lod_first_mesh + m].first_submesh + g_w.meshes[g_w.lod_first_mesh + m].submeshes) {
-                        of = classes + c * 64;
-                        at_class = c;
-                        at_level = d;
-                    }
-                }
-            }
-            (void)at_level;
-            if (!of)
-                continue;
-        } else if (sub->first_vertex + sub->vertices > g_w.lh.ground.count) {
-            continue;
-        }
         if (used + size > NORMAL_PIECE) {
             if (g_w.normal_pieces == sizeof g_w.normal_mem / sizeof g_w.normal_mem[0]
                 || !(g_w.normal_mem[g_w.normal_pieces] = XPhysicalAlloc(NORMAL_PIECE, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)))
@@ -1888,26 +1828,14 @@ static void normals_load(HANDLE lf) {
         }
         to = (uint32_t *)((uint8_t *)g_w.normal_mem[g_w.normal_pieces - 1] + used);
         for (v = 0; v < sub->vertices; ++v)
-            to[v] = of ? of[slots[sub->first_vertex + v] & 63] : ground[sub->first_vertex + v];
+            to[v] = ground[sub->first_vertex + v];
         XGSetVertexBufferHeader(size, 0, 0, 0, &g_w.sub_normals[i], 0);
         D3DResource_Register((D3DResource *)&g_w.sub_normals[i], to);
         used += size;
         bytes += size;
     }
-    free(slots);
-    free(classes);
     free(ground);
-    log_line("world: normals for the blasts' light, %d KB", (int)(bytes / 1024), 0, 0);
-}
-
-/* How much a tie's colours take in all its levels (chunks_load's count of blocks). */
-static uint32_t lods_colour_bytes(void) {
-    uint32_t i, k, n = 0;
-    for (i = 0; i < g_w.lh.ties.count; ++i)
-        for (k = 0; k < 3; ++k)
-            if (k == 0 || g_w.lods[i].ii[k - 1] != ~0u)
-                n += mesh_vertices(g_w.instances[k ? g_w.lods[i].ii[k - 1] : g_w.lods[i].base].mesh);
-    return n * 4;
+    log_line("world: normals for the blasts' light on the ground, %d KB", (int)(bytes / 1024), 0, 0);
 }
 
 /* Whether a mesh's vertices move towards the next level of detail's (stream 2, the shader g_shader_morph). */
@@ -1919,7 +1847,7 @@ static int mesh_morphs(uint32_t mesh) {
 static int chunks_load(HANDLE f, HANDLE lf) {
     /* Room for each block's end left empty by an item that did not fit. */
     const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4
-                          + (g_w.lods ? g_w.lh.vertices.count * 28 + lods_colour_bytes() : 0)) / (16u * 1024u) + 64;
+                          + (g_w.lods ? g_w.lh.vertices.count * 28 : 0)) / (16u * 1024u) + 64;
     uint32_t k;
     g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
     g_w.inst_c = (uint8_t **)calloc(g_w.all_instances + 1, sizeof *g_w.inst_c);
@@ -1937,9 +1865,8 @@ static int chunks_load(HANDLE f, HANDLE lf) {
         if (!g_w.sub_m || !g_w.sub_morph
             || !chunks_fill(lf, g_w.lh.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, lod_vertices_of, vertices_at)
             || !chunks_fill(lf, g_w.lh.deltas.offset, g_w.sub_m, g_w.h.submeshes.count, cap, lod_deltas_of, lod_deltas_at)
-            || !lods_colours(lf, cap))
+            || !lods_colours(lf))
             return 0;
-        blends_load(lf);
         normals_load(lf);
         for (k = g_w.lod_first_sub; k < g_w.h.submeshes.count; ++k) {
             XGSetVertexBufferHeader(g_w.submeshes[k].vertices * 4, 0, 0, 0, &g_w.sub_morph[k], 0);
@@ -2470,7 +2397,9 @@ static int load_level(int number, int with_lods) {
     for (i = 0; i < g_w.all_instances; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         g_w.colour_stream_first[i] = ~0u;
-        if (in->first_colour != 0xFFFFFFFFu && in->mesh < g_w.h.meshes.count) {
+        if (in->first_colour == LOD_COLOURS) {
+            g_w.colour_stream_first[i] = LOD_COLOURS;
+        } else if (in->first_colour != 0xFFFFFFFFu && in->mesh < g_w.h.meshes.count) {
             g_w.colour_stream_first[i] = colour_streams;
             colour_streams += g_w.meshes[in->mesh].submeshes;
         }
@@ -2479,7 +2408,7 @@ static int load_level(int number, int with_lods) {
     for (i = 0; i < g_w.all_instances; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         uint32_t s, at;
-        if (g_w.colour_stream_first[i] == ~0u)
+        if (g_w.colour_stream_first[i] >= LOD_COLOURS)
             continue;
         at = 0;
         for (s = 0; s < g_w.meshes[in->mesh].submeshes; ++s) {
@@ -2779,6 +2708,17 @@ static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVert
 
 static int g_morphing; /* draw_mesh: with the vertices' ways to the next level of detail (g_shader_morph) */
 static const uint8_t *g_morph_colours; /* and the colours they change to */
+static const uint8_t *g_made_colours; /* the colours of a tie drawn directly (colour_first LOD_COLOURS) */
+
+/* A stream of 4 bytes a vertex, from the `at`-th at `base`, for the next draw or two. */
+static D3DVertexBuffer *short_stream(const uint8_t *base, uint32_t at, uint32_t count) {
+    static D3DVertexBuffer headers[64];
+    static uint32_t next;
+    D3DVertexBuffer *vb = &headers[next++ & 63];
+    XGSetVertexBufferHeader(count * 4, 0, 0, 0, vb, at * 4);
+    D3DResource_Register((D3DResource *)vb, (void *)base);
+    return vb;
+}
 
 /* Draws `mesh`'s submeshes, with the colour streams from `colour_first` (~0: the mesh's own). */
 static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
@@ -2786,17 +2726,13 @@ static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
         if (g_morphing) {
-            static D3DVertexBuffer headers[64];
-            static uint32_t next;
-            D3DVertexBuffer *vb = &headers[next++ & 63];
-            XGSetVertexBufferHeader(g_w.submeshes[si].vertices * 4, 0, 0, 0, vb, at * 4);
-            D3DResource_Register((D3DResource *)vb, (void *)g_morph_colours);
             D3DDevice_SetStreamSource(2, &g_w.sub_morph[si], 4);
-            D3DDevice_SetStreamSource(3, vb, 4);
+            D3DDevice_SetStreamSource(3, short_stream(g_morph_colours, at, g_w.submeshes[si].vertices), 4);
         }
-        at += g_w.submeshes[si].vertices;
         draw_submesh(&g_w.submeshes[si], &g_w.sub_streams[si],
-                     colour_first != ~0u ? &g_w.colour_streams[colour_first + s] : NULL, sky);
+                     colour_first == LOD_COLOURS ? short_stream(g_made_colours, at, g_w.submeshes[si].vertices)
+                     : colour_first != ~0u       ? &g_w.colour_streams[colour_first + s] : NULL, sky);
+        at += g_w.submeshes[si].vertices;
     }
 }
 
@@ -3718,7 +3654,7 @@ static void record_instance(uint32_t ii, int blended, int *shader) {
             D3DDevice_SetVertexShader(own ? g_shader_own : g_shader_inst);
             *shader = own;
         }
-        draw_submesh(sub, &g_w.sub_streams[si], own ? NULL : &g_w.colour_streams[g_w.colour_stream_first[ii] + s], 0);
+        draw_submesh(sub, &g_w.sub_streams[si], own || g_w.colour_stream_first[ii] == LOD_COLOURS ? NULL : &g_w.colour_streams[g_w.colour_stream_first[ii] + s], 0);
     }
 }
 
@@ -3809,7 +3745,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
 #define INST_FREE_FLOOR (4u * 1024u * 1024u)
 #define BLOCK_SCRATCH (128u * 1024u)
 #define BLOCK_IDLE 120   /* pictures a piece of copies is not drawn from before it may be used for others */
-#define BLOCK_PLENTY (1536u * 1024u) /* of copies; from there on such a piece is looked for before more memory */
+#define BLOCK_PLENTY (3072u * 1024u) /* of copies and colours; from there on such a piece is looked for before more memory */
 #define BLOCK_COPIES 24 /* made in one picture at most: the rest of it is drawn directly */
 struct Block {
     uint32_t *at;              /* where the chip reads it, the jump back in its last word */
@@ -3856,12 +3792,25 @@ static uint32_t piece_drop(uint32_t piece) {
         g_w.block_free = i;
         ++n;
     }
+    /* And what was made for the ties there. */
+    for (i = 0; g_w.inst_piece && i < g_w.all_instances; ++i)
+        if (g_w.inst_piece[i] == piece && g_w.instances[i].first_colour == LOD_COLOURS)
+            g_w.inst_c[i] = NULL;
+    for (i = 0; g_w.lods && i < g_w.lh.ties.count; ++i) {
+        if (g_w.lods[i].towards_piece[0] == piece)
+            g_w.lods[i].towards[0] = NULL;
+        if (g_w.lods[i].towards_piece[1] == piece)
+            g_w.lods[i].towards[1] = NULL;
+    }
+    for (i = 0; g_w.mesh_piece && i < g_w.lh.meshes.count; ++i)
+        if (g_w.mesh_piece[i] == piece)
+            g_w.mesh_normals[i] = NULL;
     return n;
 }
 
 /* A piece of copies no picture was drawn from for a while, emptied; ~0 for none. */
-static uint32_t piece_idle(uint32_t bytes) {
-    uint32_t k, best = ~0u, age = BLOCK_IDLE;
+static uint32_t piece_idle(uint32_t bytes, uint32_t age) {
+    uint32_t k, best = ~0u;
     for (k = g_w.first_pieces; k < g_w.inst_chunks; ++k)
         if (g_block_picture - g_w.piece_used[k] > age && XPhysicalSize(g_w.inst_mem[k]) >= bytes) {
             age = g_block_picture - g_w.piece_used[k];
@@ -3872,23 +3821,14 @@ static uint32_t piece_idle(uint32_t bytes) {
     return best;
 }
 
-/* Room for a block of `words`, its number; ~0 for none. */
-static uint32_t block_room(uint32_t words, uint32_t key) {
-    const uint32_t bytes = (words * 4 + 63) & ~63u;
-    struct Block *b;
-    uint32_t n = g_w.block_free;
-    if (n == ~0u && g_w.block_count == g_w.block_cap) {
-        const uint32_t cap = g_w.block_cap ? g_w.block_cap * 2 : 1024;
-        struct Block *grown = (struct Block *)realloc(g_w.blocks, cap * sizeof *grown);
-        if (!grown)
-            return ~0u;
-        g_w.blocks = grown;
-        g_w.block_cap = cap;
-    }
-    if (!g_w.inst_fill || bytes > g_w.inst_room - g_w.inst_at) {
+/* `bytes` in the piece being filled, or the next; NULL for none. */
+static uint8_t *piece_room(uint32_t bytes, uint32_t align) {
+    uint8_t *at;
+    g_w.inst_at = (g_w.inst_at + align - 1) & ~(align - 1);
+    if (!g_w.inst_fill || g_w.inst_at + bytes > g_w.inst_room) {
         const uint32_t size = bytes > INST_CHUNK ? (bytes + 4095) & ~4095u : INST_CHUNK;
         uint32_t piece = g_w.inst_chunks * INST_CHUNK > g_w.first_pieces * INST_CHUNK + BLOCK_PLENTY
-                             ? piece_idle(bytes) : ~0u;
+                             ? piece_idle(bytes, BLOCK_IDLE) : ~0u;
         if (piece == ~0u) {
             uint8_t *mem = NULL;
             if (g_w.inst_chunks < sizeof g_w.inst_mem / sizeof g_w.inst_mem[0] && free_memory() >= size + INST_FREE_FLOOR)
@@ -3896,32 +3836,103 @@ static uint32_t block_room(uint32_t words, uint32_t key) {
             if (mem) {
                 piece = g_w.inst_chunks++;
                 g_w.inst_mem[piece] = mem;
-            } else if ((piece = piece_idle(bytes)) == ~0u) {
-                return ~0u;
+            } else if ((piece = piece_idle(bytes, 8)) == ~0u) { /* (8 pictures: the chip is past them) */
+                return NULL;
             }
         }
-        g_w.piece_used[piece] = g_block_picture;
         g_w.filling = piece;
         g_w.inst_fill = (uint8_t *)g_w.inst_mem[piece];
         g_w.inst_at = 0;
         g_w.inst_room = (uint32_t)XPhysicalSize(g_w.inst_mem[piece]);
-        n = g_w.block_free; /* (piece_idle may have given places back) */
-        if (n == ~0u && g_w.block_count == g_w.block_cap)
-            return ~0u;
     }
+    g_w.piece_used[g_w.filling] = g_block_picture;
+    at = g_w.inst_fill + g_w.inst_at;
+    g_w.inst_at += bytes;
+    return at;
+}
+
+/* Room for a block of `words`, its number; ~0 for none. */
+static uint32_t block_room(uint32_t words, uint32_t key) {
+    const uint32_t bytes = (words * 4 + 63) & ~63u;
+    struct Block *b;
+    uint8_t *at;
+    uint32_t n;
+    if (g_w.block_free == ~0u && g_w.block_count == g_w.block_cap) {
+        const uint32_t cap = g_w.block_cap ? g_w.block_cap * 2 : 1024;
+        struct Block *grown = (struct Block *)realloc(g_w.blocks, cap * sizeof *grown);
+        if (!grown)
+            return ~0u;
+        g_w.blocks = grown;
+        g_w.block_cap = cap;
+    }
+    if (!(at = piece_room(bytes, 64)))
+        return ~0u;
+    n = g_w.block_free;
     if (n != ~0u)
         g_w.block_free = g_w.blocks[n].next;
     else
         n = g_w.block_count++;
     b = &g_w.blocks[n];
-    b->at = (uint32_t *)(g_w.inst_fill + g_w.inst_at);
+    b->at = (uint32_t *)at;
     b->words = words;
     b->used = 0;
     b->key = key;
     b->piece = g_w.filling;
-    g_w.inst_at += bytes;
     g_w.inst_bytes += bytes;
     return n;
+}
+
+static uint32_t g_colours_made, g_colours_plain; /* ties given their colours, and those there was no room for */
+
+/* A tie's colours, for instance `ii` of its levels: each vertex's by its light slot, made when it is first
+ * drawn and kept while it is. Up to boot149 all of them were made at load: 9.5 MB for Quartu, and no room
+ * left there for the blocks. */
+static const uint8_t *tie_colours(uint32_t ii) {
+    const XlvInstance *in = &g_w.instances[ii];
+    const uint32_t tie = (in->pad[0] | (uint32_t)in->pad[1] << 8 | (uint32_t)in->pad[2] << 16) - 1;
+    const uint32_t *pal = g_w.palettes_of + tie * 64;
+    const uint8_t *slot;
+    uint32_t n, v, *to;
+    if (g_w.inst_c[ii] && g_w.inst_c[ii] != g_w.plain) {
+        g_w.piece_used[g_w.inst_piece[ii]] = g_block_picture;
+        return g_w.inst_c[ii];
+    }
+    n = mesh_vertices(in->mesh);
+    if (!(to = (uint32_t *)piece_room(n * 4, 16))) {
+        ++g_colours_plain;
+        return g_w.inst_c[ii] = g_w.plain;
+    }
+    slot = g_w.lod_slots + g_w.submeshes[g_w.meshes[in->mesh].first_submesh].first_vertex;
+    for (v = 0; v < n; ++v)
+        to[v] = pal[slot[v] & 63];
+    ++g_colours_made;
+    g_w.inst_c[ii] = (uint8_t *)to;
+    g_w.inst_piece[ii] = (uint16_t)g_w.filling;
+    return g_w.inst_c[ii];
+}
+
+/* The normals of a tie's mesh, a level of detail's, by its class's and its vertices' slots; NULL: none. */
+static const uint8_t *tie_normals(uint32_t mesh) {
+    const uint32_t m = mesh - g_w.lod_first_mesh;
+    const uint8_t *slot;
+    const uint32_t *of;
+    uint32_t n, v, *to;
+    if (!g_w.class_normals)
+        return NULL;
+    if (g_w.mesh_normals[m]) {
+        g_w.piece_used[g_w.mesh_piece[m]] = g_block_picture;
+        return g_w.mesh_normals[m];
+    }
+    n = mesh_vertices(mesh);
+    if (!(to = (uint32_t *)piece_room(n * 4, 16)))
+        return NULL;
+    of = g_w.class_normals + g_w.mesh_class[m] * 64;
+    slot = g_w.lod_slots + g_w.submeshes[g_w.meshes[mesh].first_submesh].first_vertex;
+    for (v = 0; v < n; ++v)
+        to[v] = of[slot[v] & 63];
+    g_w.mesh_normals[m] = (const uint8_t *)to;
+    g_w.mesh_piece[m] = (uint16_t)g_w.filling;
+    return g_w.mesh_normals[m];
 }
 
 /* Into the ring of its model's copies, after the one used last. */
@@ -4880,7 +4891,7 @@ static void draw_mesh_guarded(const XlvMesh *mesh, uint32_t colour_first, const 
         if (kept == 0)
             continue;
         D3DDevice_SetStreamSource(0, &g_w.sub_streams[si], 24);
-        if (colour_first != ~0u)
+        if (colour_first < LOD_COLOURS)
             D3DDevice_SetStreamSource(1, &g_w.colour_streams[colour_first + s], 4);
         submesh_state(sub, sky);
         D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, kept, kept == sub->indices ? idx : g_safe);
@@ -5827,58 +5838,30 @@ static uint32_t lod_pick(const struct WordCull *w, const openrac_gs_world *c, fl
 }
 
 /* The colours the vertices of a tie that changes go towards, for its first or second level of detail: each
- * the mean of two others of its own (the PS2's VU1 tie program). Worked out when it starts to change and
- * kept while it does; its own colours where there is no room. */
+ * the mean of two others of its own (the PS2's VU1 tie program). Made when it starts to change and kept
+ * while it does; its own colours where there is no room. */
 static const uint8_t *blend_colours(struct TieLod *l, uint32_t ii) {
     const int level = ii != l->base;
-    const uint32_t owner = ((uint32_t)(l - g_w.lods) * 2 + (uint32_t)level) + 1, mesh = g_w.instances[ii].mesh;
-    const uint8_t *own = g_w.inst_c[ii], *from, *pairs;
-    uint32_t at = l->page[level], n, pages, run, k, pal[64], *to;
-    if (at < BLEND_PAGES && g_w.blend_page[at].owner == owner) {
-        g_w.blend_page[at].used = g_block_picture;
-        return g_w.blend_mem + at * BLEND_PAGE;
+    const uint32_t mesh = g_w.instances[ii].mesh, *pal = g_w.palettes_of + (uint32_t)(l - g_w.lods) * 64;
+    const uint8_t *pairs;
+    uint32_t n, k, *to;
+    if (l->towards[level]) {
+        g_w.piece_used[l->towards_piece[level]] = g_block_picture;
+        return l->towards[level];
     }
-    if (!g_w.blend_mem || g_w.mesh_blends[mesh - g_w.lod_first_mesh] == ~0u)
-        return own;
+    if (!g_w.blends || g_w.mesh_blends[mesh - g_w.lod_first_mesh] == ~0u)
+        return g_w.inst_c[ii];
     n = mesh_vertices(mesh);
-    pages = (n * 4 + BLEND_PAGE - 1) / BLEND_PAGE;
-    /* As many pages in a row that no picture the chip has still to draw uses. */
-    for (k = run = 0, at = g_w.blend_next; k < BLEND_PAGES + pages && run < pages; ++k) {
-        if (at + run >= BLEND_PAGES) {
-            at = run = 0;
-            continue;
-        }
-        if (g_w.blend_page[at + run].owner
-            && (int32_t)(g_w.blend_page[g_w.blend_page[at + run].head].used - g_block_done) > 0) {
-            at += run + 1;
-            run = 0;
-        } else {
-            ++run;
-        }
-    }
-    if (run < pages)
-        return own;
-    for (k = at; k < at + pages; ++k) {
-        if (g_w.blend_page[k].owner)
-            g_w.blend_page[g_w.blend_page[k].head].owner = ~0u; /* another's, no longer whole */
-    }
-    for (k = at; k < at + pages; ++k) {
-        g_w.blend_page[k].owner = owner;
-        g_w.blend_page[k].head = (uint16_t)at;
-    }
-    g_w.blend_page[at].used = g_block_picture;
-    g_w.blend_next = at + pages;
-    l->page[level] = (uint16_t)at;
-    from = g_w.blends + g_w.mesh_blends[mesh - g_w.lod_first_mesh];
-    pairs = from + 128;
-    for (k = 0; k < 64; ++k)
-        pal[k] = ((const uint32_t *)own)[((const uint16_t *)from)[k]];
-    to = (uint32_t *)(g_w.blend_mem + at * BLEND_PAGE);
+    if (!(to = (uint32_t *)piece_room(n * 4, 16)))
+        return g_w.inst_c[ii];
+    pairs = g_w.blends + g_w.mesh_blends[mesh - g_w.lod_first_mesh];
     for (k = 0; k < n; ++k) {
         const uint32_t a = pal[pairs[k * 2] & 63], b = pal[pairs[k * 2 + 1] & 63];
         to[k] = (a & b) + ((a ^ b) >> 1 & 0x7F7F7F7Fu);
     }
-    return (const uint8_t *)to;
+    l->towards[level] = (const uint8_t *)to;
+    l->towards_piece[level] = (uint16_t)g_w.filling;
+    return l->towards[level];
 }
 
 /* The first pass's instances in view, into word_seen: those with their mesh's colours, then those
@@ -5924,6 +5907,8 @@ static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float
                 continue;
             if (w->lod && (ii = lod_pick(w, c, &k, &t)) == ~0u)
                 continue;
+            if (w->lod)
+                tie_colours(ii);
             to = k > 0.0f ? &own[room - 1 - moving++] : w->colours ? &own[n[1]++] : &out[n[0]++];
             to->ii = ii;
             to->k = k;
@@ -5951,6 +5936,7 @@ static void word_moved(float k, float t) {
 /* One instance drawn directly, its shader set. */
 static void draw_word(uint32_t ii, int own_colours, uint32_t mesh_alpha, int phase) {
     const XlvInstance *in = &g_w.instances[ii];
+    g_made_colours = g_w.inst_c[ii];
     shader_matrix(in->matrix, NULL);
     g_fade = mesh_alpha;
     if (needs_clip(in->centre, in->radius)) {
@@ -6048,6 +6034,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             if (w->lod) {
                 if ((ii = lod_pick(w, c, &k, &t)) == ~0u)
                     continue;
+                tie_colours(ii);
                 if (k > 0.0f)
                     to_colours = blend_colours(&g_w.lods[w->lod - 1], ii);
             }
@@ -6337,7 +6324,11 @@ static void lit_draw(uint32_t ii, DWORD shader, int moves) {
     const XlvInstance *in = &g_w.instances[ii];
     const XlvMesh *mesh = &g_w.meshes[in->mesh];
     const uint32_t colours = g_w.colour_stream_first[ii];
-    uint32_t s;
+    const int tie = colours == LOD_COLOURS;
+    const uint8_t *made = tie ? tie_colours(ii) : NULL, *normals = tie ? tie_normals(in->mesh) : NULL;
+    uint32_t s, at = 0;
+    if (tie && !normals)
+        return;
     if (g_lit_vs != shader) {
         D3DDevice_SetVertexShader(shader);
         g_lit_vs = shader;
@@ -6346,12 +6337,14 @@ static void lit_draw(uint32_t ii, DWORD shader, int moves) {
     for (s = 0; s < mesh->submeshes && g_lit_draws_left; ++s) {
         const uint32_t si = mesh->first_submesh + s;
         const XlvSubmesh *sub = &g_w.submeshes[si];
-        if (sub->indices == 0 || sub->alpha == 2 || !g_w.sub_normals[si].Data)
+        at += sub->vertices;
+        if (sub->indices == 0 || sub->alpha == 2 || (!tie && !g_w.sub_normals[si].Data))
             continue;
         if (moves)
             D3DDevice_SetStreamSource(2, &g_w.sub_morph[si], 4);
-        D3DDevice_SetStreamSource(3, &g_w.sub_normals[si], 4);
-        draw_submesh(sub, &g_w.sub_streams[si], colours != ~0u ? &g_w.colour_streams[colours + s] : NULL, 0);
+        D3DDevice_SetStreamSource(3, tie ? short_stream(normals, at - sub->vertices, sub->vertices) : &g_w.sub_normals[si], 4);
+        draw_submesh(sub, &g_w.sub_streams[si], tie ? short_stream(made, at - sub->vertices, sub->vertices)
+                     : colours != ~0u ? &g_w.colour_streams[colours + s] : NULL, 0);
         --g_lit_draws_left;
         g_lit_left = g_lit_left > sub->vertices ? g_lit_left - sub->vertices : 0;
         g_lit_drawn += sub->vertices;
@@ -6827,6 +6820,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         const XlvMesh *mesh = &g_w.meshes[in->mesh];
         const int sky = in->kind == 3;
         const int own_colours = g_w.colour_stream_first[ii] != ~0u && g_decl_colours != 0;
+        g_made_colours = g_w.colour_stream_first[ii] == LOD_COLOURS ? tie_colours(ii) : NULL;
 
         if ((g_debug == 2 && in->kind == 0) || (g_debug == 4 && in->kind == 2) || (int)ii == g_debug_hide)
             continue;
@@ -7202,10 +7196,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         _snprintf(line, sizeof line,
-                  "world: drawn directly, a frame: %lu with no block free, %lu fading; %lu blocks, %lu KB, %lu copies made",
+                  "world: drawn directly, a frame: %lu with no block free, %lu fading; %lu blocks, %lu KB, %lu copies and %lu ties' colours made (%lu had no room)",
                   (unsigned long)(g_run_miss[0] / frames), (unsigned long)(g_run_miss[1] / frames),
-                  (unsigned long)g_w.block_count, (unsigned long)(g_w.inst_bytes / 1024), (unsigned long)g_block_made);
-        g_block_made = 0;
+                  (unsigned long)g_w.block_count, (unsigned long)(g_w.inst_bytes / 1024), (unsigned long)g_block_made,
+                  (unsigned long)g_colours_made, (unsigned long)g_colours_plain);
+        g_block_made = g_colours_made = g_colours_plain = 0;
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         _snprintf(line, sizeof line,
