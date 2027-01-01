@@ -603,4 +603,91 @@ void shrub_statics(
     }
 }
 
+namespace {
+
+// TieProc's class pointer table lies this far past ShrubProc's in every PAL program, and its globals
+// past the moby table's end pointer: the class count, then the first instance's block and the count.
+constexpr std::uint32_t kTieClasses = 0x9740;
+constexpr std::uint32_t kBootTieClassCount = 0x102C;
+constexpr std::uint32_t kLevelTieClassCount = 0xFDC;
+constexpr std::uint32_t kTieBlockSize = 0x1C0;
+
+// Where a class keeps what the wind reads: its mode, the bits that leave it out, its instances.
+struct SwayClass {
+    std::uint32_t mode, skip, count, records;
+};
+constexpr SwayClass kShrubClass{0x14, 1, 0x16, 0x18};
+constexpr SwayClass kTieClass{0x24, 9, 0x26, 0x28};
+
+// Calls `each(record, mode)` for each instance of each class of `table` that sways.
+template <class Each>
+void each_swaying(
+    std::span<const std::uint8_t> ram, std::uint32_t table, s32 classes, const SwayClass& at_, Each each
+) {
+    for (s32 c = 0; c < classes; ++c) {
+        const auto cls = at<std::uint32_t>(ram, table + 4 * static_cast<std::uint32_t>(c));
+        const auto mode = at<std::uint16_t>(ram, cls + at_.mode);
+
+        // A class left out is not drawn; bits 1 and 2 clear do not sway it.
+        if ((mode & at_.skip) != 0 || (mode & 6) == 0) {
+            continue;
+        }
+
+        const std::uint32_t instances = at<std::uint16_t>(ram, cls + at_.count);
+        const auto first = at<std::uint32_t>(ram, cls + at_.records);
+
+        for (std::uint32_t n = 0; n < instances; ++n) {
+            each(first + 0x20 * n, static_cast<std::uint8_t>((mode & 6) >> 1));
+        }
+    }
+}
+
+}  // namespace
+
+std::uint32_t sway_frame_counter(int level) { return level >= 0 && level < 19 ? 0x0015F4F8 : 0x0015F538; }
+
+void sway_instances(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, int level, std::vector<SwayInstance>& out
+) {
+    out.clear();
+    const std::uint32_t table = shrub_class_table(false, level);
+    const s32 classes = at<s32>(ram, a.moby_end + kClassCount);
+    const s32 count = at<s32>(ram, a.moby_end + kClassCount + 4);
+    const auto matrices = at<std::uint32_t>(ram, a.moby_end + kMatrices);
+
+    if (table == 0) {
+        return;
+    }
+
+    // A shrub names its matrix block by its number at +0x18; its phase is that block's address.
+    if (classes > 0 && classes <= 0x100 && count > 0 && count <= 0x10000) {
+        each_swaying(ram, table, classes, kShrubClass, [&](std::uint32_t record, std::uint8_t mode) {
+            const std::uint32_t index = at<std::uint16_t>(ram, record + 0x18);
+
+            if (index < static_cast<std::uint32_t>(count)) {
+                out.push_back({index, matrices + 0x40u * index, mode, 0});
+            }
+        });
+    }
+
+    const std::uint32_t globals = a.moby_end + (level >= 0 && level < 19 ? kLevelTieClassCount : kBootTieClassCount);
+    const s32 tie_classes = at<s32>(ram, globals);
+    const auto blocks = at<std::uint32_t>(ram, globals + 0xC);
+    const s32 ties = at<s32>(ram, globals + 0x10);
+
+    if (tie_classes <= 0 || tie_classes > 0x80 || ties <= 0 || ties > 0x10000) {
+        return;
+    }
+
+    // A tie points at its block at +0x10; its phase is bits 9 to 17 of the address.
+    each_swaying(ram, table + kTieClasses, tie_classes, kTieClass, [&](std::uint32_t record, std::uint8_t mode) {
+        const auto block = at<std::uint32_t>(ram, record + 0x10);
+        const std::uint32_t index = (block - blocks) / kTieBlockSize;
+
+        if (block >= blocks && index < static_cast<std::uint32_t>(ties)) {
+            out.push_back({index, (block >> 9) & 0x1FF, mode, 1});
+        }
+    });
+}
+
 }  // namespace openrac::game::rac1

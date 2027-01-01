@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "openrac/xbox_video.h"
 #include "openrac/xbox_wide.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_gs.h"
@@ -266,6 +267,8 @@ static DWORD WINAPI render_thread(LPVOID unused) {
         int picture, text_on;
 
         InterlockedIncrement(&g_render_beat);
+        openrac_xbox_render_phase = "the television's signal";
+        openrac_xbox_video_signal();
         openrac_xbox_render_phase = "the picture";
         /* The game's picture while frames come; the log alone before them and after a stop. */
         picture = !g_finished && openrac_xbox_gs_render(dev);

@@ -71,4 +71,24 @@ void shrub_statics(
     std::vector<ShrubStatic>& out
 );
 
+// The trees and shrubs the wind moves: TieProc and ShrubProc lean those of a class whose mode bits 1 and
+// 2 are not both clear, each frame (assets/geometry/shrub.h's wind_sway, by the frame counter, a phase of
+// the instance's own and its distance from the eye). What stays the same of each through a level: its
+// number in the game's order, its phase and sway mode, and whether it is a tie.
+struct SwayInstance {
+    std::uint32_t index = 0;
+    std::uint32_t phase = 0;
+    std::uint8_t mode = 0;
+    std::uint8_t tie = 0;
+};
+
+// Every one of the program's (PAL's addresses only): `level` 0..18, or the boot program's for any other.
+// Empty when none sways or the globals are not usable.
+void sway_instances(
+    std::span<const std::uint8_t> ram, const GameAddresses& a, int level, std::vector<SwayInstance>& out
+);
+
+// The frame counter the wind goes by, in PAL's program for `level`.
+std::uint32_t sway_frame_counter(int level);
+
 }  // namespace openrac::game::rac1

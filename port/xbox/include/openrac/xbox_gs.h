@@ -78,6 +78,13 @@ typedef struct openrac_gs_shrub_static {
     uint8_t fade, billboard, pad[2];
 } openrac_gs_shrub_static;
 
+/* A tree or shrub the wind moves (shrub_proc.h's SwayInstance): its number among the level's ties (tie 1) or
+ * shrubs, its phase and its sway mode (1 half as much, 2 whole and faster). */
+typedef struct openrac_gs_sway {
+    uint32_t index, phase;
+    uint8_t mode, tie, pad[2];
+} openrac_gs_sway;
+
 /* A moby a menu draws with a list of its own (a framed box, the Ratchet or an item it shows): at its
  * place in the frame's draws (openrac_gs_draw's own), on the screen or into the small picture a
  * box then shows. Its joints are joints[palette_first] on, as a world moby's; `width` x `height`
@@ -159,6 +166,10 @@ typedef struct openrac_gs_world {
      * thread works ShrubProc's fades and billboards out from them and its own view. */
     const openrac_gs_shrub_static *shrub_static;
     uint32_t shrub_static_count;
+    /* What the wind moves of the level, written once a level as the shrubs above; the game's count of
+     * frames, which the wind goes by. */
+    const openrac_gs_sway *sway;
+    uint32_t sway_count, wind;
     /* The game's fog (UpdateFog, the view context's +0x218): its colour (0x00RRGGBB), the depths
      * it starts and ends at (game units x 1024) and the GS fog value F at each (255: none). */
     uint32_t own_count;

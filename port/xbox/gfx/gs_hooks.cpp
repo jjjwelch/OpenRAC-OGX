@@ -1486,6 +1486,8 @@ extern "C" void openrac_gsview_frame(
             // never the one being filled.
             static std::vector<openrac::game::rac1::ShrubStatic> statics;
             static std::vector<openrac_gs_shrub_static> posted[2];
+            static std::vector<openrac::game::rac1::SwayInstance> swaying;
+            static std::vector<openrac_gs_sway> posted_sway[2];
             static int posted_level = -1000, posted_slot = 0;
             static std::size_t posted_count = 0;
             if (n != 0 && (posted_level != g_world.level || posted_count != n)) {
@@ -1502,6 +1504,13 @@ extern "C" void openrac_gsview_frame(
                         out[i] = openrac_gs_shrub_static{in.draw_distance, in.x, in.y, in.z, in.width, in.height,
                                                          in.offset, in.fade, in.billboard, {0, 0}};
                     }
+                    openrac::game::rac1::sway_instances(
+                        std::span<const std::uint8_t>(ram, ram_size), openrac::game::rac1::rac1_addresses("rac1-pal", place),
+                        g_world.level, swaying
+                    );
+                    auto& wind = posted_sway[posted_slot];
+                    wind.clear();
+                    for (const auto& s : swaying) wind.push_back(openrac_gs_sway{s.index, s.phase, s.mode, s.tie, {0, 0}});
                     posted_level = g_world.level;
                     posted_count = n;
                 }
@@ -1509,6 +1518,12 @@ extern "C" void openrac_gsview_frame(
             const bool posted_ok = posted_level == g_world.level && posted_count == n && n <= OPENRAC_GS_SHRUBS;
             g_world.shrub_static = posted_ok ? posted[posted_slot].data() : nullptr;
             g_world.shrub_static_count = posted_ok ? static_cast<std::uint32_t>(n) : 0;
+            g_world.sway = posted_ok ? posted_sway[posted_slot].data() : nullptr;
+            g_world.sway_count = posted_ok ? static_cast<std::uint32_t>(posted_sway[posted_slot].size()) : 0;
+            {
+                const std::uint32_t at = openrac::game::rac1::sway_frame_counter(g_world.level);
+                if (at + 4 <= ram_size) std::memcpy(&g_world.wind, ram + at, 4);
+            }
             g_spent_shrubs += cycles() - s0;
         }
         for (int i = 0; i < 3; ++i) {

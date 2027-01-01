@@ -261,6 +261,7 @@ xbox/platform/music_xbox.c
 xbox/platform/sfx_xbox.c
 xbox/game/glints.c
 xbox/game/wide.c
+xbox/platform/video_signal.c
 xbox/game/fastmath.c
 xbox/game/particles.c
 xbox/game/level_ticks.c

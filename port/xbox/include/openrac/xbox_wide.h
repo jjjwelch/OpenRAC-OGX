@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (c) 2026 the OpenRAC contributors
  *
- * The widescreen picture (xbox/game/wide.c): 16:9, sent as the console sends one, 640 pixels that
- * the television widens by a third. The world is seen a third wider; the game's own 2D drawing is made for 4:3 and is
+ * The widescreen picture (xbox/game/wide.c): 16:9, 640 pixels
+ * that the signal (xbox_video.h) or the television widens by a third. The world is seen a third wider; the game's own 2D drawing is made for 4:3 and is
  * drawn narrower by as much, in the middle, its HUD out at the sides. */
 #ifndef OPENRAC_XBOX_WIDE_H
 #define OPENRAC_XBOX_WIDE_H
@@ -17,7 +17,7 @@ extern "C" {
 /* What the picture gains at each side, in the game's pixels (512 across at 4:3). */
 #define OPENRAC_XBOX_WIDE_SIDE 85
 
-/* 1: 16:9. The camera options' row, kept in T:\display.ini; the dashboard's setting until there is one. */
+/* 1: 16:9. The Video page's row (Options on the boot menu), kept in T:\display.ini; the dashboard's setting until there is one. */
 extern volatile int openrac_xbox_wide;
 int openrac_xbox_wide_load(void);          /* storage.c: -1 none kept */
 void openrac_xbox_wide_keep(int on);       /* storage.c */

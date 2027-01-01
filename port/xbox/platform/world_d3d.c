@@ -6642,6 +6642,118 @@ static void chip_report(void) {
     g_chip_pictures = 0;
 }
 
+/* ---- The wind ----
+ * The level's swaying trees and shrubs (xbox_gs.h openrac_gs_sway) lean as TieProc and ShrubProc lean them
+ * (assets/geometry/shrub.cpp wind_sway): every column of the instance's matrix is sheared by its height,
+ * in the drawing's own copy, a tie's simpler meshes' with it. Only those within 77 units sway. */
+#define SWAY_REACH 6000.0f /* squared */
+typedef struct Sway {
+    float at[3];     /* where it stands (here too, so that the many out of reach cost no look at theirs) */
+    uint32_t ii[3];  /* the instance and its level-of-detail copies, ~0 for none */
+    uint32_t phase;
+    uint8_t whole, leans;
+    float keep[6];   /* the matrix's x and y as the level file has them */
+} Sway;
+static Sway *g_sway;
+static uint32_t g_sway_count, g_sway_level = ~0u;
+static const openrac_gs_sway *g_sway_from;
+static float g_sway_sine[256];
+
+static void lean(Sway *s, float x, float y) {
+    int k, c;
+    for (k = 0; k < 3; ++k) {
+        float *m;
+        if (s->ii[k] == ~0u)
+            continue;
+        m = g_w.instances[s->ii[k]].matrix;
+        for (c = 0; c < 3; ++c) {
+            m[c * 4] = s->keep[c * 2] + x * m[c * 4 + 2];
+            m[c * 4 + 1] = s->keep[c * 2 + 1] + y * m[c * 4 + 2];
+        }
+    }
+    s->leans = x != 0.0f || y != 0.0f;
+}
+
+static void sway_begin(const openrac_gs_world *c) {
+    uint32_t i, k, n[2] = {0, 0}, *of[2];
+    g_sway_from = c->sway;
+    g_sway_level = (uint32_t)c->level;
+    g_sway_count = 0;
+    free(g_sway);
+    g_sway = NULL;
+    if (!c->sway || c->sway_count == 0)
+        return;
+    for (i = 0; i < 256; ++i)
+        g_sway_sine[i] = (float)(int)(-127.0 * sin(6.283185307179586 * i / 256.0)) / 128.0f;
+    /* The nth tie and the nth shrub, in the game's order, which the level file keeps. */
+    of[0] = (uint32_t *)malloc((g_w.h.instances.count + 1) * 8);
+    g_sway = (Sway *)malloc(c->sway_count * sizeof *g_sway);
+    if (!of[0] || !g_sway) {
+        free(of[0]);
+        return;
+    }
+    of[1] = of[0] + g_w.h.instances.count + 1;
+    for (i = 0; i < g_w.h.instances.count; ++i)
+        if (g_w.instances[i].kind == 1 || g_w.instances[i].kind == 2) {
+            const int shrub = g_w.instances[i].kind == 2;
+            of[shrub][n[shrub]++] = i;
+        }
+    for (i = 0; i < c->sway_count; ++i) {
+        const openrac_gs_sway *from = &c->sway[i];
+        Sway *s = &g_sway[g_sway_count];
+        const XlvInstance *in;
+        uint32_t tie;
+        if (from->index >= n[!from->tie])
+            continue;
+        s->ii[0] = of[!from->tie][from->index];
+        s->ii[1] = s->ii[2] = ~0u;
+        in = &g_w.instances[s->ii[0]];
+        tie = in->pad[0] | (uint32_t)in->pad[1] << 8 | (uint32_t)in->pad[2] << 16;
+        if (from->tie && in->first_colour == LOD_COLOURS && tie != 0)
+            for (k = 0; k < 2; ++k)
+                if (g_w.lods[tie - 1].ii[k] != s->ii[0] && g_w.lods[tie - 1].ii[k] != s->ii[1])
+                    s->ii[1 + k] = g_w.lods[tie - 1].ii[k];
+        for (k = 0; k < 3; ++k) {
+            s->at[k] = in->matrix[12 + k];
+            s->keep[k * 2] = in->matrix[k * 4];
+            s->keep[k * 2 + 1] = in->matrix[k * 4 + 1];
+        }
+        s->phase = from->phase;
+        s->whole = from->mode >= 2;
+        s->leans = 0;
+        ++g_sway_count;
+    }
+    free(of[0]);
+    log_line("world: the wind moves %d of the level's %d trees and %d shrubs", (int)g_sway_count, (int)n[0], (int)n[1]);
+}
+
+static void sway(const openrac_gs_world *c) {
+    const uint32_t tick = c->wind;
+    uint32_t i;
+    if (g_sway_level != (uint32_t)c->level || g_sway_from != c->sway) {
+        /* The same level's again: as the file has them first. */
+        if (g_sway_level == (uint32_t)c->level)
+            for (i = 0; i < g_sway_count; ++i)
+                lean(&g_sway[i], 0.0f, 0.0f);
+        sway_begin(c);
+    }
+    for (i = 0; i < g_sway_count; ++i) {
+        Sway *s = &g_sway[i];
+        const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]}, d2 = dot3(d, d);
+        if (d2 > SWAY_REACH) {
+            if (s->leans)
+                lean(s, 0.0f, 0.0f);
+        } else {
+#define SINE(n) g_sway_sine[(n) & 255]
+            const uint32_t u = s->phase * 67u + tick, w = s->phase * 123u + tick + (s->whole ? tick : 0u);
+            const float much = (1.0f - d2 / SWAY_REACH) * (s->whole ? 1.0f : 0.5f);
+            const float gust = (SINE(u) * SINE(u >> 1) * 0.2f + 0.8f) * 0.1f;
+            lean(s, (SINE(w + 0x40) * 0.02f + gust) * much, SINE(w >> 1) * 0.02f * much);
+#undef SINE
+        }
+    }
+}
+
 void openrac_xbox_world_render(const openrac_gs_world *c) {
     PHASE("world: drawing");
     static const DWORD decl[] = {
@@ -6696,6 +6808,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     if (!g_decl_colours && FAILED(D3DDevice_CreateVertexShader(decl, NULL, &g_decl_colours, 0)))
         g_decl_colours = 0;
     blocks_begin();
+    sway(c);
 
     /* The view (game space to the camera's: x right, y up, z forward) and the projection. */
     {
