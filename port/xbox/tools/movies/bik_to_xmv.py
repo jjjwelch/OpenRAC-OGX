@@ -68,6 +68,7 @@ def main():
     ap.add_argument('--bitrate', default='4500k')
     ap.add_argument('--qmin', type=int, default=3)
     ap.add_argument('--splice', action='store_true')
+    ap.add_argument('--picture', help="the same movie made 16:9: its picture instead of the HD movie's, whose curve it gets")
     ap.add_argument('--own-sound', action='store_true', help="the HD movie's sound, as loud as the PS2's: for one that runs at a "
                     "slightly other speed (the making-of, half a second apart by its end)")
     ap.add_argument('--pss-audio', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pss_audio'))
@@ -85,6 +86,8 @@ def main():
     tone = "format=rgb48le,curves=all='" + ' '.join(f'{x:.4f}/{y:.4f}' for x, y in c) + "'," if c else ''
     picture = f'[0:v]fps={FPS},scale={W}:{H}:flags=lanczos+accurate_rnd,{tone}format=yuv420p,setsar=1[hd]'
     graph, inputs, out = picture, hd_args, '[hd]'
+    if a.picture:
+        inputs = ['-i', a.picture]
     if a.splice:
         graph += (f';[1:v]fps={FPS},trim=end={before},scale={W}:{H}:flags=lanczos,format=yuv420p,setsar=1[first]'
                   ';[first][hd]concat=n=2:v=1[all]')

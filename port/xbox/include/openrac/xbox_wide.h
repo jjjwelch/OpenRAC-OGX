@@ -21,6 +21,8 @@ extern "C" {
 extern volatile int openrac_xbox_wide;
 int openrac_xbox_wide_load(void);          /* storage.c: -1 none kept */
 void openrac_xbox_wide_keep(int on);       /* storage.c */
+/* 1 while a movie made 16:9 plays (D:\data\xbox\movies_wide): it fills the picture (gs_d3d.c). */
+extern volatile int openrac_xbox_movie_wide;
 
 /* Written into the game's 2D list (a NOP's value: the kind in the top 16 bits), read by gfx/gs_view.cpp. */
 enum {

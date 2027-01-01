@@ -773,6 +773,8 @@ static int picture_upload(const Upload *u) {
 
 static Target g_targets[16];
 
+volatile int openrac_xbox_movie_wide;
+
 /* The snapshot (OPENRAC_GS_SNAPSHOT): the screen's picture when the game last read its frame
  * buffer back, copied from the front buffer by the next frame drawn. */
 void openrac_xbox_log_info(const char *text); /* xbox_main.cpp */
@@ -1570,7 +1572,7 @@ int openrac_xbox_gs_render(void *device) {
             continue;
         }
 
-        const int movie_narrower = openrac_xbox_wide && on_screen && d->texture && d->texture == g_picture_id;
+        const int movie_narrower = openrac_xbox_wide && !openrac_xbox_movie_wide && on_screen && d->texture && d->texture == g_picture_id;
         float farthest = 1.0f;
         for (k = 0; k < d->count; ++k) {
             const openrac_gs_vertex *s = &g_now.v[d->first + k];
