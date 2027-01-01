@@ -58,6 +58,25 @@ The file, little-endian (version 3):
            from -1 to 1) and alpha 0 where the moby glows (else 255), its lighting worked out as it
            is drawn; and each of its submeshes uses at most SKIN_JOINTS joints, in the first three
            places of a skin
+
+With --lods DISC (the game's disc image) each level also gets level_NN.lod: the ties' three levels of
+detail as the disc has them, with equal vertices merged. The PS2 draws a tie nearer than its class's
+mid distance with the first, nearer than its far distance with the second and beyond with the third
+(often empty), and moves the vertices of the first two towards the next on the way
+(port/renderer/world/tie_lod.h). The Xbox then draws those in place of the .xlv's ties (--lods-only
+writes the .lod files alone; they go with the .xlv files of the same export). Little-endian:
+
+  header   "OXLD", u32 version (1), u32 level, u32 instances and u32 textures of the .xlv, then for classes,
+           meshes, submeshes, vertices, deltas, blends, slots, indices, ties, palettes: u32 count,
+           u32 offset
+  class    u32 mesh in the .xlv, u32 mesh[3] (0xFFFFFFFF: nothing to draw), f32 near, mid, far, f32 move[2]
+           (what a delta of 1.0 is in the first and the second, 0: no vertex moves), f32 centre[3]
+  mesh, submesh, vertex, index: as the .xlv's, the numbers from the start of this file's own
+  delta    u32 per vertex: how far it moves, x and y in 11 bits and z in 10, signed
+  blend    u8[2] per vertex: the two light slots whose colours it blends towards (not used yet)
+  slot     u8 per vertex: its light slot
+  tie      u32 instance in the .xlv, u32 class
+  palette  u32[64] per tie: its colour for each light slot (0xAARRGGBB)
 """
 
 import io
@@ -452,7 +471,149 @@ def palette_colours(slots, palette):
     return np.concatenate(parts) if parts else None
 
 
-def convert(level_dir, out_dir):
+def align(n):
+    return (n + 15) & ~15
+
+
+def cache_order(tris, cache=14):
+    """A mesh's triangles in an order that finds more of their vertices in the chip's cache of the last
+    few (Forsyth's greedy way: the next is the one whose vertices were used last and are needed least)."""
+    tris = [tuple(t) for t in tris.tolist()]
+    users = {}
+    for k, t in enumerate(tris):
+        for v in t:
+            users.setdefault(v, set()).add(k)
+    place = {}
+
+    def worth(v):
+        left = len(users[v])
+        if not left:
+            return 0.0
+        at = place.get(v, -1)
+        return (0.0 if at < 0 else 0.75 if at < 3 else (1.0 - (at - 3) / (cache - 3)) ** 1.5) + 2.0 / left**0.5
+
+    value = {v: worth(v) for v in users}
+    left, recent, out = set(range(len(tris))), [], []
+    while left:
+        near = {k for v in recent for k in users[v]}
+        k = max(near or left, key=lambda k: (sum(value[v] for v in tris[k]), -k))
+        left.discard(k)
+        out.append(tris[k])
+        for v in set(tris[k]):
+            users[v].discard(k)
+        old = recent
+        recent = list(dict.fromkeys(tris[k])) + [v for v in recent if v not in tris[k]]
+        recent, gone = recent[:cache], recent[cache:]
+        for v in gone:
+            place.pop(v, None)
+        for at, v in enumerate(recent):
+            place[v] = at
+        for v in {*recent, *old}:
+            value[v] = worth(v)
+    return np.array(out, np.uint32)
+
+
+def write_lods(w, disc, level, mesh_of_class, ties, out):
+    """level_NN.lod (the top of this file) for the level `w` has."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "extractor"))
+    import level as levels
+    from ties import tie_mesh
+
+    world = levels.load_title(disc, disc.survey()) if level == 99 else levels.load_flight(disc, disc.survey()) \
+        if level == 98 else levels.load_level(disc, disc.survey()["levels"][level])
+    classes, meshes, submeshes, class_at = [], [], [], {}
+    vertices, deltas, blends, slots, indices = [], [], [], [], []
+    nv = ni = 0
+    for entry in world.table(0x20, 32):
+        start, number = struct.unpack_from("<II", entry)
+        if number not in mesh_of_class:
+            continue
+        data = world.block(start)
+        of, move = [], []
+        surface = {}  # a face's texture: the .xlv's texture and alpha, from the .xlv's own mesh of the class
+        first, count = w.meshes[mesh_of_class[number]][:2]
+        for lod in range(3):
+            mesh = tie_mesh(data, entry[16:32], f"tie_{number}", lod=lod)
+            if lod == 0:
+                if len(mesh.faces) != count:
+                    raise SystemExit(f"tie {number}: {len(mesh.faces)} surfaces on the disc, {count} in the export")
+                surface = {key: w.submeshes[first + k][4:6] for k, key in enumerate(mesh.faces)}
+            if not mesh.triangles:
+                of.append(0xFFFFFFFF)
+                move.append(0.0)
+                continue
+            far = max(abs(d) for delta, _ in mesh.morphs for d in delta)
+            sub_first, points = len(submeshes), []
+            for key, faces in mesh.faces.items():
+                at, tris = {}, []
+                for face in faces:
+                    t = [at.setdefault((mesh.positions[v], mesh.uvs[v], mesh.light_slots[v], mesh.morphs[v]), len(at))
+                         for v in face]
+                    if len({tuple(mesh.positions[v]) for v in face}) == 3:
+                        tris.append(t)
+                if not tris:
+                    continue
+                tris = np.array(tris, np.uint32)
+                texture, alpha = surface[key]
+                if alpha != 2:
+                    tris = cache_order(tris)
+                # The vertices in the order the triangles first use them.
+                used, where, back = np.unique(tris.reshape(-1), return_index=True, return_inverse=True)
+                order = np.argsort(where)
+                rank = np.empty(len(order), np.uint32)
+                rank[order] = np.arange(len(order), dtype=np.uint32)
+                keys = list(at)
+                chosen = [keys[v] for v in used[order]]
+                verts = np.zeros(len(chosen), dtype=[("p", "<f4", 3), ("c", "<u4"), ("t", "<f4", 2)])
+                verts["p"] = [k[0] for k in chosen]
+                verts["c"] = 0x80808080
+                verts["t"] = [k[1] for k in chosen]
+                d = np.array([k[3][0] for k in chosen], np.float64) / (far or 1.0)
+                d = np.rint(d * np.array([1023, 1023, 511])).astype(np.int64)
+                deltas.append(((d[:, 0] & 2047) | (d[:, 1] & 2047) << 11 | (d[:, 2] & 1023) << 22).astype("<u4"))
+                blends.append(np.array([k[3][1] for k in chosen], np.uint8))
+                slots.append(np.array([k[2] for k in chosen], np.uint8))
+                submeshes.append((nv, len(chosen), ni, tris.size, texture, alpha))
+                vertices.append(verts)
+                indices.append(rank[back].astype("<u2"))
+                points.append(verts["p"])
+                nv += len(chosen)
+                ni += tris.size
+            allp = np.concatenate(points)
+            centre = (allp.min(0) + allp.max(0)) / 2
+            of.append(len(meshes))
+            move.append(far)
+            meshes.append((sub_first, len(submeshes) - sub_first, *centre.tolist(),
+                           float(np.sqrt(((allp - centre) ** 2).sum(1).max()))))
+        class_at[number] = len(classes)
+        classes.append((mesh_of_class[number], *of, *struct.unpack_from("<3f", data, 0x10), *move[:2],
+                        *struct.unpack_from("<3f", data, 0x30)))
+    ties = [(k, class_at[number], palette) for k, number, palette in ties if number in class_at]
+    palettes = np.array([p for _, _, p in ties], np.uint32).reshape(-1, 64)
+    palettes = (palettes & 0xFF00FF00) | ((palettes & 0xFF) << 16) | ((palettes >> 16) & 0xFF)
+
+    def joined(parts):
+        return b"".join(p.tobytes() for p in parts)
+
+    sections = [
+        (len(classes), b"".join(struct.pack("<4I8f", *c) for c in classes)),
+        (len(meshes), b"".join(struct.pack("<II4f", *m) for m in meshes)),
+        (len(submeshes), b"".join(struct.pack("<IIIIhBB", *s, 0) for s in submeshes)),
+        (nv, joined(vertices)), (nv, joined(deltas)), (nv, joined(blends)), (nv, joined(slots)), (ni, joined(indices)),
+        (len(ties), b"".join(struct.pack("<II", k, c) for k, c, _ in ties)),
+        (len(ties), palettes.astype("<u4").tobytes()),
+    ]
+    at = align(20 + 8 * len(sections))
+    head, body = struct.pack("<4s4I", b"OXLD", 1, level, len(w.instances), len(w.textures)), b""
+    for count, blob in sections:
+        head += struct.pack("<II", count, at + len(body))
+        body += blob + b"\0" * (align(len(blob)) - len(blob))
+    out.write_bytes(head + b"\0" * (at - len(head)) + body)
+    print(f"level {level:02d}: {len(classes)} ties in up to three levels of detail, {len(ties)} placed: {out} "
+          f"({(at + len(body)) / 2**20:.1f} MB)")
+
+
+def convert(level_dir, out_dir, disc=None, lods_only=False):
     manifest = json.loads((level_dir / "manifest.json").read_text())
     placements = json.loads((level_dir / "placements.json").read_text())
     level = int(manifest["level"])
@@ -500,6 +661,7 @@ def convert(level_dir, out_dir):
         w.instance(mesh, "terrain", matrix, occlusion=terrain_word(node.get("name", "")))
 
     # The ties and the shrubs, each with its palette resolved per vertex.
+    tie_meshes, placed = {}, []  # for the levels of detail: class -> mesh; each instance, its class and palette
     for kind, key in (("tie", "ties"), ("shrub", "shrubs")):
         classes = manifest["classes"].get(kind, {})
         for inst in placements.get(key, []):
@@ -507,6 +669,9 @@ def convert(level_dir, out_dir):
             if not cls or not cls.get("mesh"):
                 continue
             mesh, slots = w.class_mesh(cls["mesh"])
+            if kind == "tie" and len(inst.get("colours") or []) == 64:
+                tie_meshes[int(inst["class"])] = mesh
+                placed.append((len(w.instances), int(inst["class"]), inst["colours"]))
             colours = palette_colours(slots, inst["colours"]) if inst.get("colours") else None
             billboard = None
             if kind == "shrub" and (cls.get("billboard") or {}).get("mesh"):
@@ -534,6 +699,10 @@ def convert(level_dir, out_dir):
     r, g, b = (sky.get("background") or [0, 0, 0])[:3]
     background = 0xFF000000 | (r << 16) | (g << 8) | b
 
+    if disc is not None and placed:
+        write_lods(w, disc, level, tie_meshes, placed, out_dir / f"level_{level:02d}.lod")
+    if lods_only:
+        return
     out = out_dir / f"level_{level:02d}.xlv"
     size = w.write(out, level, background)
     print(
@@ -550,6 +719,8 @@ def main():
     parser.add_argument("out", type=Path)
     parser.add_argument("--no-dxt", action="store_true", help="16-bit textures, not DXT")
     parser.add_argument("--level", type=int, action="append", help="a level to convert (repeatable; default: all)")
+    parser.add_argument("--lods", type=Path, metavar="DISC", help="also level_NN.lod, from the game's disc image")
+    parser.add_argument("--lods-only", action="store_true", help="with --lods: only those")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     dirs = sorted(p for p in args.export.glob("level_*") if (p / "manifest.json").exists())
@@ -557,8 +728,14 @@ def main():
         dirs = [p for p in dirs if int(p.name.split("_")[1]) in args.level]
     if not dirs:
         sys.exit(f"no exported levels in {args.export}")
+    disc = None
+    if args.lods:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "extractor"))
+        from disc import Disc
+
+        disc = Disc(args.lods)
     for d in dirs:
-        convert(d, args.out)
+        convert(d, args.out, disc, args.lods_only)
 
 
 if __name__ == "__main__":

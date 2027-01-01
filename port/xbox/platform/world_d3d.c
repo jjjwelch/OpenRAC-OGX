@@ -66,14 +66,35 @@ struct WordCull { /* 32 bytes: a line of the processor's cache */
     float centre[3], radius, reach; /* reach: the draw distance plus the radius, squared; 0: none */
     uint32_t ii;
     uint32_t colours;               /* 1: it has its own colours (colour_stream_first) */
-    uint32_t spare;
+    uint32_t lod;                   /* its place in lods plus 1, 0 for none */
 };
 typedef struct {
     uint32_t class_id, mesh;
     float scale;
     uint32_t first_skin; /* 0xFFFFFFFF: not skinned */
 } XlvMobyClass;
+/* level_NN.lod (make_levels.py --lods): the ties' three levels of detail. Its meshes, submeshes and
+ * vertices are as the level file's, numbered from its own start. */
+typedef struct {
+    char magic[4]; /* OXLD */
+    uint32_t version, level, instances, textures; /* the last two the level file's, to tell they go together */
+    struct { uint32_t count, offset; } classes, meshes, submeshes, vertices, deltas, blends, slots, indices, ties,
+        palettes;
+} LodHeader;
+struct LodClass {
+    uint32_t mesh, of[3]; /* the level file's mesh, and the three that stand for it (~0: nothing to draw) */
+    float near_to, mid_to, far_to, move[2], centre[3];
+};
 #pragma pack(pop)
+#define LOD_COLOURS 0xFFFFFFFEu /* an instance's first_colour: its colours are made from its palette */
+/* A tie with its levels of detail. */
+struct TieLod { /* 32 bytes */
+    float centre[3]; /* its class's, in the world: the PS2 goes by this one's depth */
+    uint32_t ii[2];  /* the instances that stand for it in the second and the third (~0: nothing) */
+    uint32_t cls;
+    uint32_t base;   /* its instance, the first */
+    uint32_t lit;    /* the picture a point light last lit it in: those pieces are the first level's */
+};
 
 void openrac_xbox_log_info(const char *text); /* xbox/platform/xbox_main.cpp */
 extern volatile const char *openrac_xbox_render_phase; /* console.c: the step, for the watchdog */
@@ -92,6 +113,14 @@ static struct {
     D3DTexture **textures; /* per texture, NULL when it failed */
     uint8_t *tex_flags;
     D3DPalette **palettes; /* of the textures of 256 colours (format 6: the skies), else NULL */
+    /* The ties' levels of detail (lods_open). The instances that stand for a tie further off come after
+     * the level's h.instances.count, all_instances in all. */
+    LodHeader lh;
+    struct LodClass *lod_classes;
+    struct TieLod *lods;
+    uint32_t lod_first_mesh, lod_first_sub, all_instances;
+    uint8_t **sub_m;                /* per submesh: how far each vertex moves towards the next level (4 bytes) */
+    D3DVertexBuffer *sub_morph;     /* their streams */
     uint8_t **sub_v;                /* per submesh: its vertices (24 bytes each), where the chip reads them */
     uint8_t **inst_c;               /* per instance: its colours (4 bytes a vertex), or NULL */
     void **chunks;                  /* the blocks both are in (chunks_load) */
@@ -111,7 +140,7 @@ static struct {
     /* The first pass's part of word_list is in the order of the visibility words' bits: where each
      * bit's start, and in the last place those of no bit (always looked at). NULL: in no order. */
     uint32_t *word_bits;
-    struct WordSeen { uint32_t ii, colours; D3DPushBuffer *pb; } *word_seen; /* this frame's (words_seen) */
+    struct WordSeen { uint32_t ii, colours; float k; } *word_seen; /* this frame's (words_seen) */
     uint32_t *sky_list, sky_list_count; /* the sky's instances */
     uint32_t *shrub_of;             /* per instance: its number among the level's shrubs, ~0 for none */
     uint32_t shrub_total;           /* the level's shrubs, in the game's order */
@@ -164,22 +193,18 @@ static struct {
     } *cells;
     uint32_t cell_count;
     uint32_t cell_bytes;    /* the buffers' total size */
-    /* Each static instance recorded on its own (build_instance_buffers): its draws (matrix,
-     * states, indices) as a command buffer the frame runs, instead of drawing it piece by piece
-     * (each piece's indices copied into the chip's queue: Veldin's 2,000-3,400 draws a frame).
-     * NULL: drawn directly. The buffers sit one after another in inst_mem. */
-    D3DPushBuffer **inst_pb;
-    D3DPushBuffer *inst_headers;
-    void **inst_mem;        /* the blocks (INST_CHUNK each, or one instance's own when bigger) */
-    uint32_t inst_chunks;
-    uint32_t inst_bytes, inst_recorded, inst_shared;
-    uint8_t *inst_own;      /* per instance: its buffer is its mesh's, shared (position set before) */
-    uint8_t *inst_gone;     /* per instance: its buffer was let go (give_back), to be recorded again */
-    uint32_t inst_gone_count, inst_next; /* how many are; where in inst_order that has come to */
-    uint32_t *inst_order;   /* the word list by size, the order of recording */
-    D3DPushBuffer **inst_mesh_pb; /* per mesh and kind: its shared buffer */
+    /* The static level's models as command blocks (block_run). */
+    struct Block *blocks;
+    uint32_t block_count, block_cap;
+    uint32_t *block_last;    /* per model (block_key): the copy used last, ~0 for none */
+    uint8_t *block_want;     /* per model: an instance draws it, and it can be recorded */
+    uint32_t block_gone, block_next_key; /* some were let go (give_back); how far recording them again is */
     D3DPushBuffer inst_tmpl; /* an empty buffer's header */
-    uint8_t *inst_fill;     /* the block being filled, how far, and its size */
+    void *inst_mem[256];     /* the pieces of memory the blocks are in */
+    uint32_t piece_used[256]; /* the picture each was last drawn from in */
+    uint32_t inst_chunks, inst_bytes, first_pieces; /* the first of them have the models' first blocks: kept */
+    uint32_t block_free, filling; /* the first free place in blocks (a list by next, ~0 its end); the piece being filled */
+    uint8_t *inst_fill;      /* the piece being filled, how far, and its size */
     uint32_t inst_at, inst_room;
 } g_w = {-1};
 
@@ -208,6 +233,7 @@ static DWORD g_tint; /* 0: none; else the colour the next draws are tinted with 
  * view and projection in c4-c7 (rows for column vectors), the fog's line in c10. Two handles: colours
  * from the vertices (stream 0), or an instance's own (stream 1). */
 static DWORD g_shader_own, g_shader_inst, g_shader_posed;
+static DWORD g_shader_morph; /* g_shader_inst, each vertex part of its way to the next level of detail */
 static int g_shader_tried;
 /* The shader for the level's meshes. Its length is the chip's time: the scenery and the mobys are 100,000s of
  * vertices a picture, few pixels each (boot146's timings: 8 to 20 ms of a picture's 15 to 28). Until then
@@ -219,6 +245,25 @@ static const char kShader[] =
     "dp4 r0.x, v0, c0\n"
     "dp4 r0.y, v0, c1\n"
     "dp4 r0.z, v0, c2\n"
+    "dph oPos.x, r0, c4\n"
+    "dph oPos.y, r0, c5\n"
+    "dph oPos.z, r0, c6\n"
+    "dph oPos.w, r0, c7\n"
+    "mad r4.x, r12.w, c10.x, c10.y\n"
+    "max r4.x, r4.x, c10.z\n"
+    "min oFog.x, r4.x, c10.w\n"
+    "mov oD0, v3\n"
+    "mov oT0, v9\n";
+/* The same for a tie on its way to the next level of detail: each vertex moved by its own way there (v1)
+ * times how far along the tie is (c3.x). (In two steps: one step can read one of a vertex's inputs, and the
+ * assembler says nothing of a second.) */
+static const char kShaderMorph[] =
+    "xvs.1.1\n"
+    "mul r1.xyz, v1, c3.x\n"
+    "add r1.xyz, r1, v0\n"
+    "dph r0.x, r1, c0\n"
+    "dph r0.y, r1, c1\n"
+    "dph r0.z, r1, c2\n"
     "dph oPos.x, r0, c4\n"
     "dph oPos.y, r0, c5\n"
     "dph oPos.z, r0, c6\n"
@@ -454,6 +499,10 @@ static void unload(void) {
     free(g_w.chunks);
     free(g_w.chunk_size);
     free(g_w.sub_v);
+    free(g_w.sub_m);
+    free(g_w.sub_morph);
+    free(g_w.lods);
+    free(g_w.lod_classes);
     free(g_w.inst_c);
     free(g_w.indices);
     free(g_w.meshes);
@@ -503,17 +552,11 @@ static void unload(void) {
         XPhysicalFree(g_w.sky_mem);
     free(g_w.visible);
     free(g_w.moby_classes);
-    free(g_w.inst_pb);
-    free(g_w.inst_own);
-    free(g_w.inst_headers);
-    free(g_w.inst_gone);
-    free(g_w.inst_order);
-    free(g_w.inst_mesh_pb);
-    if (g_w.inst_mem) {
-        for (i = 0; i < g_w.inst_chunks; ++i)
-            XPhysicalFree(g_w.inst_mem[i]);
-        free(g_w.inst_mem);
-    }
+    for (i = 0; i < g_w.inst_chunks; ++i)
+        XPhysicalFree(g_w.inst_mem[i]);
+    free(g_w.blocks);
+    free(g_w.block_last);
+    free(g_w.block_want);
     if (g_w.cells) {
         for (i = 0; i < g_w.cell_count; ++i) {
             if (g_w.cells[i].far_pb)
@@ -541,52 +584,29 @@ int openrac_xbox_world_ready(int number) {
     return g_w.number == number || g_w.failed == number + 1;
 }
 
-/* Whether a command buffer is in one of the blocks from the `from`-th on. */
-static int in_blocks(const D3DPushBuffer *pb, uint32_t from) {
-    const uint32_t at = (uint32_t)pb->Data & 0x0FFFFFFFu;
-    uint32_t k;
-    for (k = from; k < g_w.inst_chunks; ++k) {
-        const uint32_t start = (uint32_t)(uintptr_t)g_w.inst_mem[k] & 0x0FFFFFFFu;
-        if (at >= start && at < start + (uint32_t)XPhysicalSize(g_w.inst_mem[k]))
-            return 1;
-    }
-    return 0;
-}
-
-/* Memory is short: at least `bytes` of the instances' command buffers go, the last recorded (the
- * biggest) first, and those instances are drawn directly until there is room to record them again
- * (openrac_xbox_world_remake). They took all but 4 MB of
- * what a level leaves, and the menu that leaves Kerwan wants over 3 (boot116 ended there: the
- * second time round the memory ran out). Returns the bytes let go. Render thread, between frames. */
+/* Memory is short: at least `bytes` of the models' blocks go, the last made first, and what has none is
+ * drawn directly until there is room to record it again (openrac_xbox_world_remake): the menu that leaves
+ * Kerwan wants over 3 MB (boot116 ended there). Returns the bytes let go. Render thread, between frames. */
+static uint32_t piece_drop(uint32_t piece);
 uint32_t openrac_xbox_world_give_back(uint32_t bytes) {
-    uint32_t i, k, from = g_w.inst_chunks, freed = 0, undone = 0;
-    if (!g_w.inst_mem || !g_w.inst_pb || !g_w.inst_gone || from == 0)
+    uint32_t k, from = g_w.inst_chunks, freed = 0, dropped = 0;
+    if (!g_w.block_last || from == 0)
         return 0;
     D3DDevice_BlockUntilIdle();
     while (from > 0 && freed < bytes)
         freed += (uint32_t)XPhysicalSize(g_w.inst_mem[--from]);
-    for (i = 0; i < g_w.h.instances.count; ++i)
-        if (g_w.inst_pb[i] && in_blocks(g_w.inst_pb[i], from)) {
-            g_w.inst_pb[i] = NULL;
-            g_w.inst_own[i] = 0;
-            g_w.inst_gone[i] = 1;
-            ++undone;
-        }
-    for (i = 0; i < g_w.h.meshes.count * 2; ++i)
-        if (g_w.inst_mesh_pb[i] && in_blocks(g_w.inst_mesh_pb[i], from))
-            g_w.inst_mesh_pb[i] = NULL;
-    g_w.inst_gone_count += undone;
-    g_w.inst_recorded -= undone;
-    g_w.inst_next = 0;
+    for (k = from; k < g_w.inst_chunks; ++k) {
+        dropped += piece_drop(k);
+        XPhysicalFree(g_w.inst_mem[k]);
+    }
+    if (g_w.first_pieces > from)
+        g_w.first_pieces = from;
+    g_w.inst_chunks = from;
     g_w.inst_fill = NULL;
     g_w.inst_at = g_w.inst_room = 0;
-    for (k = from; k < g_w.inst_chunks; ++k) {
-        XPhysicalFree(g_w.inst_mem[k]);
-        g_w.inst_mem[k] = NULL;
-    }
-    g_w.inst_chunks = from;
-    log_line("world: memory short, %d KB of command buffers let go (%d instances drawn directly now), %d KB free",
-             (int)(freed / 1024), (int)undone, (int)(free_memory() / 1024));
+    g_w.block_next_key = 0;
+    log_line("world: memory short, %d KB of the models' blocks let go (%d of them), %d KB free", (int)(freed / 1024),
+             (int)dropped, (int)(free_memory() / 1024));
     return freed;
 }
 
@@ -1421,12 +1441,13 @@ static void sky_build(void) {
 /* The next items of the file from `offset`, in the order they come, given places in new blocks and
  * read. `bytes` of item k: size_of(k), 0 for one with none (its place NULL). */
 /* A submesh's own vertices: a glass one has another's. */
+static int of_lod(uint32_t k) { return g_w.lods && k >= g_w.lod_first_sub; }
 static uint32_t submesh_vertices(uint32_t k) { return g_w.submeshes[k].glass ? 0 : g_w.submeshes[k].vertices; }
-static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].glass ? 0 : g_w.submeshes[k].vertices * 24; }
+static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].glass || of_lod(k) ? 0 : g_w.submeshes[k].vertices * 24; }
 static uint32_t colours_of(uint32_t k) {
     const XlvInstance *in = &g_w.instances[k];
     uint32_t s, n = 0;
-    if (in->first_colour == 0xFFFFFFFFu || in->mesh >= g_w.h.meshes.count)
+    if (in->first_colour >= LOD_COLOURS || in->mesh >= g_w.h.meshes.count)
         return 0;
     for (s = 0; s < g_w.meshes[in->mesh].submeshes; ++s)
         n += g_w.submeshes[g_w.meshes[in->mesh].first_submesh + s].vertices;
@@ -1434,6 +1455,21 @@ static uint32_t colours_of(uint32_t k) {
 }
 static uint32_t vertices_at(uint32_t k) { return g_w.submeshes[k].first_vertex * 24; }
 static uint32_t colours_at(uint32_t k) { return g_w.instances[k].first_colour * 4; }
+
+/* How many vertices from submesh `k` on belong in one piece of memory: a mesh's together, for its block. */
+static uint32_t *g_together;
+static void together_done(void) {
+    free(g_together);
+    g_together = NULL;
+}
+static void together_make(void) {
+    uint32_t i, s;
+    together_done();
+    g_together = (uint32_t *)calloc(g_w.h.submeshes.count + 1, 4);
+    for (i = 0; g_together && i < g_w.h.meshes.count; ++i)
+        for (s = 0; s < g_w.meshes[i].submeshes; ++s)
+            g_together[g_w.meshes[i].first_submesh] += submesh_vertices(g_w.meshes[i].first_submesh + s);
+}
 
 static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t count, uint32_t cap,
                        uint32_t (*size_of)(uint32_t), uint32_t (*at_of)(uint32_t)) {
@@ -1468,6 +1504,9 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
                 from = at_of(k);
             else if (at_of(k) != from + used || used + n > room)
                 break;
+            else if (g_together && places != g_w.inst_c && g_together[k]
+                     && used + n / submesh_vertices(k) * g_together[k] > room)
+                break; /* the next piece has room for all of it (or it is bigger than a piece) */
             used += n;
         }
         end = k;
@@ -1486,19 +1525,255 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
     return 1;
 }
 
-static int chunks_load(HANDLE f) {
+/* ---- The ties' levels of detail (level_NN.lod) ---- */
+
+/* Opens it and puts its meshes, submeshes and instances after the level's, before anything is made of
+ * those. The level's own ties' meshes are left empty: the file's first level is the same, its equal
+ * vertices merged. The handle, or INVALID_HANDLE_VALUE without one (the level as it is). */
+static HANDLE lods_open(int number) {
+    char path[64];
+    HANDLE f;
+    XlvMesh *meshes = NULL;
+    XlvSubmesh *submeshes = NULL;
+    XlvInstance *instances = NULL;
+    uint32_t *ties = NULL, i, k, more = 0;
+    _snprintf(path, sizeof path, "D:\\data\\xbox\\level_%02d.lod", number);
+    f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (f == INVALID_HANDLE_VALUE) {
+        log_line("world: no D:\\data\\xbox\\level_%02d.lod: the scenery whole at any distance", number, 0, 0);
+        return f;
+    }
+    if (!read_at(f, 0, &g_w.lh, sizeof g_w.lh) || memcmp(g_w.lh.magic, "OXLD", 4) != 0 || g_w.lh.version != 1
+        || g_w.lh.level != (uint32_t)number || g_w.lh.instances != g_w.h.instances.count
+        || g_w.lh.textures != g_w.h.textures.count) {
+        log_line("world: level_%02d.lod does not go with this level's file (left out)", number, 0, 0);
+        goto none;
+    }
+    g_w.lod_classes = (struct LodClass *)alloc_read(f, g_w.lh.classes.offset, g_w.lh.classes.count * sizeof(struct LodClass));
+    ties = (uint32_t *)alloc_read(f, g_w.lh.ties.offset, g_w.lh.ties.count * 8);
+    if (!g_w.lod_classes || !ties)
+        goto none;
+    for (i = 0; i < g_w.lh.ties.count; ++i) {
+        const struct LodClass *c;
+        if (ties[i * 2] >= g_w.h.instances.count || ties[i * 2 + 1] >= g_w.lh.classes.count)
+            goto none;
+        c = &g_w.lod_classes[ties[i * 2 + 1]];
+        if (c->of[0] >= g_w.lh.meshes.count || g_w.instances[ties[i * 2]].mesh != c->mesh)
+            goto none;
+        more += (c->of[1] != ~0u) + (c->of[2] != ~0u);
+    }
+    meshes = (XlvMesh *)realloc(g_w.meshes, (g_w.h.meshes.count + g_w.lh.meshes.count) * sizeof *meshes);
+    if (meshes)
+        g_w.meshes = meshes;
+    submeshes = (XlvSubmesh *)realloc(g_w.submeshes, (g_w.h.submeshes.count + g_w.lh.submeshes.count) * sizeof *submeshes);
+    if (submeshes)
+        g_w.submeshes = submeshes;
+    instances = (XlvInstance *)realloc(g_w.instances, (g_w.h.instances.count + more) * sizeof *instances);
+    if (instances)
+        g_w.instances = instances;
+    g_w.lods = (struct TieLod *)calloc(g_w.lh.ties.count + 1, sizeof *g_w.lods);
+    if (!meshes || !submeshes || !instances || !g_w.lods
+        || !read_at(f, g_w.lh.meshes.offset, meshes + g_w.h.meshes.count, g_w.lh.meshes.count * sizeof *meshes)
+        || !read_at(f, g_w.lh.submeshes.offset, submeshes + g_w.h.submeshes.count, g_w.lh.submeshes.count * sizeof *submeshes))
+        goto none;
+    for (i = 0; i < g_w.lh.meshes.count; ++i)
+        meshes[g_w.h.meshes.count + i].first_submesh += g_w.h.submeshes.count;
+    for (i = 0; i < g_w.lh.classes.count; ++i)
+        for (k = 0; k < meshes[g_w.lod_classes[i].mesh].submeshes; ++k) {
+            XlvSubmesh *sub = &submeshes[meshes[g_w.lod_classes[i].mesh].first_submesh + k];
+            sub->vertices = sub->indices = 0;
+        }
+    g_w.lod_first_mesh = g_w.h.meshes.count;
+    g_w.lod_first_sub = g_w.h.submeshes.count;
+    g_w.h.meshes.count += g_w.lh.meshes.count;
+    g_w.h.submeshes.count += g_w.lh.submeshes.count;
+    for (i = 0; i < g_w.lh.ties.count; ++i) {
+        const struct LodClass *c = &g_w.lod_classes[ties[i * 2 + 1]];
+        XlvInstance *in = &instances[ties[i * 2]];
+        struct TieLod *l = &g_w.lods[i];
+        const float *m = in->matrix, *at = c->centre;
+        in->mesh = g_w.lod_first_mesh + c->of[0];
+        in->first_colour = LOD_COLOURS;
+        in->pad[0] = (uint8_t)(i + 1);
+        in->pad[1] = (uint8_t)((i + 1) >> 8);
+        in->pad[2] = (uint8_t)((i + 1) >> 16);
+        for (k = 0; k < 3; ++k)
+            l->centre[k] = m[k] * at[0] + m[4 + k] * at[1] + m[8 + k] * at[2] + m[12 + k];
+        l->cls = ties[i * 2 + 1];
+        l->base = ties[i * 2];
+        for (k = 0; k < 2; ++k) {
+            l->ii[k] = ~0u;
+            if (c->of[1 + k] >= g_w.lh.meshes.count)
+                continue;
+            l->ii[k] = g_w.all_instances;
+            instances[g_w.all_instances] = *in;
+            instances[g_w.all_instances++].mesh = g_w.lod_first_mesh + c->of[1 + k];
+        }
+    }
+    free(ties);
+    log_line("world: %d ties in up to three levels of detail, %d instances more for those further off",
+             (int)g_w.lh.ties.count, (int)(g_w.all_instances - g_w.h.instances.count), 0);
+    return f;
+none:
+    free(ties);
+    free(g_w.lods);
+    free(g_w.lod_classes);
+    g_w.lods = NULL;
+    g_w.lod_classes = NULL;
+    CloseHandle(f);
+    return INVALID_HANDLE_VALUE;
+}
+
+/* The level's indices, less those of the ties' meshes left empty, then the levels of detail's. */
+static uint16_t *lods_indices(HANDLE f, HANDLE lf) {
+    uint32_t k, n = 0, at = 0, run_from = 0, run = 0;
+    uint16_t *all;
+    for (k = 0; k < g_w.lod_first_sub; ++k)
+        n += g_w.submeshes[k].indices;
+    all = (uint16_t *)malloc((size_t)(n + g_w.lh.indices.count) * 2 + 2);
+    if (!all)
+        return NULL;
+    for (k = 0; k <= g_w.lod_first_sub; ++k) {
+        XlvSubmesh *sub = k < g_w.lod_first_sub ? &g_w.submeshes[k] : NULL;
+        if (sub && sub->indices == 0)
+            continue;
+        if (run && (!sub || sub->first_index != run_from + run)) {
+            if (!read_at(f, g_w.h.indices.offset + run_from * 2, all + at - run, run * 2))
+                goto bad;
+            run = 0;
+        }
+        if (!sub)
+            break;
+        if (!run)
+            run_from = sub->first_index;
+        run += sub->indices;
+        sub->first_index = at;
+        at += sub->indices;
+    }
+    if (!read_at(lf, g_w.lh.indices.offset, all + n, g_w.lh.indices.count * 2))
+        goto bad;
+    for (k = g_w.lod_first_sub; k < g_w.h.submeshes.count; ++k)
+        g_w.submeshes[k].first_index += n;
+    g_w.h.indices.count = n + g_w.lh.indices.count;
+    return all;
+bad:
+    free(all);
+    return NULL;
+}
+
+static uint32_t lod_vertices_of(uint32_t k) { return of_lod(k) ? g_w.submeshes[k].vertices * 24 : 0; }
+static uint32_t lod_deltas_of(uint32_t k) { return of_lod(k) ? g_w.submeshes[k].vertices * 4 : 0; }
+static uint32_t lod_deltas_at(uint32_t k) { return g_w.submeshes[k].first_vertex * 4; }
+
+static uint32_t mesh_vertices(uint32_t mesh) {
+    uint32_t s, n = 0;
+    for (s = 0; s < g_w.meshes[mesh].submeshes; ++s)
+        n += g_w.submeshes[g_w.meshes[mesh].first_submesh + s].vertices;
+    return n;
+}
+
+/* Each tie's colours in each of its levels, a colour per vertex from its palette by the vertex's light
+ * slot. 1: made; 0: no memory, or the file ends. */
+static int lods_colours(HANDLE lf, uint32_t cap) {
+    uint8_t *slots = (uint8_t *)alloc_read(lf, g_w.lh.slots.offset, g_w.lh.slots.count);
+    uint32_t *palettes = (uint32_t *)malloc(64 * 256), i, k, v, room = 0, used = 0;
+    uint8_t *mem = NULL;
+    int ok = 0;
+    if (!slots || !palettes)
+        goto done;
+    for (i = 0; i < g_w.lh.ties.count; ++i) {
+        const struct TieLod *l = &g_w.lods[i];
+        const uint32_t *pal = palettes + (i & 63) * 64;
+        if ((i & 63) == 0 && !read_at(lf, g_w.lh.palettes.offset + i * 256, palettes,
+                                      (g_w.lh.ties.count - i < 64 ? g_w.lh.ties.count - i : 64) * 256))
+            goto done;
+        for (k = 0; k < 3; ++k) {
+            const uint32_t ii = k ? l->ii[k - 1] : l->base;
+            uint32_t n, *to;
+            const uint8_t *slot;
+            if (ii == ~0u)
+                continue;
+            n = mesh_vertices(g_w.instances[ii].mesh);
+            slot = slots + g_w.submeshes[g_w.meshes[g_w.instances[ii].mesh].first_submesh].first_vertex;
+            if (used + n * 4 > room) {
+                mem = NULL;
+                for (room = CHUNK; room >= 32u * 1024u && room >= n * 4 && !mem; room >>= 1)
+                    mem = (uint8_t *)XPhysicalAlloc(room, MAXULONG_PTR, 0, PAGE_READWRITE);
+                room <<= 1;
+                if (!mem || g_w.chunk_count == cap) {
+                    if (mem)
+                        XPhysicalFree(mem);
+                    goto done;
+                }
+                g_w.chunk_size[g_w.chunk_count] = room;
+                g_w.chunks[g_w.chunk_count++] = mem;
+                used = 0;
+            }
+            to = (uint32_t *)(mem + used);
+            g_w.inst_c[ii] = mem + used;
+            for (v = 0; v < n; ++v)
+                to[v] = pal[slot[v] & 63];
+            used += n * 4;
+        }
+    }
+    ok = 1;
+done:
+    free(slots);
+    free(palettes);
+    return ok;
+}
+
+/* How much a tie's colours take in all its levels (chunks_load's count of blocks). */
+static uint32_t lods_colour_bytes(void) {
+    uint32_t i, k, n = 0;
+    for (i = 0; i < g_w.lh.ties.count; ++i)
+        for (k = 0; k < 3; ++k)
+            if (k == 0 || g_w.lods[i].ii[k - 1] != ~0u)
+                n += mesh_vertices(g_w.instances[k ? g_w.lods[i].ii[k - 1] : g_w.lods[i].base].mesh);
+    return n * 4;
+}
+
+/* Whether a mesh's vertices move towards the next level of detail's (stream 2, the shader g_shader_morph). */
+static int mesh_morphs(uint32_t mesh) {
+    const uint32_t si = g_w.meshes[mesh].first_submesh;
+    return g_shader_morph && g_w.sub_morph && of_lod(si) && g_w.sub_m[si] != NULL;
+}
+
+static int chunks_load(HANDLE f, HANDLE lf) {
     /* Room for each block's end left empty by an item that did not fit. */
-    const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4) / (16u * 1024u) + 64;
+    const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4
+                          + (g_w.lods ? g_w.lh.vertices.count * 28 + lods_colour_bytes() : 0)) / (16u * 1024u) + 64;
     uint32_t k;
     g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
-    g_w.inst_c = (uint8_t **)calloc(g_w.h.instances.count + 1, sizeof *g_w.inst_c);
+    g_w.inst_c = (uint8_t **)calloc(g_w.all_instances + 1, sizeof *g_w.inst_c);
     g_w.chunks = (void **)calloc(cap, sizeof *g_w.chunks);
     g_w.chunk_size = (uint32_t *)calloc(cap, sizeof *g_w.chunk_size);
     if (!g_w.sub_v || !g_w.inst_c || !g_w.chunks || !g_w.chunk_size)
         return 0;
+    together_make();
     if (!chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
         || !chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at))
         return 0;
+    if (g_w.lods) {
+        g_w.sub_m = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_m);
+        g_w.sub_morph = (D3DVertexBuffer *)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_morph);
+        if (!g_w.sub_m || !g_w.sub_morph
+            || !chunks_fill(lf, g_w.lh.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, lod_vertices_of, vertices_at)
+            || !chunks_fill(lf, g_w.lh.deltas.offset, g_w.sub_m, g_w.h.submeshes.count, cap, lod_deltas_of, lod_deltas_at)
+            || !lods_colours(lf, cap))
+            return 0;
+        for (k = g_w.lod_first_sub; k < g_w.h.submeshes.count; ++k) {
+            XGSetVertexBufferHeader(g_w.submeshes[k].vertices * 4, 0, 0, 0, &g_w.sub_morph[k], 0);
+            D3DResource_Register((D3DResource *)&g_w.sub_morph[k], g_w.sub_m[k]);
+        }
+        for (k = 0; k < g_w.lh.classes.count; ++k) { /* those that stay as they are: no stream */
+            const struct LodClass *c = &g_w.lod_classes[k];
+            uint32_t d;
+            for (d = 0; d < 3; ++d)
+                if (c->of[d] != ~0u && (d == 2 || !(c->move[d] > 0.0f)))
+                    g_w.sub_m[g_w.meshes[g_w.lod_first_mesh + c->of[d]].first_submesh] = NULL;
+        }
+    }
     for (k = 0; k < g_w.h.submeshes.count; ++k)
         if (g_w.submeshes[k].glass)
             g_w.sub_v[k] = g_w.sub_v[k - g_w.submeshes[k].glass];
@@ -1519,6 +1794,15 @@ static void cpos_make(void) {
         for (s = 0; s < g_w.meshes[k->mesh].submeshes; ++s)
             g_w.sub_cpos[g_w.meshes[k->mesh].first_submesh + s] = (float *)1; /* none */
     }
+    /* Those the point lights light, and the sky: nothing else is looked through on the processor since
+     * the chip cuts the triangles itself (boot138). */
+    for (i = 0; i < g_w.h.submeshes.count; ++i)
+        if (!g_w.submeshes[i].glass)
+            g_w.sub_cpos[i] = (float *)1;
+    for (i = 0; i < g_w.h.instances.count; ++i)
+        for (s = 0; g_w.instances[i].kind != 2 && g_w.instances[i].mesh < g_w.h.meshes.count
+                    && s < g_w.meshes[g_w.instances[i].mesh].submeshes; ++s)
+            g_w.sub_cpos[g_w.meshes[g_w.instances[i].mesh].first_submesh + s] = NULL;
     for (i = 0; i < g_w.h.submeshes.count; ++i)
         if (!g_w.sub_cpos[i] && !g_w.submeshes[i].glass)
             n += g_w.submeshes[i].vertices;
@@ -1562,9 +1846,10 @@ static void singles_first(uint32_t si, const uint8_t *skin) {
     g_w.sub_single[si] = (uint16_t)front;
 }
 
-static int load(int number) {
+static int g_had_lods; /* the last load_level found the file */
+static int load_level(int number, int with_lods) {
     char path[64];
-    HANDLE f;
+    HANDLE f, lf = INVALID_HANDLE_VALUE;
     uint32_t i, n, colour_streams = 0;
     uint16_t *texels = NULL;
     DWORD start = GetTickCount();
@@ -1604,6 +1889,10 @@ static int load(int number) {
     g_w.meshes = (XlvMesh *)alloc_read(f, g_w.h.meshes.offset, g_w.h.meshes.count * sizeof(XlvMesh));
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
+    g_w.all_instances = g_w.h.instances.count;
+    if (with_lods && g_w.meshes && g_w.submeshes && g_w.instances)
+        lf = lods_open(number);
+    g_had_lods = g_w.lods != NULL;
     /* Textures: each read into a texture of its own - the 16-bit formats swizzled, DXT copied in
      * as the chip reads it (compressed, not swizzled), or decoded to 16 bits when the chip's DXT
      * can't be had or D:\data\xbox\no_dxt is there. */
@@ -1743,7 +2032,8 @@ static int load(int number) {
         free(texels);
     }
 
-    g_w.indices = (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
+    g_w.indices = g_w.lods ? lods_indices(f, lf)
+                           : (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
     blend_see_through();
     if (g_w.h.version == 2) {
         /* Version 2: no skins (its header ends at the classes; its classes are 12 bytes). */
@@ -1764,13 +2054,15 @@ static int load(int number) {
                                                       g_w.h.moby_classes.count * sizeof(XlvMobyClass));
     }
     glass_places();
+    if (g_w.lods) /* (the mobys' glass has its places before them) */
+        g_w.lod_first_sub = g_w.meshes[g_w.lod_first_mesh].first_submesh;
     cpos_make();
     g_w.qbox = (float *)malloc((size_t)g_w.h.meshes.count * 16 + 16);
     /* The vertices are read where they stay, cached for now: the copy of their positions the
      * clipping looks through is made from them (write-combined memory is slow to read), and what
      * else the load needs of them. A copy of them on the side was 8 MB for Novalis. */
     if (!g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !g_w.cpos || !g_w.qbox || !chunks_load(f)) {
+        || !g_w.cpos || !g_w.qbox || !chunks_load(f, lf)) {
         /* Which piece: the memory it was in, or the file. */
         char why[200];
         _snprintf(why, sizeof why, "world: not had: vertices and colours %d (%lu blocks of them), indices %d, meshes %d/%d, instances %d, classes %d, positions %d (%lu KB), last error %lu",
@@ -1779,12 +2071,17 @@ static int load(int number) {
         why[sizeof why - 1] = 0;
         openrac_xbox_log_info(why);
         CloseHandle(f);
+        if (lf != INVALID_HANDLE_VALUE)
+            CloseHandle(lf);
         log_line("world: level %d did not fit or could not be read, %d KB free now", number, (int)(free_memory() / 1024), 0);
         glass_done();
+        together_done();
         unload();
         return 0;
     }
     CloseHandle(f);
+    if (lf != INVALID_HANDLE_VALUE)
+        CloseHandle(lf);
     {
         uint32_t whole = 0;
         for (i = 0; i < g_w.chunk_count; ++i)
@@ -1792,6 +2089,7 @@ static int load(int number) {
         log_line("world: vertices and colours in %d pieces, %d of them of 256 KB; %d KB free", (int)g_w.chunk_count,
                  (int)whole, (int)(free_memory() / 1024));
     }
+    together_done();
     glass_split();
     glass_done();
     quantise();
@@ -1989,8 +2287,8 @@ static int load(int number) {
         g_w.skins = NULL;
     }
     /* A colour stream per submesh of each instance that has its own colours. */
-    g_w.colour_stream_first = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
-    for (i = 0; i < g_w.h.instances.count; ++i) {
+    g_w.colour_stream_first = (uint32_t *)malloc((g_w.all_instances + 1) * 4);
+    for (i = 0; i < g_w.all_instances; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         g_w.colour_stream_first[i] = ~0u;
         if (in->first_colour != 0xFFFFFFFFu && in->mesh < g_w.h.meshes.count) {
@@ -1999,7 +2297,7 @@ static int load(int number) {
         }
     }
     g_w.colour_streams = (D3DVertexBuffer *)calloc(colour_streams + 1, sizeof(D3DVertexBuffer));
-    for (i = 0; i < g_w.h.instances.count; ++i) {
+    for (i = 0; i < g_w.all_instances; ++i) {
         const XlvInstance *in = &g_w.instances[i];
         uint32_t s, at;
         if (g_w.colour_stream_first[i] == ~0u)
@@ -2047,6 +2345,13 @@ static int load(int number) {
     build_cells();
     PHASE("world: level ready");
     return 1;
+}
+
+static int load(int number) {
+    if (load_level(number, 1))
+        return 1;
+    /* No room for the ties' levels of detail: the level as it was before them. */
+    return g_had_lods && load_level(number, 0);
 }
 
 /* ---- Drawing ---- */
@@ -2293,11 +2598,15 @@ static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVert
     ++g_draws;
 }
 
+static int g_morphing; /* draw_mesh: with the vertices' ways to the next level of detail (g_shader_morph) */
+
 /* Draws `mesh`'s submeshes, with the colour streams from `colour_first` (~0: the mesh's own). */
 static void draw_mesh(const XlvMesh *mesh, uint32_t colour_first, int sky) {
     uint32_t s;
     for (s = 0; s < mesh->submeshes; ++s) {
         const uint32_t si = mesh->first_submesh + s;
+        if (g_morphing)
+            D3DDevice_SetStreamSource(2, &g_w.sub_morph[si], 4);
         draw_submesh(&g_w.submeshes[si], &g_w.sub_streams[si],
                      colour_first != ~0u ? &g_w.colour_streams[colour_first + s] : NULL, sky);
     }
@@ -2946,6 +3255,13 @@ static const DWORD kDeclInst[] = {
     D3DVSD_STREAM(1), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
     D3DVSD_END()};
 
+static const DWORD kDeclMorph[] = {
+    D3DVSD_STREAM(0), D3DVSD_REG(D3DVSDE_POSITION, D3DVSDT_FLOAT3), D3DVSD_SKIP(1),
+    D3DVSD_REG(D3DVSDE_TEXCOORD0, D3DVSDT_FLOAT2),
+    D3DVSD_STREAM(1), D3DVSD_REG(D3DVSDE_DIFFUSE, D3DVSDT_D3DCOLOR),
+    D3DVSD_STREAM(2), D3DVSD_REG(1, D3DVSDT_NORMPACKED3),
+    D3DVSD_END()};
+
 /* The shader, assembled once (XGAssembleShader, which also adds the viewport's scale). */
 static int make_shaders(void) {
     LPXGBUFFER code = NULL, errors = NULL;
@@ -2975,6 +3291,20 @@ static int make_shaders(void) {
     if (errors)
         XGBuffer_Release(errors);
     code = errors = NULL;
+    if (ok) {
+        if (FAILED(XGAssembleShader("morph.vsh", kShaderMorph, sizeof kShaderMorph - 1, 0, NULL, &code, &errors, NULL, NULL,
+                                    NULL, NULL)) || !code
+            || FAILED(D3DDevice_CreateVertexShader(kDeclMorph, (const DWORD *)XGBuffer_GetBufferPointer(code),
+                                                   &g_shader_morph, 0))) {
+            log_line("world: no shader for the scenery's change of shape with the distance", 0, 0, 0);
+            g_shader_morph = 0;
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+        code = errors = NULL;
+    }
     if (ok) {
         const char *cut = strstr(kShader, "mov oD0");
         memcpy(g_shader_lit_text, kShader, (size_t)(cut - kShader));
@@ -3113,6 +3443,7 @@ static void record_start(void) {
     g_fade_set = 0x7FFFFFFFu;
     D3DDevice_SetStreamSource(0, NULL, 0);
     D3DDevice_SetStreamSource(1, NULL, 0);
+    D3DDevice_SetStreamSource(2, NULL, 0);
     D3DDevice_SetTexture(0, NULL);
     /* What g_set must match: the values just set (no texture, untextured arguments, wrapping). */
     g_set.tex = NULL;
@@ -3230,46 +3561,31 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
 /* The static instances by area (a grid on the ground, 64 units a side), each cell recorded as two
  * buffers: what is always drawn, and what has a draw distance (shrubs), drawn while the eye is
  * near enough. Any failure leaves the direct path. */
-/* Records each instance of the word list into a command buffer of its own (inst_pb), the
- * buffers one after another in one block of the chip's memory: a frame runs those it shows
- * (recording_run, the chip goes to it and back) instead of drawing them, except those
- * near enough to need draw_mesh_guarded. Each buffer stands alone: it sets every state its draws
- * use (the texture, the alpha test and blend, the depth writes, the texture's wrapping, the
- * matrix), and leaves the vertex shader to the frame (recorded with it set, outside the buffer).
- * One that does not fit stays drawn directly. */
-/* Blocks this small go in the holes between the textures and leave the big pieces of memory whole:
- * at 256 KB the recording stopped with 12 MB free, the 211 biggest instances left out. */
-#define INST_CHUNK (64u * 1024u)
-/* The order the instances are recorded in: smallest first (their cost drawn directly is mostly
- * each draw's own, not their triangles'), so that when memory runs short the big ones are what
- * stay direct. */
-static uint32_t *g_order_need;
-static int order_by_need(const void *x, const void *y) {
-    const uint32_t a = g_order_need[*(const uint32_t *)x], b = g_order_need[*(const uint32_t *)y];
-    return a < b ? -1 : a > b;
-}
-
-/* Memory kept free for the rest of the game while the level is played. It was 10 MB when the
- * movies, the posed vertices and the next level's loading came out of it as well: Novalis then had
- * nothing recorded. */
+/* The static level's models as command blocks: a model's states, textures and indices, recorded once by
+ * Direct3D, without what one instance has and another has not (its matrix and where its vertices and
+ * colours are). An instance sends those itself and has the chip jump into a free copy of its model's
+ * block, whose last word is written to jump back to it (block_run). Up to boot147 each instance had a
+ * recording of its own, run by D3DDevice_RunPushBuffer: 10 MB of them in Kerwan, Quartu's big ones left
+ * out for want of room and their indices copied by the processor every picture (a third of the drawing
+ * thread's time). A copy is free once the chip has finished the picture that used it last, so there are
+ * as many of a model as two or three pictures show of it, made as they are needed. */
+#define INST_CHUNK (64u * 1024u) /* small enough for the holes between the textures */
+/* Memory kept free for the rest of the game while the level is played. */
 #define INST_FREE_FLOOR (4u * 1024u * 1024u)
-
-/* Recordings that failed: Direct3D refused (0), recorded nothing (1), ran past the room given
- * (2); and retries in a block of their own (3). */
-volatile uint32_t g_rec_fail[4];
-/* Instances drawn directly though in view: no recording (0), near enough to need the guard (1). */
+#define BLOCK_SCRATCH (128u * 1024u)
+#define BLOCK_IDLE 120   /* pictures a piece of copies is not drawn from before it may be used for others */
+#define BLOCK_PLENTY (1536u * 1024u) /* of copies; from there on such a piece is looked for before more memory */
+#define BLOCK_COPIES 24 /* made in one picture at most: the rest of it is drawn directly */
+struct Block {
+    uint32_t *at;              /* where the chip reads it, the jump back in its last word */
+    uint32_t words, used, next, key; /* its length with that word; the picture that used it last; the model's next copy */
+    uint32_t piece;            /* the piece of memory it is in */
+};
+static uint32_t g_block_picture = 1, g_block_done; /* this picture's number; the last one the chip has finished */
+static DWORD g_block_fence[8];
+static uint32_t g_block_made, g_block_made_now;
+/* Instances drawn directly though in view: no block for them or none free (0), others (1). */
 volatile uint32_t g_run_miss[2];
-
-/* Whether memory still has a piece of `bytes` in one block: the 2D picture's textures need one of
- * 256 KB (1 MB was kept for the movies' frames, which have their own memory now). */
-#define INST_PIECE_FLOOR (256u * 1024u)
-static int piece_free(uint32_t bytes) {
-    void *p = XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE);
-    if (!p)
-        return 0;
-    XPhysicalFree(p);
-    return 1;
-}
 
 static uint32_t free_memory(void) {
     MEMORYSTATUS ms;
@@ -3277,72 +3593,169 @@ static uint32_t free_memory(void) {
     return (uint32_t)ms.dwAvailPhys;
 }
 
-/* Records the instance at `v` in inst_order, in the pass of its shader (0: its mesh's own colours, 1: its
- * own). 1: recorded; 0: not (not this pass's, or Direct3D refused: drawn directly); -1: no memory. */
-static int record_one(uint32_t v, uint32_t shader) {
-    const uint32_t ii = g_w.word_list[g_w.inst_order[v]];
-    const XlvInstance *in = &g_w.instances[ii];
-    const XlvMesh *mesh = &g_w.meshes[in->mesh];
-    const int inst_colours = g_w.colour_stream_first[ii] != ~0u;
-    D3DPushBuffer *pb = &g_w.inst_headers[v];
-    uint32_t k, need = 512;
-    float rows[12];
-    int r, c2, fresh;
-    if (inst_colours != (int)shader)
-        return 0;
-    /* With the mesh's own colours, it draws as every other copy of its mesh but for its
-     * position: one recording per mesh (and shrub or not), its matrix set before. */
-    if (!inst_colours && g_w.inst_mesh_pb[in->mesh * 2 + (in->kind == 2)]) {
-        g_w.inst_pb[ii] = g_w.inst_mesh_pb[in->mesh * 2 + (in->kind == 2)];
-        g_w.inst_own[ii] = 1;
-        ++g_w.inst_recorded;
-        ++g_w.inst_shared;
-        return 1;
+static uint32_t chip_address(const void *p) { return (uint32_t)(uintptr_t)p & 0x0FFFFFFFu; }
+
+/* A model as an instance draws it: with its own colours or the instance's, among the shrubs or not. */
+static uint32_t block_key(const XlvInstance *in, int inst_colours) {
+    return in->mesh * 4 + (in->kind == 2 ? 2 : 0) + (inst_colours ? 1 : 0);
+}
+
+/* Lets the blocks in a piece of memory go. How many they were. */
+static uint32_t piece_drop(uint32_t piece) {
+    uint32_t i, n = 0;
+    for (i = 0; i < g_w.block_count; ++i) {
+        struct Block *b = &g_w.blocks[i];
+        uint32_t *last = &g_w.block_last[b->key], before;
+        if (!b->at || b->piece != piece)
+            continue;
+        for (before = b->next; g_w.blocks[before].next != i; before = g_w.blocks[before].next)
+            ;
+        g_w.blocks[before].next = b->next;
+        if (*last == i)
+            *last = before == i ? ~0u : before;
+        if (*last == ~0u)
+            g_w.block_gone = 1; /* its model is to be recorded again */
+        g_w.inst_bytes -= (b->words * 4 + 63) & ~63u;
+        b->at = NULL;
+        b->next = g_w.block_free;
+        g_w.block_free = i;
+        ++n;
     }
-    for (k = 0; k < mesh->submeshes; ++k)
-        need += g_w.submeshes[mesh->first_submesh + k].indices * 2 + 256;
-    need += need / 4;
-    fresh = 0;
-again:
-    if (fresh || need > g_w.inst_room - g_w.inst_at || !g_w.inst_fill) {
-        /* A retry (it did not fit where it was) gets a block of twice what was thought. */
-        const uint32_t want = fresh ? need * 2 : need;
-        const uint32_t size = want > INST_CHUNK ? (want + 4095) & ~4095u : INST_CHUNK;
-        if (g_w.inst_chunks == g_w.word_count + 1 || free_memory() < size + INST_FREE_FLOOR
-            || !piece_free(INST_PIECE_FLOOR)) {
-            return -1; /* the rest drawn directly */
+    return n;
+}
+
+/* A piece of copies no picture was drawn from for a while, emptied; ~0 for none. */
+static uint32_t piece_idle(uint32_t bytes) {
+    uint32_t k, best = ~0u, age = BLOCK_IDLE;
+    for (k = g_w.first_pieces; k < g_w.inst_chunks; ++k)
+        if (g_block_picture - g_w.piece_used[k] > age && XPhysicalSize(g_w.inst_mem[k]) >= bytes) {
+            age = g_block_picture - g_w.piece_used[k];
+            best = k;
         }
-        uint8_t *mem = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
-        if (!mem)
-            return -1;
-        g_w.inst_mem[g_w.inst_chunks++] = mem;
-        g_w.inst_fill = mem;
-        g_w.inst_at = 0;
-        g_w.inst_room = size;
+    if (best != ~0u)
+        piece_drop(best);
+    return best;
+}
+
+/* Room for a block of `words`, its number; ~0 for none. */
+static uint32_t block_room(uint32_t words, uint32_t key) {
+    const uint32_t bytes = (words * 4 + 63) & ~63u;
+    struct Block *b;
+    uint32_t n = g_w.block_free;
+    if (n == ~0u && g_w.block_count == g_w.block_cap) {
+        const uint32_t cap = g_w.block_cap ? g_w.block_cap * 2 : 1024;
+        struct Block *grown = (struct Block *)realloc(g_w.blocks, cap * sizeof *grown);
+        if (!grown)
+            return ~0u;
+        g_w.blocks = grown;
+        g_w.block_cap = cap;
     }
-    memcpy(pb, &g_w.inst_tmpl, sizeof *pb);
-    pb->Data = (DWORD)(g_w.inst_fill + g_w.inst_at);
-    pb->Size = 0;
-    pb->AllocationSize = g_w.inst_room - g_w.inst_at;
-    /* The 3D world's common states (combiner operation, filters, depth, blending
-     * functions) set outside the recording, so that Direct3D's idea of them, from which it
-     * builds what a draw sends, is the world's and not what the 2D picture left at load
-     * (boot91's lighting). The frame sets them the same way before replays run. */
+    if (!g_w.inst_fill || bytes > g_w.inst_room - g_w.inst_at) {
+        const uint32_t size = bytes > INST_CHUNK ? (bytes + 4095) & ~4095u : INST_CHUNK;
+        uint32_t piece = g_w.inst_chunks * INST_CHUNK > g_w.first_pieces * INST_CHUNK + BLOCK_PLENTY
+                             ? piece_idle(bytes) : ~0u;
+        if (piece == ~0u) {
+            uint8_t *mem = NULL;
+            if (g_w.inst_chunks < sizeof g_w.inst_mem / sizeof g_w.inst_mem[0] && free_memory() >= size + INST_FREE_FLOOR)
+                mem = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
+            if (mem) {
+                piece = g_w.inst_chunks++;
+                g_w.inst_mem[piece] = mem;
+            } else if ((piece = piece_idle(bytes)) == ~0u) {
+                return ~0u;
+            }
+        }
+        g_w.piece_used[piece] = g_block_picture;
+        g_w.filling = piece;
+        g_w.inst_fill = (uint8_t *)g_w.inst_mem[piece];
+        g_w.inst_at = 0;
+        g_w.inst_room = (uint32_t)XPhysicalSize(g_w.inst_mem[piece]);
+        n = g_w.block_free; /* (piece_idle may have given places back) */
+        if (n == ~0u && g_w.block_count == g_w.block_cap)
+            return ~0u;
+    }
+    if (n != ~0u)
+        g_w.block_free = g_w.blocks[n].next;
+    else
+        n = g_w.block_count++;
+    b = &g_w.blocks[n];
+    b->at = (uint32_t *)(g_w.inst_fill + g_w.inst_at);
+    b->words = words;
+    b->used = 0;
+    b->key = key;
+    b->piece = g_w.filling;
+    g_w.inst_at += bytes;
+    g_w.inst_bytes += bytes;
+    return n;
+}
+
+/* Into the ring of its model's copies, after the one used last. */
+static void block_link(uint32_t n) {
+    uint32_t *last = &g_w.block_last[g_w.blocks[n].key];
+    if (*last == ~0u) {
+        g_w.blocks[n].next = n;
+        *last = n;
+    } else {
+        g_w.blocks[n].next = g_w.blocks[*last].next;
+        g_w.blocks[*last].next = n;
+    }
+}
+
+/* Whether a mesh's vertices (and the ways they move) are in one piece: its submeshes' indices can then
+ * count from the mesh's first vertex. */
+static int mesh_whole(const XlvMesh *mesh) {
+    uint32_t s, n = 0;
+    for (s = 0; s < mesh->submeshes; ++s) {
+        const uint32_t si = mesh->first_submesh + s;
+        if (g_w.sub_v[si] != g_w.sub_v[mesh->first_submesh] + n * 24)
+            return 0;
+        if (of_lod(si) && g_w.sub_m[mesh->first_submesh] && g_w.sub_m[si] != g_w.sub_m[mesh->first_submesh] + n * 4)
+            return 0;
+        n += g_w.submeshes[si].vertices;
+    }
+    return n > 0 && n <= 65536;
+}
+
+/* Records a model's first block. 1: done; 0: it cannot be (drawn directly); -1: no memory now. */
+static int block_record(uint32_t key) {
+    const XlvMesh *mesh = &g_w.meshes[key >> 2];
+    const uint32_t first = mesh->first_submesh;
+    const int inst_colours = key & 1, moves = inst_colours && mesh_morphs(key >> 2);
+    D3DPushBuffer pb = g_w.inst_tmpl;
+    uint32_t k, i, base, need = 2048, words, out, n;
+    uint32_t *scratch, *w;
+    uint16_t *idx;
+    if (!mesh_whole(mesh))
+        return 0;
+    for (k = 0; k < mesh->submeshes; ++k)
+        need += g_w.submeshes[first + k].indices * 2 + 512;
+    if (need > BLOCK_SCRATCH)
+        return 0;
+    scratch = (uint32_t *)XPhysicalAlloc(BLOCK_SCRATCH, MAXULONG_PTR, 0, PAGE_READWRITE);
+    idx = (uint16_t *)malloc(BLOCK_SCRATCH);
+    if (!scratch || !idx) {
+        if (scratch)
+            XPhysicalFree(scratch);
+        free(idx);
+        return -1;
+    }
+    pb.Common |= 0x80000000u; /* a buffer the processor copies: not filled up to 1 KB */
+    pb.Data = (DWORD)scratch;
+    pb.Size = 0;
+    pb.AllocationSize = BLOCK_SCRATCH;
+    /* The 3D world's common states set outside the recording, so that Direct3D's idea of them, from
+     * which it builds what a draw sends, is the world's and not what the 2D picture left at load
+     * (boot91's lighting). The frame sets them the same way before blocks run. */
     record_start();
-    /* The recording's own shader (record_start leaves the other): the streams' layout is
-     * written from it, so an instance's own colours, its lighting, come from stream 1. */
-    D3DDevice_SetVertexShader(shader ? g_shader_inst : g_shader_own);
-    recording_open(pb);
-    D3DDevice_BeginPushBuffer(pb);
-    /* In the recording: the streams' layout, and each state its draws set
-     * per submesh, written after another value so that Direct3D cannot leave it out. */
-    /* Not its shader: the frame has it set (boot92-104 set it twice in each recording to
-     * get the streams' layout written, which sent the whole program twice, 830 of a
-     * recording's 1,500 bytes beside its indices). The streams set from none write the
-     * layout. */
+    /* The streams' layout is written from the shader; the program itself is the frame's to set. */
+    D3DDevice_SetVertexShader(moves ? g_shader_morph : inst_colours ? g_shader_inst : g_shader_own);
+    D3DDevice_BeginPushBuffer(&pb);
+    /* Each state its draws set per submesh, written after another value so that Direct3D cannot leave
+     * it out; the streams set from none write the layout. */
     D3DDevice_SetTexture(0, NULL);
     D3DDevice_SetStreamSource(0, NULL, 0);
     D3DDevice_SetStreamSource(1, NULL, 0);
+    D3DDevice_SetStreamSource(2, NULL, 0);
     D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
     D3DDevice_SetRenderState(D3DRS_ALPHABLENDENABLE, TRUE);
     D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
@@ -3354,134 +3767,184 @@ again:
     D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSU, D3DTADDRESS_MIRROR);
     D3DDevice_SetTextureStageState(0, D3DTSS_ADDRESSV, D3DTADDRESS_MIRROR);
     forget_state();
-    for (r = 0; r < 3; ++r)
-        for (c2 = 0; c2 < 4; ++c2)
-            rows[r * 4 + c2] = in->matrix[c2 * 4 + r];
-    if (inst_colours) {
-        D3DDevice_SetVertexShaderConstant(0, rows, 3);
-        D3DDevice_FlushVertexCache();
-    }
-    /* The shrubs' cut-outs blended (submesh_state), as the shrub pass draws them. */
-    g_shrub_pass = in->kind == 2;
-    for (k = 0; k < mesh->submeshes; ++k) {
-        const uint32_t si = mesh->first_submesh + k;
-        const XlvSubmesh *sub = &g_w.submeshes[si];
-        if (sub->indices == 0)
-            continue;
-        draw_submesh(sub, &g_w.sub_streams[si],
-                     inst_colours ? &g_w.colour_streams[g_w.colour_stream_first[ii] + k] : NULL, 0);
+    D3DDevice_SetStreamSource(0, &g_w.sub_streams[first], 24);
+    if (inst_colours)
+        D3DDevice_SetStreamSource(1, &g_w.sub_streams[first], 4); /* (where they are is the instance's to send) */
+    if (moves)
+        D3DDevice_SetStreamSource(2, &g_w.sub_morph[first], 4);
+    g_shrub_pass = (key & 2) != 0; /* the shrubs' cut-outs blended (submesh_state) */
+    for (k = base = 0; k < mesh->submeshes; ++k) {
+        const XlvSubmesh *sub = &g_w.submeshes[first + k];
+        if (sub->indices) {
+            for (i = 0; i < sub->indices; ++i)
+                idx[i] = (uint16_t)(g_w.indices[sub->first_index + i] + base);
+            submesh_state(sub, 0);
+            D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, idx);
+        }
+        base += sub->vertices;
     }
     g_shrub_pass = 0;
-    {
-        const int failed = FAILED(D3DDevice_EndPushBuffer());
-        const int why = failed ? 0 : pb->Size == 0 ? 1 : pb->Size > g_w.inst_room - g_w.inst_at ? 2 : -1;
-        if (why >= 0) {
-            ++g_rec_fail[why];
-            if (why != 1 && !fresh) {
-                fresh = 1;
-                ++g_rec_fail[3];
-                goto again;
-            }
-            return 0; /* drawn directly */
+    if (FAILED(D3DDevice_EndPushBuffer()) || pb.Size < 8 || pb.Size > BLOCK_SCRATCH) {
+        XPhysicalFree(scratch);
+        free(idx);
+        return 0;
+    }
+    /* The commands but those that say where the streams are (0x1720 + 4 each). (pb.Size has the room for
+     * the jump back in it.) */
+    words = pb.Size / 4 - 1;
+    w = scratch;
+    for (i = out = 0; i < words;) {
+        const uint32_t head = w[i], count = head >> 18 & 0x7FF, method = head & 0x1FFC;
+        if ((head & 0xA0000003u) || i + 1 + count > words) /* not a command: Direct3D did something else */
+            break;
+        if (!(method >= 0x1720 && method < 0x1760) && !(method == 0x0100 && w[i + 1] == 0)) {
+            memmove(w + out, w + i, (1 + count) * 4);
+            out += 1 + count;
         }
+        i += 1 + count;
     }
-    recording_seal(pb);
-    pb->AllocationSize = pb->Size;
-    g_w.inst_pb[ii] = pb;
-    if (!inst_colours) {
-        g_w.inst_mesh_pb[in->mesh * 2 + (in->kind == 2)] = pb;
-        g_w.inst_own[ii] = 1;
+    n = i < words ? ~0u : block_room(out + 1, key);
+    if (n != ~0u) {
+        memcpy(g_w.blocks[n].at, w, out * 4);
+        block_link(n);
     }
-    g_w.inst_at += (pb->Size + 63) & ~63u;
-    g_w.inst_bytes += pb->Size;
-    ++g_w.inst_recorded;
-    return 1;
+    XPhysicalFree(scratch);
+    free(idx);
+    return i < words ? 0 : n == ~0u ? -1 : 1;
 }
 
-static void build_instance_buffers(void) {
-    uint32_t v, shader, free_before;
-    int out_of_memory = 0;
+/* A copy of a model's block that the chip is not reading; NULL when there is none (drawn directly). */
+static struct Block *block_take(uint32_t key) {
+    const uint32_t last = g_w.block_last[key];
+    uint32_t n;
+    if (last == ~0u)
+        return NULL;
+    n = g_w.blocks[last].next; /* the one used longest ago */
+    if ((int32_t)(g_w.blocks[n].used - g_block_done) > 0) {
+        const uint32_t from = n;
+        g_w.piece_used[g_w.blocks[from].piece] = g_block_picture; /* read from below: not to be emptied for it */
+        if (g_block_made_now >= BLOCK_COPIES || (n = block_room(g_w.blocks[from].words, key)) == ~0u)
+            return NULL;
+        {
+            /* 16 bytes at a time: this memory is not cached. */
+            const __m128 *src = (const __m128 *)g_w.blocks[from].at;
+            __m128 *dst = (__m128 *)g_w.blocks[n].at;
+            uint32_t q;
+            for (q = 0; q < (g_w.blocks[n].words + 3) / 4; ++q)
+                _mm_stream_ps((float *)(dst + q), _mm_load_ps((const float *)(src + q)));
+        }
+        block_link(n);
+        ++g_block_made_now;
+        ++g_block_made;
+    }
+    g_w.block_last[key] = n;
+    g_w.blocks[n].used = g_block_picture;
+    g_w.piece_used[g_w.blocks[n].piece] = g_block_picture;
+    return &g_w.blocks[n];
+}
+
+/* Draws instance `ii` by its model's block: its matrix (and `k`, how far its vertices have moved, for the
+ * shader that moves them), where its streams are, and the jump there and back. */
+static void block_run(struct Block *b, const XlvInstance *in, uint32_t ii, int inst_colours, float k) {
+    const uint32_t si = g_w.meshes[in->mesh].first_submesh, vertices = chip_address(g_w.sub_v[si]);
+    const float *m = in->matrix;
+    DWORD *p = D3DDevice_BeginPush(32); /* (sends the state set and not sent yet, too) */
+    float *f;
+    *p++ = 1u << 18 | 0x1710; /* the vertices kept by number are another instance's */
+    *p++ = 0;
+    *p++ = 1u << 18 | 0x1EA4; /* constants from c0 on */
+    *p++ = 96;
+    *p++ = (k > 0.0f ? 16u : 12u) << 18 | 0x0B80;
+    f = (float *)p;
+    f[0] = m[0]; f[1] = m[4]; f[2] = m[8]; f[3] = m[12];
+    f[4] = m[1]; f[5] = m[5]; f[6] = m[9]; f[7] = m[13];
+    f[8] = m[2]; f[9] = m[6]; f[10] = m[10]; f[11] = m[14];
+    p += 12;
+    if (k > 0.0f) {
+        f[12] = k; f[13] = f[14] = f[15] = 0.0f;
+        p += 4;
+    }
+    *p++ = 1u << 18 | 0x1720; /* places */
+    *p++ = vertices;
+    if (inst_colours && mesh_morphs(in->mesh)) {
+        *p++ = 1u << 18 | 0x1724; /* the ways they move */
+        *p++ = chip_address(g_w.sub_m[si]);
+    }
+    *p++ = 1u << 18 | 0x172C; /* colours */
+    *p++ = inst_colours ? chip_address(g_w.inst_c[ii]) : vertices + 12;
+    *p++ = 1u << 18 | 0x1744; /* texture coordinates */
+    *p++ = vertices + 16;
+    *p++ = chip_address(b->at) | 1u;
+    b->at[b->words - 1] = chip_address(p) | 1u;
+    D3DDevice_EndPush(p);
+}
+
+/* A picture begins: what the chip has finished by now. */
+static void blocks_begin(void) {
+    ++g_block_picture;
+    g_block_made_now = 0;
+    if (g_block_picture - g_block_done > 7)
+        D3DDevice_BlockOnFence(g_block_fence[(g_block_done + 1) & 7]);
+    while (g_block_done + 1 < g_block_picture && !D3DDevice_IsFencePending(g_block_fence[(g_block_done + 1) & 7]))
+        ++g_block_done;
+}
+
+/* The models' first blocks, all of them, at load. */
+static void build_blocks(void) {
+    const uint32_t keys = g_w.h.meshes.count * 4;
+    uint32_t i, key, made = 0, refused = 0, wanted = 0;
     D3DPushBuffer *tmpl;
     if (!g_w.word_list || g_w.word_count == 0)
         return;
-    g_w.inst_pb = (D3DPushBuffer **)calloc(g_w.h.instances.count, sizeof *g_w.inst_pb);
-    g_w.inst_own = (uint8_t *)calloc(g_w.h.instances.count, 1);
-    g_w.inst_gone = (uint8_t *)calloc(g_w.h.instances.count, 1);
-    g_w.inst_mesh_pb = (D3DPushBuffer **)calloc((size_t)g_w.h.meshes.count * 2, sizeof *g_w.inst_mesh_pb);
-    g_w.inst_headers = (D3DPushBuffer *)calloc(g_w.word_count, sizeof *g_w.inst_headers);
-    g_w.inst_mem = (void **)calloc(g_w.word_count + 1, sizeof *g_w.inst_mem);
-    g_w.inst_order = (uint32_t *)malloc(g_w.word_count * sizeof *g_w.inst_order);
+    g_w.block_last = (uint32_t *)malloc(keys * sizeof *g_w.block_last);
+    g_w.block_want = (uint8_t *)calloc(keys, 1);
     tmpl = D3DDevice_CreatePushBuffer2(4096, FALSE);
-    if (!g_w.inst_pb || !g_w.inst_headers || !g_w.inst_mem || !tmpl || !g_w.inst_own || !g_w.inst_mesh_pb
-        || !g_w.inst_gone || !g_w.inst_order) {
+    if (!g_w.block_last || !g_w.block_want || !tmpl) {
+        free(g_w.block_last);
+        g_w.block_last = NULL;
         if (tmpl)
             D3DResource_Release((D3DResource *)tmpl);
-        free(g_w.inst_mesh_pb);
-        free(g_w.inst_own);
-        free(g_w.inst_gone);
-        free(g_w.inst_order);
-        free(g_w.inst_pb);
-        free(g_w.inst_headers);
-        free(g_w.inst_mem);
-        g_w.inst_mesh_pb = NULL;
-        g_w.inst_own = NULL;
-        g_w.inst_gone = NULL;
-        g_w.inst_order = NULL;
-        g_w.inst_pb = NULL;
-        g_w.inst_headers = NULL;
-        g_w.inst_mem = NULL;
         return;
     }
+    g_w.block_free = ~0u;
     g_w.inst_tmpl = *tmpl;
-    /* Twice over the list: those drawn with the mesh's own colours, then with the instance's
-     * (the shader set before each recording, outside it). The buffers fill blocks one after another
-     * (boot90 asked for all of Veldin's in one block of 11 MB, and got none). */
-    for (v = 0; v < g_w.word_count; ++v)
-        g_w.inst_order[v] = v;
-    g_order_need = (uint32_t *)malloc(g_w.word_count * sizeof *g_order_need);
-    if (g_order_need) {
-        for (v = 0; v < g_w.word_count; ++v) {
-            const XlvMesh *mesh = &g_w.meshes[g_w.instances[g_w.word_list[v]].mesh];
-            uint32_t k, n = 0;
-            for (k = 0; k < mesh->submeshes; ++k)
-                n += g_w.submeshes[mesh->first_submesh + k].indices;
-            g_order_need[v] = n;
-        }
-        qsort(g_w.inst_order, g_w.word_count, sizeof *g_w.inst_order, order_by_need);
-    }
-    free_before = free_memory();
-    g_rec_fail[0] = g_rec_fail[1] = g_rec_fail[2] = g_rec_fail[3] = 0;
-    for (shader = 0; shader < 2 && !out_of_memory; ++shader)
-        for (v = 0; v < g_w.word_count && !out_of_memory; ++v)
-            out_of_memory = record_one(v, shader) < 0;
     D3DResource_Release((D3DResource *)tmpl);
+    memset(g_w.block_last, 0xFF, keys * sizeof *g_w.block_last);
+    for (i = 0; i < g_w.all_instances; ++i)
+        if (g_w.instances[i].kind != 3 && g_w.instances[i].mesh < g_w.h.meshes.count)
+            g_w.block_want[block_key(&g_w.instances[i], g_w.colour_stream_first[i] != ~0u)] = 1;
+    for (key = 0; key < keys; ++key) {
+        int got;
+        if (!g_w.block_want[key])
+            continue;
+        ++wanted;
+        got = block_record(key);
+        if (got > 0)
+            ++made;
+        else if (got == 0) {
+            g_w.block_want[key] = 0;
+            ++refused;
+        }
+    }
     forget_state();
-    free(g_order_need);
-    g_order_need = NULL;
-    log_line("world: %d of %d instances recorded each in a command buffer of its own, %d KB",
-             (int)g_w.inst_recorded, (int)g_w.word_count, (int)(g_w.inst_bytes / 1024));
-    log_line("world: those buffers in %d blocks; %d instances share their mesh's", (int)g_w.inst_chunks, (int)g_w.inst_shared, 0);
-    log_line("world: memory free %d KB before recording, %d KB after", (int)(free_before / 1024),
-             (int)(free_memory() / 1024), 0);
-    log_line("world: recordings that failed: %d refused, %d empty, %d too big", (int)g_rec_fail[0],
-             (int)g_rec_fail[1], (int)g_rec_fail[2]);
-    log_line("world: %d retried in a block of their own", (int)g_rec_fail[3], 0, 0);
-    if (out_of_memory)
-        log_line("world: recording stopped to keep %d KB free, %d KB of it in one piece; the rest drawn directly",
-                 (int)(INST_FREE_FLOOR / 1024), (int)(INST_PIECE_FLOOR / 1024), 0);
+    g_w.first_pieces = g_w.inst_chunks; /* the copies in pieces of their own */
+    g_w.inst_fill = NULL;
+    log_line("world: %d of %d models recorded, %d KB", (int)made, (int)wanted, (int)(g_w.inst_bytes / 1024));
+    log_line("world: %d models drawn directly; %d KB free", (int)refused, (int)(free_memory() / 1024), 0);
+    g_w.block_gone = made + refused < wanted;
 }
 
-/* The buffers let go when memory was short, made again a few a frame once it is back (the pause menu
- * took 4 MB in Kerwan, and the 816 buffers given up for it cost the play 10 ms a frame from then on:
- * boot138). Between frames, while a level is played. Render thread. */
+/* The models whose blocks were let go (give_back), recorded again a few a frame once there is memory.
+ * Between frames, while a level is played. Render thread. */
 void openrac_xbox_world_remake(void) {
     static DWORD wait_until;
     const uint64_t start = cycles_now();
+    const uint32_t keys = g_w.h.meshes.count * 4;
     const DWORD tint = g_tint;
     const uint32_t fade = g_fade;
     const int solid = g_glass_solid;
     uint32_t done = 0;
-    if (!g_w.inst_gone_count || !g_w.inst_pb || (int)(GetTickCount() - wait_until) < 0)
+    if (!g_w.block_gone || !g_w.block_last || (int)(GetTickCount() - wait_until) < 0)
         return;
     if (free_memory() < INST_FREE_FLOOR + 1024u * 1024u) {
         wait_until = GetTickCount() + 1000;
@@ -3490,30 +3953,28 @@ void openrac_xbox_world_remake(void) {
     g_tint = 0;
     g_fade = 0x80;
     g_glass_solid = 0;
-    for (; g_w.inst_next < g_w.word_count && cycles_now() - start < 733333u; ++g_w.inst_next) { /* 1 ms */
-        const uint32_t ii = g_w.word_list[g_w.inst_order[g_w.inst_next]];
+    for (; g_w.block_next_key < keys && cycles_now() - start < 733333u; ++g_w.block_next_key) { /* 1 ms */
         int got;
-        if (!g_w.inst_gone[ii])
+        if (!g_w.block_want[g_w.block_next_key] || g_w.block_last[g_w.block_next_key] != ~0u)
             continue;
-        got = record_one(g_w.inst_next, g_w.colour_stream_first[ii] != ~0u);
+        got = block_record(g_w.block_next_key);
         ++done;
         if (got < 0) { /* the memory is needed elsewhere again */
             wait_until = GetTickCount() + 10000;
             break;
         }
-        g_w.inst_gone[ii] = 0; /* (a refused one stays drawn directly) */
-        --g_w.inst_gone_count;
+        if (got == 0)
+            g_w.block_want[g_w.block_next_key] = 0;
     }
     g_tint = tint;
     g_fade = fade;
     g_glass_solid = solid;
     if (done)
         forget_state();
-    if (g_w.inst_gone_count == 0 || g_w.inst_next >= g_w.word_count) {
-        log_line("world: the command buffers let go are made again, %d in all now; %d KB free", (int)g_w.inst_recorded,
-                 (int)(free_memory() / 1024), 0);
-        g_w.inst_gone_count = 0;
-        g_w.inst_next = 0;
+    if (g_w.block_next_key >= keys) {
+        log_line("world: the models let go are recorded again; %d KB free", (int)(free_memory() / 1024), 0, 0);
+        g_w.block_gone = 0;
+        g_w.block_next_key = 0;
     }
 }
 
@@ -3644,7 +4105,7 @@ static void build_cells(void) {
         w->reach = in->draw_distance > 0.0f ? (in->draw_distance + in->radius) * (in->draw_distance + in->radius) : 0.0f;
         w->ii = g_w.word_list[i];
         w->colours = g_w.colour_stream_first[w->ii] != ~0u;
-        w->spare = 0;
+        w->lod = g_w.lods && in->kind == 1 ? in->pad[0] | (uint32_t)in->pad[1] << 8 | (uint32_t)in->pad[2] << 16 : 0;
     }
     g_w.sky_list_count = 0;
     g_w.sky_list = (uint32_t *)malloc((g_w.h.instances.count + 1) * 4);
@@ -3746,7 +4207,7 @@ static void build_cells(void) {
              (int)(g_w.cell_bytes / 1024));
     log_line("world: %d instances drawn directly when seen (%d bytes of the game's camera grid)",
              (int)g_w.word_count, (int)g_w.pvs_bytes, 0);
-    build_instance_buffers();
+    build_blocks();
     log_line("world: recording took %d ms", (int)(GetTickCount() - start), 0, 0);
 }
 
@@ -5015,13 +5476,54 @@ static void shader_matrix(const float *m, const float *offset) {
  * behind). Each pass: those in view (with a visibility word: that the camera's cell sees; the shrubs
  * the game draws) and within their draw distances, then the triangles the shader dropped, clipped. */
 static uint32_t g_words_drawn, g_words_run;
+/* Counted once a picture: the one before's point lights may still need the first level of detail. */
+static uint32_t g_lod_picture = 1, g_lod_drawn[4];
+/* From a debugger: 1 the first level of detail alone, 2 no vertex moves. */
+volatile int g_lod_debug;
+
+/* Which instance stands for a tie at its distance, ~0 for none, and how far its vertices have moved
+ * towards the next level of detail (k, in the shader's units): the PS2's TieProc, by the depth of its
+ * class's centre (port/renderer/world/tie_lod.cpp). */
+static uint32_t lod_pick(const struct WordCull *w, const openrac_gs_world *c, float *k) {
+    const struct TieLod *l = &g_w.lods[w->lod - 1];
+    const struct LodClass *k3 = &g_w.lod_classes[l->cls];
+    const float d[3] = {l->centre[0] - c->eye[0], l->centre[1] - c->eye[1], l->centre[2] - c->eye[2]};
+    const float z = dot3(d, c->forward);
+    uint32_t ii = w->ii;
+    *k = 0.0f;
+    if (z <= k3->near_to || l->lit + 1 >= g_lod_picture || g_lod_debug == 1) {
+        ++g_lod_drawn[0];
+        return ii;
+    }
+    if (z > k3->far_to) {
+        ++g_lod_drawn[2];
+        return l->ii[1];
+    }
+    if (z <= k3->mid_to) {
+        *k = (z - k3->near_to) / (k3->mid_to - k3->near_to) * k3->move[0];
+        ++g_lod_drawn[0];
+    } else {
+        *k = (z - k3->mid_to) / (k3->far_to - k3->mid_to) * k3->move[1];
+        ii = l->ii[0];
+        ++g_lod_drawn[1];
+    }
+    /* Less than a fifth of a dot on the screen: as good as not. */
+    if (*k < 0.0005f * z || !g_shader_morph || g_lod_debug == 2)
+        *k = 0.0f;
+    else
+        ++g_lod_drawn[3];
+    return ii;
+}
+
 /* The first pass's instances in view, into word_seen: those with their mesh's colours, then those
- * with their own, so that the shader changes once (it changed back and forth, and each change sends
- * the whole program to the chip). Returns how many. */
+ * with their own, then the ties on their way to another level of detail, so that the shader changes
+ * twice (it changed back and forth, and each change sends the whole program to the chip). Returns how
+ * many. */
 static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float side_hx, float side_hy) {
     const uint32_t room = g_w.word_shrubs_from + 1;
     struct WordSeen *out = g_w.word_seen, *own = g_w.word_seen + room;
-    uint32_t bit, n[2] = {0, 0};
+    uint32_t bit, n[2] = {0, 0}, moving = 0;
+    ++g_lod_picture;
     for (bit = 0; bit <= WORD_BITS; ++bit) {
         const struct WordCull *w, *end;
         if (bit < WORD_BITS && !g_no_occl) {
@@ -5038,6 +5540,8 @@ static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float
             const float d[3] = {w->centre[0] - c->eye[0], w->centre[1] - c->eye[1], w->centre[2] - c->eye[2]};
             const float z = dot3(d, c->forward);
             struct WordSeen *to;
+            uint32_t ii = w->ii;
+            float k = 0.0f;
             __builtin_prefetch(w + 3, 0, 0);
             if (z < -w->radius || z > 2000.0f + w->radius
                 || fabsf(dot3(d, side_r)) - z * c->tan_x > w->radius * side_hx
@@ -5045,16 +5549,28 @@ static uint32_t words_seen(const openrac_gs_world *c, const float *side_r, float
                 continue;
             if (!g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach)
                 continue;
-            to = w->colours ? &own[n[1]++] : &out[n[0]++];
-            to->ii = w->ii;
+            if (w->lod && (ii = lod_pick(w, c, &k)) == ~0u)
+                continue;
+            to = k > 0.0f ? &own[room - 1 - moving++] : w->colours ? &own[n[1]++] : &out[n[0]++];
+            to->ii = ii;
+            to->k = k;
             to->colours = w->colours;
-            to->pb = g_w.inst_pb ? g_w.inst_pb[w->ii] : NULL;
-            if (to->pb)
-                __builtin_prefetch(to->pb, 0, 0);
+            __builtin_prefetch(&g_w.instances[ii], 0, 0);
         }
     }
     memmove(out + n[0], own, n[1] * sizeof *own);
-    return n[0] + n[1];
+    memmove(out + n[0] + n[1], own + room - moving, moving * sizeof *own);
+    return n[0] + n[1] + moving;
+}
+
+/* The shader of an instance drawn with its mesh's colours (0), its own (1), its own and moving (2), and
+ * how far it has moved. */
+static DWORD word_shader(int layout) {
+    return layout == 2 ? g_shader_morph : layout ? g_shader_inst : g_shader_own;
+}
+static void word_moved(float k) {
+    const float k4[4] = {k, 0.0f, 0.0f, 0.0f};
+    D3DDevice_SetVertexShaderConstant(3, k4, 1);
 }
 
 /* One instance drawn directly, its shader set. */
@@ -5105,7 +5621,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     /* Those drawn directly (fading, or with no buffer), after the buffers of the pass: between two
      * buffers each had all the state and the programs sent again twice (over 100 programs a picture
      * where the camera has a dozen fading plants near it). */
-    static struct { uint32_t ii; uint16_t alpha, colours; } later[1024];
+    static struct { uint32_t ii; uint16_t alpha, colours; float k; } later[1024];
     uint32_t nlater = 0;
     g_shrub_pass = phase;
     current_decl = -1;
@@ -5116,11 +5632,12 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             /* Read in order and mostly passed over: a few ahead, or each waits for the memory. */
             __builtin_prefetch(cull + 6);
         }
-        const uint32_t ii = seen ? g_w.word_seen[nth].ii : cull ? cull->ii : g_w.word_list[from + nth];
-        D3DPushBuffer *const pb = seen ? g_w.word_seen[nth].pb : g_w.inst_pb ? g_w.inst_pb[ii] : NULL;
+        uint32_t ii = seen ? g_w.word_seen[nth].ii : cull ? cull->ii : g_w.word_list[from + nth];
+        float k = seen ? g_w.word_seen[nth].k : 0.0f;
+        struct Block *block = NULL;
         const int has_colours = seen ? (int)g_w.word_seen[nth].colours : cull ? (int)cull->colours : g_w.colour_stream_first[ii] != ~0u;
         const XlvInstance *in;
-        int own_colours;
+        int own_colours, layout;
         uint32_t mesh_alpha = 0x80; /* the mesh's alpha (ShrubProc's fade), 0x80 whole */
         if (seen) {
             in = &g_w.instances[ii]; /* looked at already (words_seen); read only where it must be */
@@ -5151,6 +5668,10 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             }
             if (!game_decides && !g_no_reach && w->reach > 0.0f && dot3(d, d) > w->reach) {
                 continue;
+            }
+            if (w->lod) {
+                if ((ii = lod_pick(w, c, &k)) == ~0u)
+                    continue;
             }
             in = &g_w.instances[ii];
             /* ShrubProc's fades (game/rac1/shrub_proc.cpp's judge and fade), from this
@@ -5249,15 +5770,17 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             }
         }
         own_colours = has_colours && g_decl_colours != 0;
-        /* Its own command buffer, when it has one and stays inside the guard frustum. */
-        run = pb && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80 && own_colours == has_colours
-              && (g_chip_now || !leaves_guard(in->centre, in->radius));
+        layout = own_colours && k > 0.0f ? 2 : own_colours;
+        /* By its model's block, drawn whole as it is. */
+        run = g_w.block_last && !g_glass_solid && g_debug == 0 && !g_debug_shrub_cpu && mesh_alpha == 0x80 && own_colours == has_colours
+              && (block = block_take(block_key(in, has_colours))) != NULL;
         if (!run && g_debug == 0)
-            ++g_run_miss[pb ? 1 : 0];
+            ++g_run_miss[g_w.block_last && mesh_alpha != 0x80 ? 1 : 0];
         if (!run && pass < 2 && nlater < sizeof later / sizeof later[0]) {
             later[nlater].ii = ii;
             later[nlater].alpha = (uint16_t)mesh_alpha;
-            later[nlater++].colours = (uint16_t)own_colours;
+            later[nlater].k = k;
+            later[nlater++].colours = (uint16_t)layout;
             continue;
         }
         if (!run && ran) {
@@ -5270,21 +5793,27 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             current_decl = -1;
             ran = 0;
         }
-        if (own_colours != current_decl) {
-            D3DDevice_SetVertexShader(own_colours ? g_shader_inst : g_shader_own);
-            current_decl = own_colours;
+        if (layout != current_decl) {
+            D3DDevice_SetVertexShader(word_shader(layout));
+            current_decl = layout;
         }
+        if (layout == 2 && !run)
+            word_moved(k);
         if (run) {
-            if (!has_colours) /* a buffer its mesh's copies share (inst_own) */
-                shader_matrix(in->matrix, NULL);
+            if (g_shared_lost) {
+                D3DDevice_SetVertexShaderConstant(4, g_shared_k, 7);
+                g_shared_lost = 0;
+            }
             fade_unset();
-            recording_run(pb);
+            block_run(block, in, ii, has_colours, layout == 2 ? k : 0.0f);
             ran = 1;
             ++g_words_run;
             ++g_words_drawn;
             continue;
         }
+        g_morphing = layout == 2;
         draw_word(ii, own_colours, mesh_alpha, phase);
+        g_morphing = 0;
         ++g_words_drawn;
     }
     if (nlater) {
@@ -5295,15 +5824,19 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             D3DDevice_SetVertexShader(g_shader_own);
             ran = 0;
         }
-        for (colours = 0; colours < 2; ++colours) {
+        for (colours = 0; colours < 3; ++colours) {
             int set = 0;
             for (nth = 0; nth < nlater; ++nth) {
                 if (later[nth].colours != colours)
                     continue;
                 if (!set)
-                    D3DDevice_SetVertexShader(colours ? g_shader_inst : g_shader_own);
+                    D3DDevice_SetVertexShader(word_shader(colours));
                 set = 1;
-                draw_word(later[nth].ii, colours, later[nth].alpha, phase);
+                if (colours == 2)
+                    word_moved(later[nth].k);
+                g_morphing = colours == 2;
+                draw_word(later[nth].ii, colours != 0, later[nth].alpha, phase);
+                g_morphing = 0;
                 ++g_words_drawn;
             }
         }
@@ -5610,6 +6143,11 @@ static void world_lights(const openrac_gs_world *c) {
                 shader_matrix(in->matrix, NULL);
                 last = p->ii;
             }
+            if (g_w.lods && in->kind == 1) { /* its places are the first level of detail's: that one is drawn while lit */
+                const uint32_t lod = in->pad[0] | (uint32_t)in->pad[1] << 8 | (uint32_t)in->pad[2] << 16;
+                if (lod)
+                    g_w.lods[lod - 1].lit = g_lod_picture;
+            }
             draw_submesh(&g_w.submeshes[p->si], &g_w.sub_streams[p->si], (D3DVertexBuffer *)&p->stream, 0);
             --draws;
         }
@@ -5830,6 +6368,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     }
     if (!g_decl_colours && FAILED(D3DDevice_CreateVertexShader(decl, NULL, &g_decl_colours, 0)))
         g_decl_colours = 0;
+    blocks_begin();
 
     /* The view (game space to the camera's: x right, y up, z forward) and the projection. */
     {
@@ -6287,6 +6826,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     PART(4);
     tint(0);
     g_fence = D3DDevice_InsertFence();
+    g_block_fence[g_block_picture & 7] = g_fence;
     ring_end_frame(g_fence);
     ++frames;
     spent += GetTickCount() - t0;
@@ -6304,6 +6844,15 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                   (unsigned long)g_clip_tris);
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
+        if (g_w.lods) {
+            _snprintf(line, sizeof line,
+                      "world: ties a frame in the first, second and third level of detail: %lu, %lu, %lu (%lu of them changing)",
+                      (unsigned long)(g_lod_drawn[0] / frames), (unsigned long)(g_lod_drawn[1] / frames),
+                      (unsigned long)(g_lod_drawn[2] / frames), (unsigned long)(g_lod_drawn[3] / frames));
+            line[sizeof line - 1] = 0;
+            openrac_xbox_log_info(line);
+        }
+        memset(g_lod_drawn, 0, sizeof g_lod_drawn);
         /* Where the time went, at 733 MHz, in tenths of a millisecond a frame. */
         _snprintf(line, sizeof line,
                   "world: chip still on the last frame at %lu of the frames; parts (0.1 ms a frame): sky %lu, level buffers %lu, level clipping %lu, mobys %lu, moby clipping %lu",
@@ -6320,8 +6869,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         _snprintf(line, sizeof line,
-                  "world: drawn directly though recordable, a frame: %lu with no recording, %lu near enough to need the guard",
-                  (unsigned long)(g_run_miss[0] / frames), (unsigned long)(g_run_miss[1] / frames));
+                  "world: drawn directly, a frame: %lu with no block free, %lu fading; %lu blocks, %lu KB, %lu copies made",
+                  (unsigned long)(g_run_miss[0] / frames), (unsigned long)(g_run_miss[1] / frames),
+                  (unsigned long)g_w.block_count, (unsigned long)(g_w.inst_bytes / 1024), (unsigned long)g_block_made);
+        g_block_made = 0;
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);
         _snprintf(line, sizeof line,

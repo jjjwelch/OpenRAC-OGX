@@ -522,6 +522,7 @@ struct Translator::Impl {
     // the game put there later (the quick select's disc and marker) was taken for a copy of the screen.
     struct ScreenPage {
         std::uint32_t page = 0, pages = 0, last = 0;
+        int drawn = 0;  // the lines of it the last copy into the display took
         bool holds(std::uint32_t block) const { return block >= page * 32 && block < (page + pages) * 32; }
     };
     static constexpr std::uint32_t kScreenPageFrames = 60;
@@ -544,6 +545,12 @@ struct Translator::Impl {
     // (left out) stretches them to the display's height (Ratchet & Clank: 416 to 448). Taken from
     // that copy each frame; 0 before it.
     int drawn_height = 0;
+    // A frame without that copy: the page drawn in, ~0u for none or several, and how far down.
+    std::uint32_t only_page = ~0u;
+    bool several_pages = false;
+    float lowest = 0.0f;
+    std::uint32_t state_page = ~0u;   // the screen page the state is for
+    std::uint32_t copied_page = ~0u;  // the page the last copy left out was from
 
     Frame* out = nullptr;
     bool split_next = false;  // the next primitive starts a draw of its own (after a marker)
@@ -1657,6 +1664,7 @@ struct Translator::Impl {
             }
             const std::uint32_t high = std::min<std::uint32_t>(sc.y1 + 1, static_cast<std::uint32_t>(out->height));
             sp->last = frame_no;
+            state_page = fr.fbp;
             sp->pages = std::max(sp->pages, fr.fbw * ((high + rows_a_page - 1) / rows_a_page));
         }
         uscale = vscale = 1.0f;
@@ -1684,6 +1692,7 @@ struct Translator::Impl {
                 // full-screen distortions): left out.
                 for (const ScreenPage& sp : screen_pages) {
                     if (sp.holds(t0.tbp0)) {
+                        copied_page = sp.page;
                         ++out->stats.frame_copies;
                         skip = true;
                         return st;
@@ -1849,6 +1858,11 @@ struct Translator::Impl {
                 if (v > drawn_height && v <= out->height) {
                     drawn_height = v;
                 }
+                for (ScreenPage& sp : screen_pages) {
+                    if (sp.page == copied_page && v >= 200 && v <= out->height) {
+                        sp.drawn = v;
+                    }
+                }
             }
             return;
         }
@@ -1857,6 +1871,13 @@ struct Translator::Impl {
         const int n = type == 6 || type == 1 || type == 2 ? 2 : type == 0 ? 1 : 3;
         for (int i = 0; i < n; ++i) {
             v[i] = make_vertex(queue[i]);
+        }
+        if (target_now == 0) {
+            several_pages = several_pages || (only_page != ~0u && only_page != state_page);
+            only_page = state_page;
+            for (int i = 0; i < n; ++i) {
+                lowest = std::max(lowest, std::min(v[i].y, static_cast<float>(st.sy1) + 1.0f));
+            }
         }
         // Flat shading: the last vertex's colour.
         if (!gouraud) {
@@ -2695,6 +2716,9 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     m->queued = 0;
     m->screen_upload_page = ~0u;
     m->drawn_height = 0;
+    m->only_page = ~0u;
+    m->several_pages = false;
+    m->lowest = 0.0f;
     out.height = 448;  // the display's; the lines drawn in, when the frame shows them, below
     m->walk_chain(ram, ram_size, tag);
     m->run_vif();
@@ -2702,6 +2726,15 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     // The picture is drawn in fewer lines than the display shows (stretched by the copy left
     // out): the frame's height is those lines, so the backend stretches them over the screen as
     // the copy did (the menus' and the HUD's bottom 32 lines were cut off, the pause shadow short).
+    // A frame shown before that copy is the same picture, its page's lines those of the last copy (the
+    // last step of the fade when the ship takes off: 32 lines at the bottom stayed bright for it).
+    if (m->drawn_height == 0 && !m->several_pages) {
+        for (const auto& sp : m->screen_pages) {
+            if (sp.page == m->only_page && m->lowest <= static_cast<float>(sp.drawn)) {
+                m->drawn_height = sp.drawn;
+            }
+        }
+    }
     if (m->drawn_height >= 200 && m->drawn_height < out.height) {
         out.height = m->drawn_height;
     }

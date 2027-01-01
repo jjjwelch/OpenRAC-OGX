@@ -47,6 +47,9 @@ class Mesh:
     normals: list[Vec3] | None = None
     skins: list[tuple[tuple[int, int], ...]] | None = None
     light_slots: list[int] | None = None
+    # Per vertex, for a tie: where it has moved to when the next level of detail takes over (x, y, z
+    # added to its place) and the two light slots whose colours it blends towards on the way.
+    morphs: list[tuple[Vec3, tuple[int, int]]] | None = None
     faces: dict[tuple | None, list[tuple[int, int, int]]] = field(default_factory=dict)
 
     def add_face(self, texture: tuple | None, face: tuple[int, int, int]) -> None:

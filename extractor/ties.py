@@ -13,15 +13,15 @@ from gc_tie_colours import vertex_normals
 from mesh import Mesh, texture_key, unit_normal
 
 
-def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC1) -> Mesh:
-    """Recover LOD 0 by replaying each packet's GS writes in address order.
+def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC1, lod: int = 0) -> Mesh:
+    """Recover LOD 0 (or LOD, of the three) by replaying each packet's GS writes in address order.
 
     GS qword costs: a material (AD GIF) takes 6, a strip's GIF tag 1 and
     a vertex 3. A vertex may be written to two addresses. Missing or
     conflicting writes raise instead of being guessed.
     """
     header = span(data, 0, 0x70)
-    packet_table, = unpack("<I", header)
+    packet_table, = unpack("<I", header, 4 * lod)
     scale, = unpack("<f", header, 0x40)
     if not math.isfinite(scale) or scale <= 0:
         raise FormatError("invalid tie scale")
@@ -39,9 +39,9 @@ def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC
     # whatever their texels' alpha. The Galactic Rangers' dropship's hull (Veldin's ties 6759, 6760
     # and 6762) is textured with pictures at alpha 0x0B to 0x1E: weighed by it, it was see-through.
     opaque = [gs_alpha_opaque(ad_gifs, i * 80 + 64) for i in range(material_count)]
-    packet_count = header[layout.packet_count]
+    packet_count = header[layout.packet_count + lod]
     table = span(data, packet_table, packet_count * 16)
-    mesh = Mesh(name, light_slots=[])
+    mesh = Mesh(name, light_slots=[], morphs=[] if layout.light_slots else None)
     normal_offset, = unpack("<I", header, layout.normals)
     normal_table = None
     if normal_offset:
@@ -75,7 +75,9 @@ def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC
         if len(fat) % 24 not in (0, 8):
             raise FormatError("misaligned tie extended vertices")
         raw = list(struct.iter_unpack("<3hH3hH", regular))
+        deltas = [(0, 0, 0)] * len(raw)
         for at in range(0, len(fat) - 23, 24):  # An odd count leaves 8 bytes of padding.
+            deltas.append(unpack("<3h", fat, at))
             x, y, z = unpack("<3h", fat, at + 8)
             s, t, q, second = unpack("<3hH", fat, at + 16)
             raw.append((x, y, z, unpack("<H", fat, at + 6)[0], s, t, q, second))
@@ -90,14 +92,17 @@ def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC
             fat_base = (regular_count + 3) // 4 * 4
             slots = [slot_bytes[i] if i < regular_count else slot_bytes[fat_base + 4 * (i - regular_count)]
                      for i in range(len(raw))]
+            towards = [(slots[i],) * 2 if i < regular_count
+                       else tuple(slot_bytes[fat_base + 4 * (i - regular_count) + 1:][:2]) for i in range(len(raw))]
         else:
             slots = [0] * len(raw)
+            towards = [(0, 0)] * len(raw)
         if layout.vertex_colours and len(raw) != entry[10]:
             raise FormatError("tie packet vertex count differs from its colour count")
         writes, colours = {}, {}
-        for k, ((x, y, z, first, s, t, q, second), slot) in enumerate(zip(raw, slots)):
+        for k, ((x, y, z, first, s, t, q, second), slot, delta, to) in enumerate(zip(raw, slots, deltas, towards)):
             for address in {first, second} - {0}:
-                if writes.setdefault(address, (x, y, z, s, t, q, slot)) != (x, y, z, s, t, q, slot):
+                if writes.setdefault(address, (x, y, z, s, t, q, slot, delta, to)) != (x, y, z, s, t, q, slot, delta, to):
                     raise FormatError("conflicting tie vertex writes")
                 colours.setdefault(address, colour_base + k)
         if layout.vertex_colours:
@@ -136,7 +141,7 @@ def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC
             elif address in writes:
                 if not strip_index:
                     raise FormatError("tie vertex precedes its strip")
-                x, y, z, s, t, q, slot = writes.pop(address)
+                x, y, z, s, t, q, slot, delta, to = writes.pop(address)
                 colour = colours[address] if layout.vertex_colours else slot & 0x3F
                 if q != 4096:
                     raise FormatError("unsupported tie perspective texture coordinate")
@@ -144,6 +149,8 @@ def tie_mesh(data: bytes, remap: bytes, name: str, fmt: games.Format = games.RAC
                 mesh.positions.append((x * scale / 1024, y * scale / 1024, z * scale / 1024))
                 mesh.uvs.append((s / 4096, t / 4096))
                 mesh.light_slots.append(colour)
+                if mesh.morphs is not None:
+                    mesh.morphs.append((tuple(d * scale / 1024 for d in delta), (to[0] & 0x3F, to[1] & 0x3F)))
                 if normal_table is not None:
                     mesh.normals.append(normal_table[colour] if colour < len(normal_table)
                                         else (0.0, 0.0, 0.0))
