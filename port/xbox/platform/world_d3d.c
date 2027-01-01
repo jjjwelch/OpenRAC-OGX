@@ -199,6 +199,7 @@ static struct {
     uint32_t *block_last;    /* per model (block_key): the copy used last, ~0 for none */
     uint8_t *block_want;     /* per model: an instance draws it, and it can be recorded */
     uint32_t block_gone, block_next_key; /* some were let go (give_back); how far recording them again is */
+    uint32_t block_asked[64], block_asked_count; /* those the last picture wanted */
     D3DPushBuffer inst_tmpl; /* an empty buffer's header */
     void *inst_mem[256];     /* the pieces of memory the blocks are in */
     uint32_t piece_used[256]; /* the picture each was last drawn from in */
@@ -3817,8 +3818,11 @@ static int block_record(uint32_t key) {
 static struct Block *block_take(uint32_t key) {
     const uint32_t last = g_w.block_last[key];
     uint32_t n;
-    if (last == ~0u)
+    if (last == ~0u) {
+        if (g_w.block_gone && g_w.block_want[key] && g_w.block_asked_count < sizeof g_w.block_asked / sizeof g_w.block_asked[0])
+            g_w.block_asked[g_w.block_asked_count++] = key; /* in view: recorded again before the others */
         return NULL;
+    }
     n = g_w.blocks[last].next; /* the one used longest ago */
     if ((int32_t)(g_w.blocks[n].used - g_block_done) > 0) {
         const uint32_t from = n;
@@ -3943,7 +3947,7 @@ void openrac_xbox_world_remake(void) {
     const DWORD tint = g_tint;
     const uint32_t fade = g_fade;
     const int solid = g_glass_solid;
-    uint32_t done = 0;
+    uint32_t done = 0, asked = 0;
     if (!g_w.block_gone || !g_w.block_last || (int)(GetTickCount() - wait_until) < 0)
         return;
     if (free_memory() < INST_FREE_FLOOR + 1024u * 1024u) {
@@ -3953,19 +3957,22 @@ void openrac_xbox_world_remake(void) {
     g_tint = 0;
     g_fade = 0x80;
     g_glass_solid = 0;
-    for (; g_w.block_next_key < keys && cycles_now() - start < 733333u; ++g_w.block_next_key) { /* 1 ms */
+    while (g_w.block_next_key < keys && cycles_now() - start < 1100000u) { /* 1.5 ms */
+        const uint32_t key = asked < g_w.block_asked_count ? g_w.block_asked[asked++] : g_w.block_next_key++;
         int got;
-        if (!g_w.block_want[g_w.block_next_key] || g_w.block_last[g_w.block_next_key] != ~0u)
+        if (!g_w.block_want[key] || g_w.block_last[key] != ~0u)
             continue;
-        got = block_record(g_w.block_next_key);
+        got = block_record(key);
         ++done;
         if (got < 0) { /* the memory is needed elsewhere again */
             wait_until = GetTickCount() + 10000;
+            g_w.block_next_key = 0;
             break;
         }
         if (got == 0)
-            g_w.block_want[g_w.block_next_key] = 0;
+            g_w.block_want[key] = 0;
     }
+    g_w.block_asked_count = 0;
     g_tint = tint;
     g_fade = fade;
     g_glass_solid = solid;
