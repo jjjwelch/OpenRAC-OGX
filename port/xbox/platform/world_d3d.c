@@ -23,6 +23,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "openrac/xbox_wide.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_gs.h"
 #include "openrac/xbox_textures.h"
@@ -7282,7 +7283,9 @@ void openrac_xbox_own_draw(const openrac_gs_world *w, const openrac_gs_own *o, f
     /* The frame's pixels on the surface: stretched over the screen, one to one in a picture. */
     const float px = on_screen ? surface_w / frame_w : 1.0f, py = on_screen ? surface_h / frame_h : 1.0f;
     const float hw = surface_w * 0.5f, hh = surface_h * 0.5f;
-    const float ax = o->focal_x * px / hw, bx = (o->width * 0.5f * px + ox) / hw - 1.0f;
+    /* In a widescreen picture the menus are the 4:3 one in its middle (gs_view.cpp, emit). */
+    const float narrower = on_screen && openrac_xbox_wide ? 1.0f / OPENRAC_XBOX_WIDER : 1.0f;
+    const float ax = narrower * o->focal_x * px / hw, bx = narrower * ((o->width * 0.5f * px + ox) / hw - 1.0f);
     const float ay = o->focal_y * py / hh, by = 1.0f - (o->height * 0.5f * py + oy) / hh;
     float cam[20];
     uint32_t k;

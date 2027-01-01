@@ -188,6 +188,8 @@ static const message k_messages[] = {
       "Drücke die BACK-Taste, um die Karte aufzurufen. So findest du dich leichter zurecht.",
       "Pulsa el botón BACK para que aparezca el mapa. Esto te puede ayudar a localizar tu posición.",
       "Premi il tasto BACK per attivare la mappa. Con questa saprai sempre dove ti trovi."}},
+    {0x7A01, /* the widescreen row of the camera options (xbox/game/wide.c) */
+     {"Widescreen", "Écran 16:9", "Breitbild", "Pantalla 16:9", "Schermo 16:9"}},
     {0x52EB, /* the quick switch's option */
      {"Double-tap Y", "Appuyer deux fois sur Y", "Y zweimal drücken", "Pulsar dos veces Y", "Premi due volte Y"}},
 };

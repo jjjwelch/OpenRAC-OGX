@@ -23,3 +23,11 @@ Each VAG stream the sector map names (lumps/**/music/NNN.bin) becomes music/<fir
 Xbox ADPCM is 64 samples a 36-byte block (the header sample and 63 nibbles; the last nibble is not
 played: RXDK libdsound imaadpcm.cpp). xbox_adpcm.c wrote 65 before the fix, which ran the sound
 1.5% fast against the picture.
+
+## The HD collection's movies
+
+`bik_to_xmv.py` makes the same files from the HD collection's Bink movies at 640 x 480, the whole of the
+Xbox's picture, with the PS2 movie's sound and brightness. They go in D:\data\xbox\movies_hd\, which is looked in
+first, by the number of the disc's 25-a-second movie: logo_movie 001 (--splice), infobots[1-18] 022-039,
+story[0-11] 052-063, help[0-2] 067-069, special[0-3] 075-078, attract[0-3] 084-087. The disc's other set,
+at 30 a second, plays the same ones (game/common/program/movie.cpp, xmv_path_for).

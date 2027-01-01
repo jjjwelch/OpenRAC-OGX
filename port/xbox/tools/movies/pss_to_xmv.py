@@ -107,6 +107,14 @@ def convert(src, dst, bitrate, pss_audio, qmin=3, sharpen=0.5):
             run([os.path.join(os.path.dirname(os.path.abspath(__file__)), 'xbox_adpcm'), str(CHANNELS), raw, wav])
             audio = open(wav, 'rb').read()
             audio = audio[:len(audio) - len(audio) % BLOCK]
+    out = pack(extradata, frames, fps, audio, 512, 416, src)
+    open(dst, 'wb').write(out)
+    return len(frames), fps, len(audio) and len(audio) // BLOCK * SAMPLES_PER_BLOCK / RATE, len(out)
+
+
+def pack(extradata, frames, fps, audio, width, height, src):
+    """The XMV: WMV2 frames and ADPCM blocks in fixed packets."""
+    audio = audio[:len(audio) - len(audio) % BLOCK]
     # No sound: a silent track all the same (ADPCM of zeros), so every movie has the same layout.
     blocks_needed = int(len(frames) / fps * RATE / SAMPLES_PER_BLOCK) + 1
     if not audio:
@@ -115,7 +123,8 @@ def convert(src, dst, bitrate, pss_audio, qmin=3, sharpen=0.5):
 
     # Frame times (ms, cumulative rounding) and each frame's share of the audio blocks.
     times = [round(i * 1000 / fps) for i in range(len(frames) + 1)]
-    total_blocks = len(audio) // BLOCK
+    # (Sound past the last frame would all go with that one, and not fit its packet.)
+    total_blocks = min(len(audio) // BLOCK, int(times[-1] / 1000 * RATE / SAMPLES_PER_BLOCK) + 1)
 
     def blocks_by(frame):  # audio blocks due by the start of `frame`
         if frame >= len(frames):
@@ -150,7 +159,7 @@ def convert(src, dst, bitrate, pss_audio, qmin=3, sharpen=0.5):
     out = bytearray()
     duration = times[-1]
     out += struct.pack('<IIII', PACKET, PACKET, PACKET, 0x58626F78)  # 'xobX'
-    out += struct.pack('<IIII', 1, 512, 416, duration)
+    out += struct.pack('<IIII', 1, width, height, duration)
     out += struct.pack('<HH', 1, 0)
     out += struct.pack('<HHIHH', WAVE_FORMAT_XBOX_ADPCM, CHANNELS, RATE, 4, 0)
     for n, (video, count, first, a) in enumerate(packets):
@@ -162,8 +171,7 @@ def convert(src, dst, bitrate, pss_audio, qmin=3, sharpen=0.5):
             sys.exit(f"{src}: packet {n} is {len(pkt)} bytes, more than {size}")
         out += pkt + b'\0' * (size - len(pkt))
     # A short last packet is fine for the reader; keep it whole anyway (sector-friendly).
-    open(dst, 'wb').write(out)
-    return len(frames), fps, len(audio) and len(audio) / BLOCK * SAMPLES_PER_BLOCK / RATE, len(out)
+    return out
 
 
 def main():

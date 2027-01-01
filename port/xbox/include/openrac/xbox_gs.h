@@ -219,6 +219,9 @@ void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *
 /* The same, from a malloc'd picture already in the chip's order (B low, A high), which the
  * picture takes and frees. */
 void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *argb);
+/* A movie's frame, malloc'd, as brightness and colour (YUY2, at most 640 x 480, a whole number of 32 pixels
+ * across): taken and freed. */
+void openrac_xbox_gs_upload_yuy2(uint32_t id, int width, int height, uint8_t *yuy2);
 /* How many frames the picture has drawn: a producer can wait for its frame to be taken. */
 uint32_t openrac_xbox_gs_drawn(void);
 /* Whether the last frame submitted is still waiting for the picture to take it: a new one would

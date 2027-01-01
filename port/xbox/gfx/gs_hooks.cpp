@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/log.h"
+#include "openrac/xbox_wide.h"
 #include "openrac/game_host.h"
 #include "openrac/guest.h"
 #include "xbox/gfx/gs_view.h"
@@ -493,7 +494,7 @@ void take_glints(State& s, const std::uint8_t* ram, std::uint32_t ram_size) {
         const float pixels = g.size * (static_cast<float>(g.bright + 16) / 64.0f)
                              * (24.0f - std::clamp(distance, 2.0f, 18.0f));
         // 256 pixels from the middle of the screen to its side; a line is 1.0625 times as high.
-        const float half = pixels * z * w.tan_x / 256.0f;
+        const float half = pixels * z * (openrac_xbox_wide ? w.tan_x / OPENRAC_XBOX_WIDER : w.tan_x) / 256.0f;
         const float sine = std::sin(g.turn) * half, cosine = std::cos(g.turn) * half;
         const float across[4] = {sine, cosine, -cosine, -sine}, down[4] = {cosine, -sine, sine, -cosine};
         openrac_gs_quad& o = g_world.quads[g_world.quad_count];
@@ -1532,6 +1533,20 @@ extern "C" void openrac_gsview_frame(
            })) {
         for (Vertex& v : s.frame.vertices) {
             v.rgba &= 0xFF000000u;
+        }
+    }
+    // In a level the game clears to the same green before its world. Where nothing of the level is, it
+    // showed: a line between Rilgar's sea and sky as the ship lands. The fog's colour there instead.
+    if (g_world.valid != 0 && s.frame.world_at > 0) {
+        const std::uint32_t fog = (g_world.fog_colour >> 16 & 0xFF) | (g_world.fog_colour & 0xFF00) | (g_world.fog_colour & 0xFF) << 16;
+        for (int k = 0; k < s.frame.world_at && k < static_cast<int>(s.frame.draws.size()); ++k) {
+            const Draw& d = s.frame.draws[static_cast<std::size_t>(k)];
+            for (std::uint32_t i = 0; d.target == 0 && d.own == 0 && d.state.texture == 0 && !d.state.blend && i < d.count; ++i) {
+                Vertex& v = s.frame.vertices[d.first + i];
+                if ((v.rgba & 0xFF00FF) == 0 && (v.rgba & 0xFF00) != 0) {
+                    v.rgba = (v.rgba & 0xFF000000u) | fog;
+                }
+            }
         }
     }
     hand_over(s, !behind);

@@ -336,7 +336,7 @@ XmvMovie *openrac_xmv_open(const char *path, int *width, int *height, double *fp
     m->width = rl32(head + 20);
     m->height = rl32(head + 24);
     m->tracks = head[32] | (head[33] << 8);
-    if (m->tracks > 4 || m->width == 0 || m->height == 0 || m->width > 1024 || m->height > 1024)
+    if (m->tracks > 4 || m->width == 0 || m->height == 0 || m->width > 640 || m->height > 480 || m->width % 16 != 0)
         goto fail;
     if (m->tracks && !read_exact(m->file, head + 36, 12 * m->tracks))
         goto fail;
@@ -461,49 +461,41 @@ int openrac_xmv_skip_frame(XmvMovie *m) {
     return decode_next(m);
 }
 
-int openrac_xmv_next_frame(XmvMovie *m, uint32_t *argb, int pitch) {
-    /* The colours by table: luma's share, and 0..255 kept to that range (a byte a value, from -256). */
-    static int16_t luma[256];
-    static uint8_t keep[1024];
-    const uint8_t *const in = keep + 256;
-    uint32_t x, y, w, h, cw;
-    int r = openrac_xmv_skip_frame(m);
-    if (keep[1023] == 0) {
-        int k;
-        for (k = 0; k < 256; ++k)
-            luma[k] = (int16_t)((298 * (k - 16) + 128) >> 8);
-        for (k = 0; k < 1024; ++k)
-            keep[k] = (uint8_t)(k < 256 ? 0 : k > 511 ? 255 : k - 256);
-    }
+int openrac_xmv_next_frame(XmvMovie *m, uint8_t *yuy2) {
+    const int r = openrac_xmv_skip_frame(m);
+    uint32_t x, y, wide;
     if (r != 1)
         return r;
-    w = m->core->MBWidth * 16;
-    h = m->core->MBHeight * 16;
-    cw = m->core->MBWidth * 8;
-    if (w > m->width)
-        w = m->width;
-    if (h > m->height)
-        h = m->height;
-    for (y = 0; y < h; y += 2) {
-        const uint8_t *y0 = m->core->pYDisplayed + y * m->core->MBWidth * 16, *y1 = y0 + m->core->MBWidth * 16;
-        const uint8_t *u = m->core->pUDisplayed + (y / 2) * cw, *v = m->core->pVDisplayed + (y / 2) * cw;
-        uint32_t *o0 = argb + (size_t)y * (uint32_t)pitch, *o1 = o0 + pitch;
-        for (x = 0; x < w; x += 2) {
-            const int d = u[x / 2] - 128, e = v[x / 2] - 128;
-            const uint8_t *const red = in + ((409 * e) >> 8), *const green = in + ((-100 * d - 208 * e) >> 8),
-                          *const blue = in + ((516 * d) >> 8);
-#define PIXEL(at) \
-    (c = luma[at], 0xFF000000u | ((uint32_t)red[c] << 16) | ((uint32_t)green[c] << 8) | (uint32_t)blue[c])
-            int c;
-            o0[x] = PIXEL(y0[x]);
-            o0[x + 1] = PIXEL(y0[x + 1]);
-            if (y + 1 < h) {
-                o1[x] = PIXEL(y1[x]);
-                o1[x + 1] = PIXEL(y1[x + 1]);
-            }
-#undef PIXEL
+    wide = m->core->MBWidth * 16;
+    /* Two pixels a dword: brightness, U, brightness, V. Sixteen pixels at a time (MMX). */
+    for (y = 0; y < m->height; ++y) {
+        const uint8_t *l = m->core->pYDisplayed + y * wide, *u = m->core->pUDisplayed + (y / 2) * (wide / 2),
+                      *v = m->core->pVDisplayed + (y / 2) * (wide / 2);
+        uint8_t *o = yuy2 + (size_t)y * m->width * 2;
+        for (x = 0; x + 16 <= m->width; x += 16, o += 32) {
+            __asm__ __volatile__(
+                "movq (%1), %%mm0\n\t"
+                "movq 8(%1), %%mm2\n\t"
+                "movq (%2), %%mm4\n\t"
+                "movq (%3), %%mm5\n\t"
+                "movq %%mm4, %%mm6\n\t"
+                "punpcklbw %%mm5, %%mm4\n\t"
+                "punpckhbw %%mm5, %%mm6\n\t"
+                "movq %%mm0, %%mm1\n\t"
+                "punpcklbw %%mm4, %%mm0\n\t"
+                "punpckhbw %%mm4, %%mm1\n\t"
+                "movq %%mm2, %%mm3\n\t"
+                "punpcklbw %%mm6, %%mm2\n\t"
+                "punpckhbw %%mm6, %%mm3\n\t"
+                "movq %%mm0, (%0)\n\t"
+                "movq %%mm1, 8(%0)\n\t"
+                "movq %%mm2, 16(%0)\n\t"
+                "movq %%mm3, 24(%0)"
+                : : "r"(o), "r"(l + x), "r"(u + x / 2), "r"(v + x / 2)
+                : "mm0", "mm1", "mm2", "mm3", "mm4", "mm5", "mm6", "memory");
         }
     }
+    __asm__ __volatile__("emms");
     return 1;
 }
 

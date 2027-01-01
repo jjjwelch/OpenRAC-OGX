@@ -19,6 +19,7 @@
 #include "common/log.h"
 #include "renderer/direct/gs.h"
 #include "renderer/textures/texture.h"
+#include "openrac/xbox_wide.h"
 #include "xbox/gfx/icons.h"
 
 namespace openrac::gsview {
@@ -550,6 +551,8 @@ struct Translator::Impl {
 
     Frame* out = nullptr;
     bool split_next = false;  // the next primitive starts a draw of its own (after a marker)
+    // The widescreen picture (xbox_wide.h): whether this frame is one, and its markers' say.
+    bool wide = false, wide_band = false, wide_side = false, wide_whole = false;
 
     // ---- Uploads ----
 
@@ -1810,7 +1813,55 @@ struct Translator::Impl {
         ++out->stats.screen_pictures;
     }
 
+    // A draw on the screen in a widescreen picture: the game's 4:3 one in the middle, narrower by as
+    // much as the television widens it, but for what covers the picture from side to side or from top to
+    // bottom (the fades, in strips; the black bars; the picture behind a menu).
     void emit(const DrawState& st, bool lines, const Vertex* v, int n) {
+        if (!wide || target_now != 0 || wide_whole || n > 6) {
+            put(st, lines, v, n);
+            return;
+        }
+        const float w = static_cast<float>(out->width);
+        float x0 = v[0].x, x1 = x0, y0 = v[0].y, y1 = y0;
+        bool straight = !lines;
+        for (int i = 1; i < n; ++i) {
+            x0 = std::min(x0, v[i].x);
+            x1 = std::max(x1, v[i].x);
+            y0 = std::min(y0, v[i].y);
+            y1 = std::max(y1, v[i].y);
+        }
+        for (int i = 0; i < n; ++i) {
+            straight = straight && (v[i].x == x0 || v[i].x == x1) && (v[i].y == y0 || v[i].y == y1);
+        }
+        if (straight && ((x0 <= 1.0f && x1 >= w - 1.0f) || (y0 <= 2.0f && y1 >= 400.0f))) {
+            put(st, lines, v, n);
+            return;
+        }
+        const float middle = w * 0.5f, narrower = 1.0f / OPENRAC_XBOX_WIDER;
+        const float side = !wide_side ? 0.0f : x0 + x1 < w ? -static_cast<float>(OPENRAC_XBOX_WIDE_SIDE)
+                                                           : static_cast<float>(OPENRAC_XBOX_WIDE_SIDE);
+        Vertex moved[6];
+        for (int i = 0; i < n; ++i) {
+            moved[i] = v[i];
+            moved[i].x = middle + (v[i].x + side - middle) * narrower;
+        }
+        put(wide_scissor(st), lines, moved, n);
+    }
+
+    // The scissor for a draw made narrower: the whole width stays it, unless the menus' band is on.
+    DrawState wide_scissor(DrawState st) const {
+        const int w = out->width;
+        if (wide_band || st.sx0 > 0 || st.sx1 < w - 1) {
+            const float middle = static_cast<float>(w) * 0.5f, narrower = 1.0f / OPENRAC_XBOX_WIDER;
+            const float from = middle + (static_cast<float>(st.sx0) - middle) * narrower;
+            const float to = middle + (static_cast<float>(st.sx1 + 1) - middle) * narrower;
+            st.sx0 = static_cast<std::uint16_t>(std::max(from, 0.0f));
+            st.sx1 = static_cast<std::uint16_t>(std::max(to + 0.5f, 1.0f) - 1.0f);
+        }
+        return st;
+    }
+
+    void put(const DrawState& st, bool lines, const Vertex* v, int n) {
         Frame& f = *out;
         if (f.draws.empty() || !(f.draws.back().state == st) || f.draws.back().lines != lines
             || f.draws.back().target != target_now || split_next) {
@@ -2069,6 +2120,12 @@ struct Translator::Impl {
                 break;
             }
             case 0x7F:  // NOP: the port's markers
+                switch (v >> 48) {
+                    case OPENRAC_WIDE_BAND: wide_band = (v & 1) != 0; break;
+                    case OPENRAC_WIDE_SIDE: wide_side = (v & 1) != 0; break;
+                    case OPENRAC_WIDE_WHOLE: wide_whole = (v & 1) != 0; break;
+                    default: break;
+                }
                 if ((v >> 48) == 0x574C && out->world_at < 0) {  // kWorldMarker: the world goes here
                     out->world_at = static_cast<int>(out->draws.size());
                     split_next = true;
@@ -2695,6 +2752,10 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     m->out = &out;
     m->gif = Impl::Gif{};
     m->split_next = false;
+#if defined(OPENRAC_XBOX)
+    m->wide = openrac_xbox_wide != 0;
+#endif
+    m->wide_band = m->wide_side = m->wide_whole = false;
     m->queued = 0;
     m->screen_upload_page = ~0u;
     m->drawn_height = 0;

@@ -364,10 +364,25 @@ std::string xmv_path_for(std::uint32_t lsn) {
     }
     for (const auto& [first, number] : movies) {
         if (first == lsn) {
-            std::string path = "D:\\data\\xbox\\movies\\" + number + ".xmv";
-            if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
-                std::fclose(f);
-                return path;
+            // The one made from the HD collection's first (bik_to_xmv.py). The disc has each movie twice, at 30
+            // and at 25 frames a second; of the HD ones there is one for both, by the second's number.
+            static constexpr struct {
+                int from, to, by;
+            } kTwice[] = {{0, 0, 1}, {2, 20, 19}, {40, 51, 12}, {64, 66, 3}, {70, 73, 5}, {80, 83, 4}};
+            int n = std::atoi(number.c_str());
+            for (const auto& t : kTwice) {
+                if (n >= t.from && n <= t.to) {
+                    n += t.by;
+                    break;
+                }
+            }
+            char hd[64];
+            std::snprintf(hd, sizeof hd, "D:\\data\\xbox\\movies_hd\\%03d.xmv", n);
+            for (const std::string& path : {std::string(hd), "D:\\data\\xbox\\movies\\" + number + ".xmv"}) {
+                if (std::FILE* f = std::fopen(path.c_str(), "rb")) {
+                    std::fclose(f);
+                    return path;
+                }
             }
             return {};
         }
@@ -406,9 +421,6 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         log::warn("movie at sector {}: {} would not open; the PSS instead", lsn, path);
         return -1;
     }
-    int tw = 1, th = 1;
-    while (tw < w) tw *= 2;
-    while (th < h) th *= 2;
     openrac_xbox_gs_expect_nothing("a movie");
     log::info("movie at sector {}: {} ({}x{}, {:.2f} fps, {})", lsn, path, w, h, fps,
               openrac_xmv_has_sound(movie) ? "with sound" : "no sound");
@@ -423,7 +435,7 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
     draw.sy1 = static_cast<std::uint16_t>(h - 1);
     draw.first = 0;
     draw.count = 6;
-    const float u1 = static_cast<float>(w) / tw, v1 = static_cast<float>(h) / th;
+    const float u1 = 1.0f, v1 = 1.0f;
     const openrac_gs_vertex corner[4] = {
         {0, 0, 0, 0, 0, 1, 0x80808080u},
         {static_cast<float>(w), 0, 0, u1, 0, 1, 0x80808080u},
@@ -450,27 +462,23 @@ int play_movie_xmv(std::uint32_t lsn, int start_skips) {
         if (r != 1) {
             break;
         }
-        auto* argb = static_cast<std::uint32_t*>(std::malloc(static_cast<std::size_t>(tw) * th * 4));
-        if (argb == nullptr) {
+        // Two bytes a pixel, brightness and colour apart: the chip makes the colours.
+        auto* yuy2 = static_cast<std::uint8_t*>(std::malloc(static_cast<std::size_t>(w) * h * 2));
+        if (yuy2 == nullptr) {
             break;
         }
         const auto began = std::chrono::steady_clock::now();
-        r = openrac_xmv_next_frame(movie, argb, tw);
+        r = openrac_xmv_next_frame(movie, yuy2);
         const double spent = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count() * 1000.0;
         decode_ms += spent;
         decode_most = std::max(decode_most, spent);
-        // The texture past the picture, which its last line blends with: that line again.
-        for (int y = h; y < std::min(th, h + 2) && r == 1; ++y) {
-            std::memcpy(argb + static_cast<std::size_t>(y) * tw, argb + static_cast<std::size_t>(h - 1) * tw,
-                        static_cast<std::size_t>(tw) * 4);
-        }
         if (r != 1) {
-            std::free(argb);
+            std::free(yuy2);
             break;
         }
         ++decoded;
         const std::uint32_t drawn = openrac_xbox_gs_drawn();
-        openrac_xbox_gs_upload_argb(kMovieTexture, tw, th, argb);
+        openrac_xbox_gs_upload_yuy2(kMovieTexture, w, h, yuy2);
         // To be seen a set time after its place in the movie, whatever its decoding took.
         openrac_xbox_gs_show(openrac_xbox_pace_movie(
             static_cast<double>(decoded - 1) / fps + 0.045

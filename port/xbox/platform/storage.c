@@ -34,6 +34,7 @@
 
 #include "openrac/games/rac1_save.h"
 #include "openrac/xbox_storage.h"
+#include "openrac/xbox_wide.h"
 
 void openrac_xbox_console_line(const char *text, size_t length); /* console.c */
 void openrac_xbox_log_info(const char *text);                    /* xbox_main.cpp */
@@ -653,4 +654,34 @@ int openrac_xbox_save_put(int slot, const void *bytes, unsigned size) {
     say(line);
     openrac_xbox_sfx_mark();
     return ok;
+}
+
+/* The picture's shape (xbox_wide.h), in a file of one line. */
+#define DISPLAY_FILE "T:\\display.ini"
+
+int openrac_xbox_wide_load(void) {
+    char text[32];
+    DWORD n = 0;
+    HANDLE f = CreateFileA(DISPLAY_FILE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE)
+        return -1;
+    if (!ReadFile(f, text, sizeof text - 1, &n, NULL))
+        n = 0;
+    CloseHandle(f);
+    text[n] = 0;
+    return strncmp(text, "widescreen=", 11) == 0 && (text[11] == '0' || text[11] == '1') ? text[11] - '0' : -1;
+}
+
+void openrac_xbox_wide_keep(int on) {
+    const char *text = on ? "widescreen=1\r\n" : "widescreen=0\r\n";
+    DWORD n = 0;
+    HANDLE f = CreateFileA(DISPLAY_FILE, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    int kept = 0;
+    if (f != INVALID_HANDLE_VALUE) {
+        kept = WriteFile(f, text, (DWORD)strlen(text), &n, NULL) && n == strlen(text);
+        CloseHandle(f);
+    }
+    say(on ? "display: 16:9 chosen" : "display: 4:3 chosen");
+    if (!kept)
+        say("display: the choice could not be kept");
 }

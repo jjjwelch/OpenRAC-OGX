@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "openrac/xbox_wide.h"
 #include "openrac/xbox_gs.h"
 
 /* ---- The mailbox ---- */
@@ -43,7 +44,7 @@ typedef struct Upload {
     uint32_t id;
     int w, h;
     uint32_t *rgba;
-    int argb; /* already the chip's order (B low): swizzled as it is */
+    int argb; /* 1: already the chip's order (B low): swizzled as it is; 2: YUY2, a movie's frame */
 } Upload;
 
 static volatile LONG g_drawn; /* frames drawn (openrac_xbox_gs_drawn) */
@@ -140,6 +141,10 @@ void openrac_xbox_gs_upload(uint32_t id, int width, int height, const uint32_t *
 
 void openrac_xbox_gs_upload_argb(uint32_t id, int width, int height, uint32_t *argb) {
     queue_upload(id, width, height, argb, 1);
+}
+
+void openrac_xbox_gs_upload_yuy2(uint32_t id, int width, int height, uint8_t *yuy2) {
+    queue_upload(id, width, height, (uint32_t *)yuy2, 2);
 }
 
 int openrac_xbox_gs_waiting(void) {
@@ -666,6 +671,10 @@ static int tex_upload(const Upload *u) {
     D3DLOCKED_RECT lr;
     uint32_t n = (uint32_t)u->w * (uint32_t)u->h, i;
 
+    if (u->argb == 2) {
+        (void)picture_upload(u); /* or the one before stays */
+        return 1;
+    }
     /* Swizzled textures are powers of two; gs_view makes no other (a picture of another size
      * would be: no game this builds sends one). */
     if (u->w <= 0 || u->h <= 0 || (u->w & (u->w - 1)) || (u->h & (u->h - 1)))
@@ -722,12 +731,35 @@ static D3DSurface *g_sheet_surf[SHEETS];
  * without: the movies after Veldin were black (boot107). The sheet is there from the start, and
  * linear: the picture goes in as it is, not swizzled. The small pictures take it back. */
 static uint32_t g_picture_id;
+/* A movie's frame is in the same memory as YUY2, as big as the screen (two bytes a pixel, 600 KB of the
+ * sheet's 1 MB); the chip makes the colours as it reads it. Its width and height; 0: not one. */
+static D3DTexture g_picture_yuy2;
+static int g_picture_w, g_picture_h;
 static int picture_upload(const Upload *u) {
     D3DTexture *sheet = g_sheet[SHEETS - 1];
     D3DLOCKED_RECT lr;
     int y;
-    if (!sheet || u->w > SHEET || u->h > SHEET)
+    if (!sheet)
         return 0;
+    if (u->argb == 2) {
+        if (u->w * 2 * u->h > SHEET * SHEET * 4 || u->w % 32 != 0)
+            return 0;
+        lr.pBits = NULL;
+        D3DTexture_LockRect(sheet, 0, &lr, NULL, 0); /* (waits for the chip to be done with the one before) */
+        if (!lr.pBits)
+            return 0;
+        memcpy(lr.pBits, u->rgba, (size_t)u->w * u->h * 2);
+        D3DTexture_UnlockRect(sheet, 0);
+        XGSetTextureHeader(u->w, u->h, 1, 0, D3DFMT_YUY2, 0, &g_picture_yuy2, 0, u->w * 2);
+        D3DResource_Register((D3DResource *)&g_picture_yuy2, lr.pBits);
+        g_picture_w = u->w;
+        g_picture_h = u->h;
+        g_picture_id = u->id;
+        return 1;
+    }
+    if (u->w > SHEET || u->h > SHEET)
+        return 0;
+    g_picture_w = g_picture_h = 0;
     lr.pBits = NULL;
     D3DTexture_LockRect(sheet, 0, &lr, NULL, 0);
     if (!lr.pBits)
@@ -1050,9 +1082,11 @@ static BVertex *g_soft;
 static uint32_t g_soft_cap;
 
 static int is_letter(const openrac_gs_vertex *v, const Tex *t) {
-    return t->w == 256 && t->h == 128 && is_piece(v) && fabsf((v[1].u - v[0].u) * 256.0f - (v[1].x - v[0].x)) < 0.01f
+    const float texels = (v[1].u - v[0].u) * 256.0f, across = v[1].x - v[0].x;
+    return t->w == 256 && t->h == 128 && is_piece(v)
+        && (fabsf(texels - across) < 0.01f || (openrac_xbox_wide && fabsf(texels / OPENRAC_XBOX_WIDER - across) < 0.01f))
         && fabsf((v[2].v - v[0].v) * 128.0f - (v[2].y - v[0].y)) < 0.01f && v[2].y - v[0].y > 7.9f
-        && v[2].y - v[0].y < 32.1f && v[1].x - v[0].x > 3.9f;
+        && v[2].y - v[0].y < 32.1f && texels > 3.9f;
 }
 
 /* b: the six vertices as they were filled in (u, v from piece_side), t0 and t1 the piece's own
@@ -1099,7 +1133,7 @@ static void set_state(const openrac_gs_draw *d, int depth_wanted, int linear, fl
                 linear_tex = 1;
             }
         } else if (d->texture == g_picture_id) {
-            bt = (D3DBaseTexture *)g_sheet[SHEETS - 1];
+            bt = g_picture_w ? (D3DBaseTexture *)&g_picture_yuy2 : (D3DBaseTexture *)g_sheet[SHEETS - 1];
             linear_tex = 1;
         } else {
             Tex *t = tex_find(d->texture, 0);
@@ -1481,6 +1515,15 @@ int openrac_xbox_gs_render(void *device) {
             vo = (float)from->y;
         } else if (d->texture && d->texture == g_picture_id) {
             tu = tv = (float)SHEET;
+            if (g_picture_w) {
+                tu = (float)g_picture_w;
+                tv = (float)g_picture_h;
+                /* As big as the screen: its own pixels, not blended with the next ones. */
+                if (g_picture_w == 640 && g_picture_h == 480 && !openrac_xbox_wide) {
+                    linear = 0;
+                    uo = vo = 0.25f;
+                }
+            }
         }
 
         /* A texture that has gone (a movie's, let go while its last frame still shows) or was never
@@ -1498,6 +1541,11 @@ int openrac_xbox_gs_render(void *device) {
         if (d->own) {
             D3DRECT place = {0, 0, 640, 480};
             int ok;
+            /* The menus park the panels of the pages not shown past the 4:3 picture's sides. */
+            if (openrac_xbox_wide && on_screen) {
+                place.x1 = 80;
+                place.x2 = 560;
+            }
             if (!on_screen) {
                 if (!g_small_depth)
                     continue;
@@ -1522,12 +1570,16 @@ int openrac_xbox_gs_render(void *device) {
             continue;
         }
 
+        const int movie_narrower = openrac_xbox_wide && on_screen && d->texture && d->texture == g_picture_id;
         float farthest = 1.0f;
         for (k = 0; k < d->count; ++k) {
             const openrac_gs_vertex *s = &g_now.v[d->first + k];
             BVertex *b = &g_bv[d->first + k];
             uint32_t c = s->rgba;
             b->x = s->x * vx + (tg ? (float)tg->x : 0.0f);
+            /* A movie keeps its 4:3 shape in a widescreen picture, black at its sides. */
+            if (movie_narrower)
+                b->x = 320.0f + (b->x - 320.0f) / OPENRAC_XBOX_WIDER;
             b->y = s->y * vy + (tg ? (float)tg->y : 0.0f);
             b->z = s->z;
             if (s->z < farthest)
@@ -1581,9 +1633,14 @@ int openrac_xbox_gs_render(void *device) {
          * chip finds that depth equal to the box's. Nothing can be in front of them, so they go
          * without it: the words came and went over their box as the camera moved (boot107), which
          * the emulator, exact about equal depths, does not show. */
+        const int yuv = g_picture_w && d->texture && d->texture == g_picture_id;
         set_state(d, on_screen && farthest < 0.99999f, linear, vx, vy, tg ? tg->x : 0, tg ? tg->y : 0);
+        if (yuv)
+            D3DDevice_SetRenderState(D3DRS_YUVENABLE, TRUE);
         D3DDevice_DrawVerticesUP(d->lines ? D3DPT_LINELIST : D3DPT_TRIANGLELIST, send_count,
                                  send, sizeof(BVertex));
+        if (yuv)
+            D3DDevice_SetRenderState(D3DRS_YUVENABLE, FALSE);
     }
 
     if (cur_target != 0)

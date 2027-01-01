@@ -3,6 +3,7 @@
 //
 // The Xbox port's 3D world (world.h): the level file, the camera and the instances it sees.
 
+#include "openrac/xbox_wide.h"
 #include "xbox/gfx/world.h"
 
 #include <algorithm>
@@ -101,6 +102,11 @@ Camera read_camera(const std::uint8_t* ram, std::size_t ram_size, int level, std
         c.up[i] = s.up[static_cast<std::size_t>(i)];
     }
     c.tan_x = s.tan_half_fov_x;
+#if defined(OPENRAC_XBOX)
+    if (openrac_xbox_wide) {
+        c.tan_x *= OPENRAC_XBOX_WIDER;
+    }
+#endif
     c.tan_y = s.tan_half_fov_y;
     const float f2 = c.forward[0] * c.forward[0] + c.forward[1] * c.forward[1] + c.forward[2] * c.forward[2];
     if (mobys != nullptr) {

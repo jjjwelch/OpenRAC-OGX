@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "openrac/xbox_wide.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_gs.h"
 
@@ -227,11 +228,18 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     const int progressive = XGetAVPack() == XC_AV_PACK_HDTV && (XGetVideoFlags() & XC_VIDEO_FLAGS_HDTV_480p) != 0;
     if (progressive)
         pp.Flags = D3DPRESENTFLAG_PROGRESSIVE;
+    /* Said with the signal (and in the log); the picture itself is made for it in xbox/game/wide.c. */
+    {
+        const int kept = openrac_xbox_wide_load();
+        openrac_xbox_wide = kept >= 0 ? kept : (XGetVideoFlags() & XC_VIDEO_FLAGS_WIDESCREEN) != 0;
+    }
+    if (openrac_xbox_wide)
+        pp.Flags |= D3DPRESENTFLAG_WIDESCREEN;
     openrac_xbox_d3d_wait_install();
     Direct3D_SetPushBufferSize(256 * 1024, (256 * 1024) / 16);
     if (FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
                                      D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev))) {
-        pp.Flags = 0;
+        pp.Flags &= ~D3DPRESENTFLAG_PROGRESSIVE;
         if (!progressive
             || FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
                                             D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev)))
@@ -239,8 +247,8 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     }
     {
         char line[120];
-        _snprintf(line, sizeof line, "display: 640x480 %s (cable %lu, video flags 0x%lx)",
-                  pp.Flags & D3DPRESENTFLAG_PROGRESSIVE ? "progressive (480p)" : "interlaced (480i)",
+        _snprintf(line, sizeof line, "display: 640x480 %s, %s (cable %lu, video flags 0x%lx)",
+                  pp.Flags & D3DPRESENTFLAG_PROGRESSIVE ? "progressive (480p)" : "interlaced (480i)", openrac_xbox_wide ? "16:9" : "4:3",
                   (unsigned long)XGetAVPack(), (unsigned long)XGetVideoFlags());
         line[sizeof line - 1] = 0;
         openrac_xbox_log_info(line);

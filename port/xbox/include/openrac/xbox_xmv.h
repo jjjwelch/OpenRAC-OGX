@@ -9,8 +9,8 @@ extern "C" {
 typedef struct XmvMovie XmvMovie;
 /* Opens the movie (null if it is missing or not an XMV this reads) and starts its sound. */
 XmvMovie *openrac_xmv_open(const char *path, int *width, int *height, double *fps);
-/* The next frame into `argb` (B low, `pitch` pixels a row): 1, 0 at the end, -1 on a bad file. */
-int openrac_xmv_next_frame(XmvMovie *m, uint32_t *argb, int pitch);
+/* The next frame into `yuy2` (two bytes a pixel, no gap between rows): 1, 0 at the end, -1 on a bad file. */
+int openrac_xmv_next_frame(XmvMovie *m, uint8_t *yuy2);
 /* The next frame decoded but not converted (catching up): as above. */
 int openrac_xmv_skip_frame(XmvMovie *m);
 int openrac_xmv_has_sound(const XmvMovie *m);

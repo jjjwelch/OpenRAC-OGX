@@ -100,6 +100,10 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
          "gen/overlays/shared/follow_camera.c": ["-Dfunc_L00_002EAF50=func_L00_002EAF50__game",
                                                  "-Dfunc_L00_002EB060=func_L00_002EB060__game"],
          "gen/overlays/shared/mission_conditions.c": ["-Dfunc_L00_0024F7E0=func_L00_0024F7E0__game"],
+         # The camera options' page and its widescreen row, and the picture's shape (xbox/game/wide.c).
+         "gen/game/ui/pause.c": ["-Dfunc_002222F8=func_002222F8__game", "-Dfunc_002224A8=func_002224A8__game"],
+         "game/common/program/game_host.cpp": [f"-Dopenrac_{n}=openrac_{n}__host" for n in (
+             "game_picture_wider", "game_hud_side", "frame_hud_side", "frame_wide", "frame_picture_band")],
          "gen/game/render/mobyproc.c": ["-Dfunc_0020ED48=func_0020ED48__game"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
          "gen/overlays/shared/level_runtime_and_menus.c": [
