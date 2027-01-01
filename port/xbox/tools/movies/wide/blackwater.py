@@ -35,10 +35,10 @@ def view(level,plate):
     left=lined_up(0,300,((250,20,320,345),(90,240,300,455))); out=lined_up(590,W,((590,100,835,720),(835,0,985,575),(690,20,775,130),(980,320,1008,425)))
     out[:,:W//2]=left[:,:W//2]; return out
 
-plate=None; base=None
+plate=None; base=None; lines=None; still=None
 def design(c): c=c/255; return np.concatenate([c,c**2,np.ones(c.shape[:-1]+(1,),'f4')],-1)
 def prepare(movie,level):
-    global plate,base
+    global plate,base,lines,still
     plate=background(movie); wide=view(level,plate)
     # the lamp post the movie's edge cuts: the near one's shape, by its height over the horizon
     hy=276.6; k=(415-hy)/(567-hy); spr=plate[:,820:1008].copy(); mt=np.zeros((H,188),'f4')
@@ -54,22 +54,46 @@ def prepare(movie,level):
     print('alike %.2f left over %.1f'%(ok.mean(),e[ok].mean()))
     base=np.clip(design(wide)@C,0,255)
     base=base*(1-sm[...,None])+sp*sm[...,None]
+    # the television's lines stand still: each row's light against the rows round it, over the whole width
+    # (from the movie's last columns alone they went missing beside the kerb's end, but for a few)
+    lum=plate.sum(-1); near=cv2.blur(lum,(1,7)); near=cv2.blur(near,(1,7)); ok=near>90
+    lines=np.nanmedian(np.where(ok,lum/np.maximum(near,1),np.nan),1)
+    # and what is left at the join between the movie and the level, by height, smoothly
+    E=slice(W-36,W); F=cv2.blur(plate[:,E],(5,15)); B=cv2.blur(base[:,S+E.start:S+E.stop],(5,15))
+    w=(np.abs(F-B).max(-1)<34).astype('f4')+1e-3
+    c=np.array([(F[...,j]*w).sum()/(B[...,j]*w).sum() for j in range(3)])
+    g=(F.sum(-1)*w).sum(1)/((B*c).sum(-1)*w).sum(1); have=(w>.5).sum(1)>12
+    g=np.interp(np.arange(H),np.flatnonzero(have),np.clip(g,.7,1.4)[have]).astype('f4'); g=cv2.GaussianBlur(g[:,None],(1,0+61),14)
+    base[:,S+W:]=base[:,S+W:]*c*g[:,:,None]*lines[:,None,None]
+    still=np.zeros((H,W),bool); still[:,600:]=True; still&=plate.min(-1)>18
+
+def light(f):
+    """This frame against the still picture, by all of the right half that stands still: its colours (a part of
+    the picture's and some light of its own: the snow's), then row by row, and how much snow there is."""
+    x=plate[still]; y=f[still]; a=np.ones(3,'f4'); b=np.zeros(3,'f4'); rough=np.zeros(3,'f4')
+    for j in range(3):
+        u,v=x[::5,j],y[::5,j]; ok=np.ones(len(u),bool)
+        for _ in range(3):
+            (a[j],b[j]),*_=np.linalg.lstsq(np.stack([u[ok],np.ones(ok.sum(),'f4')],1),v[ok],rcond=None)
+            e=np.abs(u*a[j]+b[j]-v); ok=e<max(4,3*np.median(e))
+        rough[j]=np.median(e)*1.48
+    want=plate*a+b
+    q=np.nanmedian(np.where(still[...,None],f/np.maximum(want,4),np.nan)[:,600:],1)
+    bad=~np.isfinite(q).all(1)|(np.abs(q[:,0]-q[:,1])>.2)|(np.abs(q[:,2]-q[:,1])>.2)  # (the name's band)
+    bad=cv2.dilate(bad.astype('u1')[:,None],np.ones((9,1),'u1'))[:,0]>0
+    row=np.ones(H,'f4') if bad.all() else np.interp(np.arange(H),np.flatnonzero(~bad),q.mean(1)[~bad]).astype('f4')
+    row=np.clip(row,.9,1.12)  # (where somebody stands before most of it, it would be their light)
+    return a,b,row,rough
 
 def wider(f,n):
     o=np.empty((H,T,3),'f4'); o[:,S:S+W]=f; rng=np.random.default_rng(n)
-    for side in 'r':
-        E=slice(0,110) if side=='l' else slice(W-36,W); B=base[:,S+E.start:S+E.stop]; F=f[:,E]
-        d=np.abs(cv2.blur(F,(5,9))-cv2.blur(B,(5,9))*(f[:,:].mean()/plate.mean())).max(-1); w=(d<34).astype('f4')+1e-3; lum=lambda q:q.sum(-1)
-        c=np.array([(F[...,j]*w).sum()/(B[...,j]*w).sum() for j in range(3)]); c=np.clip(c,.2,2.2)
-        g=(lum(F)*w).sum(1)/((lum(B*c)*w).sum(1)+1); cn=w.sum(1); g=np.where(cn>12,g,1.0); g=np.clip(g,.55,1.6); gm=cv2.medianBlur(g.astype('f4')[:,None],5)[:,0]; g=np.where(np.abs(g-gm)>.25,gm,g)
-        good=(w>0.5); Q=f[590:700,972:]; hp=Q-cv2.blur(Q,(5,1)); sd=np.sqrt(np.maximum(hp.std((0,1))**2-0.8**2,0))
-        q=base[:,:S] if side=='l' else base[:,S+W:]; out=q*c*g[:,None,None]
-        nz=cv2.blur(rng.normal(0,1,out.shape).astype('f4'),(2,1)); out=out+nz/max(1e-3,(nz-cv2.blur(nz,(5,1))).std())*sd
-        # what is written over the whole width (the name's band)
-        ed=f[:,2:8].mean(1) if side=='l' else f[:,-8:-2].mean(1); inb=(ed[:,0]>ed[:,1]*1.35)&(ed[:,0]>60)&(np.arange(H)>600)
-        if inb.sum()>12: out[inb]=ed[inb][:,None]
-        if side=='l': o[:,:S]=out
-        else: o[:,S+W:]=out
+    a,b,row,rough=light(f); sd=np.sqrt(np.maximum(rough**2-2.2**2,0))
+    out=(base[:,S+W:]*a+b)*row[:,None,None]
+    nz=cv2.blur(rng.normal(0,1,out.shape).astype('f4'),(2,1)); out=out+nz/nz.std()*sd
+    # what is written over the whole width (the name's band)
+    ed=f[:,-8:-2].mean(1); inb=(ed[:,0]>ed[:,1]*1.35)&(ed[:,0]>60)&(np.arange(H)>600)
+    if inb.sum()>12: out[inb]=ed[inb][:,None]
+    o[:,S+W:]=out
     # a soft join
     for x in range(6):
         t=(x+1)/7

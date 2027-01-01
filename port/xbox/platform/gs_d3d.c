@@ -14,6 +14,7 @@
  *
  * The frame buffer's 512 x 448 is stretched to the 640 x 480 back buffer. */
 
+#include <xmmintrin.h>
 #include <xtl.h>
 #include <xgraphics.h>
 #include <math.h>
@@ -223,6 +224,27 @@ static int strip_room(openrac_gs_strip_vertex **sv, uint32_t *cap, uint32_t need
     return 1;
 }
 
+/* A long list to where it is read later and by the other thread: past the processor's small cache, which
+ * would read the old bytes there in first and carry the new ones out again after. */
+static void copy_far(void *to, const void *from, size_t n) {
+    char *d = (char *)to;
+    const char *s = (const char *)from;
+    if (n >= 1024 && ((uintptr_t)d & 3) == 0) {
+        const size_t head = (0u - (uintptr_t)d) & 15u;
+        memcpy(d, s, head);
+        d += head;
+        s += head;
+        n -= head;
+        for (; n >= 32; n -= 32, d += 32, s += 32) {
+            _mm_prefetch(s + 160, _MM_HINT_NTA);
+            _mm_stream_ps((float *)d, _mm_loadu_ps((const float *)s));
+            _mm_stream_ps((float *)(d + 16), _mm_loadu_ps((const float *)(s + 16)));
+        }
+        _mm_sfence();
+    }
+    memcpy(d, s, n);
+}
+
 /* A world copied: of its long lists (300 KB in all) only what is in use, and its strips' vertices
  * into the copy's own buffer; or, with `given`, that buffer exchanged for theirs. */
 static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openrac_gs_strip_vertex **sv, uint32_t *cap,
@@ -233,7 +255,7 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
 #define LIST(field, count)                                                                                             \
     do {                                                                                                               \
         COPY_TO(field);                                                                                                \
-        memcpy(to->field, from->field, (size_t)(count) * sizeof from->field[0]);                                       \
+        copy_far(to->field, from->field, (size_t)(count) * sizeof from->field[0]);                                     \
         at = (char *)to->field + sizeof from->field;                                                                   \
         from_at = (const char *)from->field + sizeof from->field;                                                      \
     } while (0)
@@ -259,7 +281,7 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
         to->strip_vertices = *sv;
     } else if (from->strip_count && from->strip_vertices
         && strip_room(sv, cap, from->strip_vertex_count)) {
-        memcpy(*sv, from->strip_vertices, from->strip_vertex_count * sizeof(openrac_gs_strip_vertex));
+        copy_far(*sv, from->strip_vertices, from->strip_vertex_count * sizeof(openrac_gs_strip_vertex));
         to->strip_vertices = *sv;
     } else {
         to->strip_count = to->strip_vertex_count = 0;

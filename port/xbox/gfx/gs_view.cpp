@@ -5,6 +5,7 @@
 // fields, the memory layout) are from its public documentation, as renderer/direct/gs.h records
 // them.
 
+#include <xmmintrin.h>
 #include "xbox/gfx/gs_view.h"
 
 #include <algorithm>
@@ -1819,7 +1820,7 @@ struct Translator::Impl {
     }
 
     // At the frame's end, its lines known: the pictures that cover it, as tall as it is.
-    void fit_whole_pictures() {
+    void fit_whole_pictures(Frame* out) {
         for (const std::size_t first : whole_pictures) {
             if (first + 6 > out->vertices.size()) {
                 continue;
@@ -2570,12 +2571,12 @@ struct Translator::Impl {
         s.state.depth_write = !colour_only && !zb.zmsk && (sea || !s.state.blend);
         s.first = out->strip_vertices.count;
         s.count = strip.count;
-        StripVertex* v = out->strip_vertices.more(s.count);
+        StripVertex* v = out->strip_vertices.more(s.count + (s.count & 1));  // the next one's start stays even
         if (v == nullptr) {
             return;
         }
         float low[3] = {1.0e30f, 1.0e30f, 1.0e30f}, high[3] = {-1.0e30f, -1.0e30f, -1.0e30f};
-        for (std::uint32_t k = 0; k < s.count; ++k) {
+        const auto one = [&](std::uint32_t k) {
             float at[3];
             std::memcpy(at, strip.xyz + k * 3, 12);
             const std::uint32_t c = strip.rgba[k];
@@ -2588,6 +2589,56 @@ struct Translator::Impl {
                 low[i] = at[i] < low[i] ? at[i] : low[i];
                 high[i] = at[i] > high[i] ? at[i] : high[i];
             }
+        };
+        std::uint32_t k = 0;
+#if defined(OPENRAC_XBOX)
+        // Batalia has four thousand of these a frame, and each waited for the memory: two at a time, what
+        // is read asked for ahead, what is written sent straight there (the other thread reads it).
+        static_assert(sizeof(StripVertex) == 24);
+        if ((reinterpret_cast<std::uintptr_t>(v) & 15) == 8 && s.count != 0) {
+            one(k++);
+        }
+        if ((reinterpret_cast<std::uintptr_t>(v + k) & 15) == 0) {
+            __m128 least = _mm_set1_ps(1.0e30f), most = _mm_set1_ps(-1.0e30f);
+            for (; k + 2 <= s.count; k += 2) {
+                const float* p = reinterpret_cast<const float*>(strip.xyz + k * 3);
+                const float* t = reinterpret_cast<const float*>(strip.st + k * 2);
+                _mm_prefetch(reinterpret_cast<const char*>(p) + 128, _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(t) + 96, _MM_HINT_NTA);
+                _mm_prefetch(reinterpret_cast<const char*>(strip.rgba + k) + 64, _MM_HINT_NTA);
+                std::uint32_t c[2];
+                for (int i = 0; i < 2; ++i) {
+                    const std::uint32_t w = strip.rgba[k + i];
+                    c[i] = (w & 0xFF00FF00u) | ((w & 0xFFu) << 16) | ((w >> 16) & 0xFFu);
+                }
+                const __m128 a = _mm_loadu_ps(p);                                                  // x0 y0 z0 x1
+                const __m128 b = _mm_loadl_pi(_mm_setzero_ps(), reinterpret_cast<const __m64*>(p + 4));  // y1 z1
+                const __m128 st = _mm_loadu_ps(t);                                                 // s0 t0 s1 t1
+                const __m128 c0 = _mm_load_ss(reinterpret_cast<const float*>(&c[0]));
+                const __m128 c1 = _mm_load_ss(reinterpret_cast<const float*>(&c[1]));
+                const __m128 zc = _mm_shuffle_ps(a, c0, _MM_SHUFFLE(0, 0, 2, 2));
+                const __m128 xy = _mm_shuffle_ps(a, b, _MM_SHUFFLE(0, 0, 3, 3));                   // x1 x1 y1 y1
+                const __m128 zd = _mm_shuffle_ps(b, c1, _MM_SHUFFLE(0, 0, 1, 1));
+                float* o = reinterpret_cast<float*>(v + k);
+                _mm_stream_ps(o, _mm_shuffle_ps(a, zc, _MM_SHUFFLE(2, 0, 1, 0)));
+                _mm_stream_ps(o + 4, _mm_shuffle_ps(st, xy, _MM_SHUFFLE(2, 0, 1, 0)));
+                _mm_stream_ps(o + 8, _mm_shuffle_ps(zd, st, _MM_SHUFFLE(3, 2, 2, 0)));
+                const __m128 second = _mm_shuffle_ps(xy, b, _MM_SHUFFLE(1, 1, 2, 0));
+                least = _mm_min_ps(least, _mm_min_ps(a, second));
+                most = _mm_max_ps(most, _mm_max_ps(a, second));
+            }
+            _mm_sfence();
+            float l[4], m[4];
+            _mm_storeu_ps(l, least);
+            _mm_storeu_ps(m, most);
+            for (int i = 0; i < 3; ++i) {
+                low[i] = std::min(low[i], l[i]);
+                high[i] = std::max(high[i], m[i]);
+            }
+        }
+#endif
+        for (; k < s.count; ++k) {
+            one(k);
         }
         float far2 = 0.0f;
         for (int i = 0; i < 3; ++i) {
@@ -2804,9 +2855,14 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     if (m->drawn_height >= 200 && m->drawn_height < out.height) {
         out.height = m->drawn_height;
     }
-    m->fit_whole_pictures();
+    m->fit_whole_pictures(&out);
     m->out = nullptr;
     m->unseen = false;
+}
+
+void Translator::set_height(Frame& f, int lines) {
+    f.height = lines;
+    m->fit_whole_pictures(&f);
 }
 
 void Translator::handed_over() {

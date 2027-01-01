@@ -1297,7 +1297,7 @@ extern "C" void openrac_gsview_frame(
         place_world(s.frame);
     }
     if (s.frame.world_at >= 0 && s.frame.usual_height >= 200 && s.frame.usual_height < s.frame.height) {
-        s.frame.height = s.frame.usual_height;
+        s.translator.set_height(s.frame, s.frame.usual_height);
         openrac_height_seen[0] = openrac_height_seen[0] + 1;
     } else if (s.frame.world_at >= 0 && s.frame.height == 448) {
         openrac_height_seen[1] = openrac_height_seen[1] + 1;

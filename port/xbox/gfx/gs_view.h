@@ -219,6 +219,10 @@ public:
     const Texture* texture(std::uint32_t id) const;
     // The texture TEX0 `tex0` names in the chip's memory as the last frame left it (its id).
     std::uint32_t texture_at(std::uint64_t tex0);
+    // The frame's lines, known better by the caller: what covers the whole of it goes with them (a
+    // pause's first frame, sized for 448 lines and then shown as 416, had its picture too tall: it
+    // dropped for a moment).
+    void set_height(Frame& f, int lines);
     // The frame translated last goes to the picture: what it draws with stays as it is until two
     // more have gone.
     void handed_over();

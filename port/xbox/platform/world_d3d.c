@@ -548,9 +548,11 @@ static void log_line(const char *fmt, int a, int b, int c) {
 
 static void near_forget(void);
 static void shine_unload(void);
+static void lists_free(void);
 static void shine_load(int number);
 static void shine_reserve(void);
 static void lit_forget(void);
+static uint32_t *g_shrub_means, g_shrub_means_of; /* per shrub: its billboard's colour, once wanted */
 static void unload(void) {
     uint32_t i;
     lit_forget();
@@ -561,6 +563,7 @@ static void unload(void) {
         return;
     PHASE("world: letting a level go, waiting for the chip");
     D3DDevice_BlockUntilIdle();
+    lists_free();
     /* Let go of everything the device still holds of the level before it is freed: the device
      * releases what was bound when the next thing is bound, and a freed vertex buffer header or
      * the index header (inside g_w, wiped below) released then wrote over freed memory and froze
@@ -627,6 +630,8 @@ static void unload(void) {
     free(g_w.word_seen);
     free(g_w.sky_list);
     free(g_w.shrub_of);
+    free(g_shrub_means);
+    g_shrub_means = NULL;
     g_w.shrub_of = NULL;
     g_w.shrub_total = 0;
     free(g_w.qbox);
@@ -696,11 +701,13 @@ int openrac_xbox_world_ready(int number) {
  * drawn directly until there is room to record it again (openrac_xbox_world_remake): the menu that leaves
  * Kerwan wants over 3 MB (boot116 ended there). Returns the bytes let go. Render thread, between frames. */
 static uint32_t piece_drop(uint32_t piece);
+static void lists_free(void);
 uint32_t openrac_xbox_world_give_back(uint32_t bytes) {
     uint32_t k, from = g_w.inst_chunks, freed = 0, dropped = 0;
     if (!g_w.block_last || from == 0)
         return 0;
     D3DDevice_BlockUntilIdle();
+    lists_free();
     while (from > 0 && freed < bytes)
         freed += (uint32_t)XPhysicalSize(g_w.inst_mem[--from]);
     for (k = from; k < g_w.inst_chunks; ++k) {
@@ -2639,10 +2646,10 @@ static const uint8_t *g_shrub_alpha;
  * ShrubProc's fades and billboards are worked out each frame from this renderer's own view, or
  * NULL. */
 static const openrac_gs_shrub_static *g_shrub_static;
-/* A shrub's billboard this frame: the sprite's matrix (column-major), its mesh and its alpha. */
+/* A shrub's billboard this frame: the sprite's matrix (column-major), its mesh, its alpha and its colour. */
 struct Billboard {
     float m[16];
-    uint32_t mesh, alpha;
+    uint32_t mesh, alpha, colour;
 };
 static struct Billboard *g_bb;
 static uint32_t g_bb_count, g_bb_cap;
@@ -2841,6 +2848,108 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
     }
 }
 
+/* ---- Triangle lists kept where the chip reads them ----
+ *
+ * A model's indices are the same every picture, and Direct3D copies them into its queue for every draw:
+ * 280 KB a picture for Batalia's characters, a sixth of the drawing thread's time there (boot153). So a
+ * list is written out once, as the draw's commands, and the chip jumps there and back, as with the
+ * scenery's blocks (block_run): its last word says where back is, so a copy is for one draw until the chip
+ * has finished that picture. Another is made where a model is there more than once, as far as there is
+ * room; what has none free is drawn as before. (The chip's own call and return do not work on the Xbox.) */
+#define LIST_CHUNK (128u * 1024u)
+#define LIST_CHUNKS 10u
+#define LIST_MOST 3072u
+#define LIST_LEAST 150u  /* indices; shorter ones are as quick copied */
+#define LIST_MADE 24u    /* written out in one picture at most */
+#define LIST_FLOOR (7u * 1024u * 1024u) /* memory left free for the rest */
+static struct ListCopy { const uint16_t *of; uint32_t *at; uint32_t count, words, used; uint16_t next; } *g_lists;
+static uint16_t g_list_heads[1024];
+static uint32_t g_list_count, g_list_chunks, g_list_at, g_list_made;
+static uint8_t *g_list_mem[LIST_CHUNKS];
+static int g_recording; /* between D3DDevice_BeginPushBuffer and its end: no jumps out of what is recorded */
+volatile int g_no_lists; /* from a debugger */
+uint32_t g_lists_run[2]; /* drawn from a copy; copied by Direct3D */
+static uint32_t g_block_picture, g_block_done; /* the scenery's blocks' */
+static uint32_t free_memory(void);
+static uint32_t chip_address(const void *p);
+
+/* The chip is idle. */
+static void lists_free(void) {
+    while (g_list_chunks)
+        XPhysicalFree(g_list_mem[--g_list_chunks]);
+    memset(g_list_heads, 0, sizeof g_list_heads);
+    g_list_count = g_list_at = 0;
+}
+
+static struct ListCopy *list_make(const uint16_t *idx, uint32_t n, uint16_t *head) {
+    const uint32_t pairs = n / 2, batches = (pairs + 510) / 511, words = 2 + batches + pairs + (n & 1) * 2 + 2 + 1;
+    const uint32_t bytes = (words * 4 + 31) & ~31u;
+    struct ListCopy *l;
+    uint32_t *o, left = pairs;
+    if (g_list_made >= LIST_MADE || bytes > LIST_CHUNK || g_list_count + 1 >= LIST_MOST)
+        return NULL;
+    if (!g_lists && !(g_lists = (struct ListCopy *)malloc(LIST_MOST * sizeof *g_lists)))
+        return NULL;
+    if (!g_list_chunks || g_list_at + bytes > LIST_CHUNK) {
+        if (g_list_chunks == LIST_CHUNKS || free_memory() < LIST_FLOOR
+            || !(g_list_mem[g_list_chunks] = (uint8_t *)XPhysicalAlloc(LIST_CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)))
+            return NULL;
+        ++g_list_chunks;
+        g_list_at = 0;
+    }
+    l = &g_lists[++g_list_count]; /* 0: none */
+    l->of = idx;
+    l->count = n;
+    l->words = words;
+    l->used = 0;
+    l->at = o = (uint32_t *)(g_list_mem[g_list_chunks - 1] + g_list_at);
+    l->next = *head;
+    *head = (uint16_t)g_list_count;
+    g_list_at += bytes;
+    ++g_list_made;
+    *o++ = 1u << 18 | 0x17FC; /* begin: a triangle list */
+    *o++ = D3DPT_TRIANGLELIST;
+    while (left) {
+        const uint32_t now = left < 511 ? left : 511;
+        *o++ = 0x40000000u | now << 18 | 0x1800; /* two indices a word */
+        memcpy(o, idx, now * 4);
+        o += now;
+        idx += now * 2;
+        left -= now;
+    }
+    if (n & 1) {
+        *o++ = 1u << 18 | 0x1808;
+        *o++ = *idx;
+    }
+    *o++ = 1u << 18 | 0x17FC;
+    *o++ = 0;
+    return l;
+}
+
+static void draw_list(uint32_t n, const uint16_t *idx) {
+    if (n >= LIST_LEAST && !g_recording && !g_no_lists && idx >= g_w.indices) {
+        uint16_t *const head = &g_list_heads[((uintptr_t)idx >> 1) * 2654435761u >> 22];
+        struct ListCopy *l = NULL;
+        uint32_t i;
+        for (i = *head; i; i = g_lists[i].next)
+            if (g_lists[i].of == idx && g_lists[i].count == n && (int32_t)(g_lists[i].used - g_block_done) <= 0) {
+                l = &g_lists[i];
+                break;
+            }
+        if (l || (l = list_make(idx, n, head)) != NULL) {
+            DWORD *p = D3DDevice_BeginPush(8); /* (with the state and the streams set and not sent yet) */
+            l->used = g_block_picture;
+            *p++ = chip_address(l->at) | 1u;
+            l->at[l->words - 1] = chip_address(p) | 1u;
+            D3DDevice_EndPush(p);
+            ++g_lists_run[0];
+            return;
+        }
+    }
+    ++g_lists_run[1];
+    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n, idx);
+}
+
 static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVertexBuffer *colours, int sky) {
     if (sub->indices == 0) /* all of it glass, or none */
         return;
@@ -2848,7 +2957,7 @@ static void draw_submesh(const XlvSubmesh *sub, D3DVertexBuffer *stream, D3DVert
     if (colours)
         D3DDevice_SetStreamSource(1, colours, 4);
     submesh_state(sub, sky);
-    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, sub->indices, g_w.indices + sub->first_index);
+    draw_list(sub->indices, g_w.indices + sub->first_index);
     ++g_draws;
 }
 
@@ -3183,13 +3292,16 @@ static int draw_posed(uint32_t k, const float (*joints)[12], uint32_t nj, const 
                 if (single) {
                     skin_vs(1);
                     D3DDevice_FlushVertexCache();
-                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, single, indices);
+                    draw_list(single, indices);
                     ++g_draws;
                 }
                 if (n > single) {
                     skin_vs(0);
                     D3DDevice_FlushVertexCache();
-                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n - single, indices + single);
+                    if (guarded) /* made for this picture */
+                        D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, n, indices);
+                    else
+                        draw_list(n - single, indices + single);
                     ++g_draws;
                 }
             }
@@ -3859,6 +3971,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
             return NULL;
         PHASE("world: recording a cell");
         recording_open(pb);
+            g_recording = 1;
             D3DDevice_BeginPushBuffer(pb);
         record_start();
         for (i = 0; i < n; ++i)
@@ -3866,6 +3979,7 @@ static D3DPushBuffer *record_buffer(const uint32_t *list, uint32_t n) {
         for (i = 0; i < n; ++i)
             record_instance(list[i], 1, &shader);
         PHASE("world: recording, ending a cell");
+        g_recording = 0;
         if (SUCCEEDED(D3DDevice_EndPushBuffer())) {
             recording_seal(pb);
             g_w.cell_bytes += pb->Size;
@@ -3899,7 +4013,7 @@ struct Block {
     uint32_t words, used, next, key; /* its length with that word; the picture that used it last; the model's next copy */
     uint32_t piece;            /* the piece of memory it is in */
 };
-static uint32_t g_block_picture = 1, g_block_done; /* this picture's number; the last one the chip has finished */
+static uint32_t g_block_picture = 1, g_block_done = 0; /* this picture's number; the last one the chip has finished */
 static DWORD g_block_fence[8];
 static uint32_t g_block_made, g_block_made_now;
 /* Instances drawn directly though in view: no block for them or none free (0), others (1). */
@@ -4143,6 +4257,7 @@ static int block_record(uint32_t key) {
     record_start();
     /* The streams' layout is written from the shader; the program itself is the frame's to set. */
     D3DDevice_SetVertexShader(moves ? g_shader_morph : inst_colours ? g_shader_inst : g_shader_own);
+    g_recording = 1;
     D3DDevice_BeginPushBuffer(&pb);
     /* Each state its draws set per submesh, written after another value so that Direct3D cannot leave
      * it out; the streams set from none write the layout. */
@@ -4181,6 +4296,7 @@ static int block_record(uint32_t key) {
         base += sub->vertices;
     }
     g_shrub_pass = 0;
+    g_recording = 0;
     if (FAILED(D3DDevice_EndPushBuffer()) || pb.Size < 8 || pb.Size > BLOCK_SCRATCH) {
         if (!g_block_scratch)
             XPhysicalFree(scratch);
@@ -4287,6 +4403,7 @@ static void block_run(struct Block *b, const XlvInstance *in, uint32_t ii, int i
 static void blocks_begin(void) {
     ++g_block_picture;
     g_block_made_now = 0;
+    g_list_made = 0;
     if (g_block_picture - g_block_done > 7)
         D3DDevice_BlockOnFence(g_block_fence[(g_block_done + 1) & 7]);
     while (g_block_done + 1 < g_block_picture && !D3DDevice_IsFencePending(g_block_fence[(g_block_done + 1) & 7]))
@@ -5930,6 +6047,102 @@ static void shader_matrix(const float *m, const float *offset) {
     D3DDevice_FlushVertexCache();
 }
 
+/* The colour of a shrub's billboard: the mean of its lit colours (the loader's average of the 24 that
+ * LightShrubs works out), here of its vertices'. Until boot153 they had their texture's own colours: in
+ * Batalia, whose plants are lit at half of that, each one went bright and dark again as it changed over,
+ * and with the camera turning: what counts is the depth, not the distance. */
+static uint32_t shrub_mean(uint32_t ii) {
+    const uint32_t k = g_w.shrub_of ? g_w.shrub_of[ii] : ~0u;
+    const uint32_t *v = (const uint32_t *)g_w.inst_c[ii];
+    uint32_t n, i, sum[3] = {0, 0, 0}, mean = 0x808080;
+    if (!g_shrub_means || g_shrub_means_of != g_w.shrub_total) {
+        free(g_shrub_means);
+        g_shrub_means = (uint32_t *)calloc(g_w.shrub_total + 1, 4);
+        g_shrub_means_of = g_w.shrub_total;
+    }
+    if (g_shrub_means && k < g_w.shrub_total && g_shrub_means[k])
+        return g_shrub_means[k] & 0xFFFFFF;
+    if (v && (n = mesh_vertices(g_w.instances[ii].mesh)) != 0) {
+        for (i = 0; i < n; ++i) {
+            sum[0] += v[i] & 255;
+            sum[1] += v[i] >> 8 & 255;
+            sum[2] += v[i] >> 16 & 255;
+        }
+        mean = sum[0] / n | (sum[1] / n) << 8 | (sum[2] / n) << 16;
+    }
+    if (g_shrub_means && k < g_w.shrub_total)
+        g_shrub_means[k] = mean | 0x80000000u;
+    return mean;
+}
+
+/* The shrubs' billboards (the far shrubs' sprites), those of a kind in one draw: first the whole ones, as
+ * the PS2's first pass has them (depth written; its test is at 0xC0 of 0xFF, but on its one-size texture:
+ * the smaller copies here lose their leaves by it), then the fading ones (no test, no
+ * depth). */
+static void billboards_draw(void) {
+    static struct BoardVertex { float at[3]; uint32_t colour; float uv[2]; } out[4 * 96];
+    uint32_t pass, b, n;
+    if (!g_bb_count)
+        return;
+    g_fade = 0x80;
+    clip_shader();
+    for (pass = 0; pass < 2; ++pass) {
+        uint32_t left = g_bb_count, from = 0;
+        while (left) {
+            const XlvSubmesh *sub;
+            const float *corner[4] = {NULL, NULL, NULL, NULL};
+            uint32_t mesh, i, v;
+            while (from < g_bb_count && g_bb[from].mesh == ~0u)
+                ++from;
+            if (from == g_bb_count)
+                break;
+            mesh = g_bb[from].mesh;
+            sub = &g_w.submeshes[g_w.meshes[mesh].first_submesh];
+            /* Its four corners: y a half to one side or the other, z 0 or 1. */
+            for (v = 0; v < sub->vertices; ++v) {
+                const float *p = (const float *)(g_w.sub_v[g_w.meshes[mesh].first_submesh] + v * 24);
+                corner[p[2] < 0.5f ? (p[1] < 0.0f ? 0 : 1) : p[1] < 0.0f ? 3 : 2] = p;
+            }
+            n = 0;
+            if (corner[0] && corner[1] && corner[2] && corner[3]) {
+                submesh_state(sub, 0);
+                D3DDevice_SetRenderState(D3DRS_ALPHAREF, g_set.aref = pass ? 1 : 0x60);
+                D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, g_set.zwrite = !pass);
+            }
+            for (b = from; b <= g_bb_count; ++b) {
+                if (n == sizeof out / sizeof out[0] || (b == g_bb_count && n)) {
+                    D3DDevice_DrawVerticesUP(D3DPT_QUADLIST, n, out, sizeof out[0]);
+                    ++g_draws;
+                    n = 0;
+                }
+                if (b == g_bb_count)
+                    break;
+                if (g_bb[b].mesh != mesh || (g_bb[b].alpha >= 0x80) == (pass != 0) || !corner[0] || !corner[1] || !corner[2] || !corner[3])
+                    continue;
+                for (i = 0; i < 4; ++i) {
+                    const float *m = g_bb[b].m, *p = corner[i];
+                    uint32_t k;
+                    for (k = 0; k < 3; ++k)
+                        out[n].at[k] = m[k] * p[0] + m[4 + k] * p[1] + m[8 + k] * p[2] + m[12 + k];
+                    out[n].colour = g_bb[b].colour | g_bb[b].alpha << 24;
+                    out[n].uv[0] = p[4];
+                    out[n++].uv[1] = p[5];
+                }
+            }
+            /* This kind is done in this pass (marked, and unmarked again below). */
+            for (b = from; b < g_bb_count; ++b)
+                if (g_bb[b].mesh == mesh) {
+                    g_bb[b].m[3] = (float)mesh;
+                    g_bb[b].mesh = ~0u;
+                    --left;
+                }
+        }
+        for (b = 0; b < g_bb_count; ++b)
+            g_bb[b].mesh = (uint32_t)g_bb[b].m[3];
+    }
+    g_bb_count = 0;
+}
+
 /* The static level's instances drawn one by one. Three passes: the terrain and ties; the shrubs,
  * blended over them as the PS2 draws them after both (RENDER_PIPELINE.md 2); and, after the mobys
  * and the water, the instances with see-through surfaces, which write no depth: a moby drawn after
@@ -6140,6 +6353,22 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
             /* Read in order and mostly passed over: a few ahead, or each waits for the memory. */
             __builtin_prefetch(cull + 6);
         }
+        if (seen && nth + 4 < count) {
+            /* What block_run reads of the next few, or it waits for the memory five times an instance. */
+            const XlvInstance *a = &g_w.instances[g_w.word_seen[nth + 4].ii], *b = &g_w.instances[g_w.word_seen[nth + 2].ii];
+            __builtin_prefetch(a, 0, 0);
+            __builtin_prefetch((const char *)a + 32, 0, 0);
+            __builtin_prefetch((const char *)a + 64, 0, 0);
+            __builtin_prefetch(&g_w.meshes[b->mesh], 0, 0);
+            if (g_w.block_last) {
+                const XlvInstance *d = &g_w.instances[g_w.word_seen[nth + 1].ii];
+                const uint32_t last = g_w.block_last[block_key(d, (int)g_w.word_seen[nth + 1].colours)];
+                __builtin_prefetch(&g_w.block_last[block_key(b, (int)g_w.word_seen[nth + 2].colours)], 0, 0);
+                __builtin_prefetch(&g_w.sub_v[g_w.meshes[d->mesh].first_submesh], 0, 0);
+                if (last != ~0u)
+                    __builtin_prefetch(&g_w.blocks[last], 0, 0);
+            }
+        }
         uint32_t ii = seen ? g_w.word_seen[nth].ii : cull ? cull->ii : g_w.word_list[from + nth];
         float k = seen ? g_w.word_seen[nth].k : 0.0f, t = seen ? g_w.word_seen[nth].t : 0.0f;
         const uint8_t *to_colours = seen ? g_w.word_seen[nth].to : NULL;
@@ -6250,6 +6479,7 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
                                 b->m[8] = 0.0f; b->m[9] = 0.0f; b->m[10] = ss->height; b->m[11] = 0.0f;
                                 b->m[12] = ss->x; b->m[13] = ss->y; b->m[14] = ss->z + ss->offset; b->m[15] = 1.0f;
                                 b->mesh = bbm - 1;
+                                b->colour = shrub_mean(ii);
                                 b->alpha = bb >= 128.0f ? 0x80u : (uint32_t)bb;
                                 ++g_shrub_fades[3];
                             }
@@ -6366,19 +6596,8 @@ static void draw_words(const openrac_gs_world *c, int pass, int shaders) {
     }
     current_decl = -1;
 
-    /* The shrubs' billboards (the far shrubs' sprites), blended like the shrubs, each at
-     * its alpha, their own colours. */
-    if (phase && g_bb_count && shaders) {
-        uint32_t b;
-        D3DDevice_SetVertexShader(g_shader_own);
-        for (b = 0; b < g_bb_count; ++b) {
-            shader_matrix(g_bb[b].m, NULL);
-            g_fade = g_bb[b].alpha;
-            draw_mesh(&g_w.meshes[g_bb[b].mesh], ~0u, 0);
-        }
-        g_fade = 0x80;
-        g_bb_count = 0;
-    }
+    if (phase && shaders)
+        billboards_draw();
 
     /* The triangles the shader dropped, clipped: of the instances drawn above that reach
      * past the guard frustum, as draw_mesh_guarded found them. */
@@ -6794,6 +7013,12 @@ static void chip_report(void) {
     line[sizeof line - 1] = 0;
     openrac_xbox_log_info(line);
     /* Each part's with the mark at its end; what comes between two pictures with the next one's start. */
+    _snprintf(line, sizeof line, "chip: triangle lists a second: %lu from the copies it reads itself, %lu through the queue; %lu copies, %lu KB",
+              (unsigned long)g_lists_run[0] / 10, (unsigned long)g_lists_run[1] / 10, (unsigned long)g_list_count,
+              (unsigned long)g_list_chunks * (LIST_CHUNK / 1024));
+    line[sizeof line - 1] = 0;
+    openrac_xbox_log_info(line);
+    g_lists_run[0] = g_lists_run[1] = 0;
     at = _snprintf(line, sizeof line, "chip: KB of its queue a picture:");
     for (m = 0; g_queue_pictures && m < 14 && at > 0 && at < (int)sizeof line - 40; ++m)
         at += _snprintf(line + at, sizeof line - (size_t)at, "%s %s %lu", m ? "," : "", m ? g_chip_part[m] : "the picture's end",
@@ -6814,6 +7039,9 @@ static void chip_report(void) {
  * (assets/geometry/shrub.cpp wind_sway): every column of the instance's matrix is sheared by its height,
  * in the drawing's own copy, a tie's simpler meshes' with it. Only those within 77 units sway. */
 #define SWAY_REACH 6000.0f /* squared */
+#define SWAY_AWAY 77.5f    /* not */
+#define SWAY_STEP 6.0f
+#define SWAY_TALL 20.0f
 typedef struct Sway {
     float at[3];     /* where it stands (here too, so that the many out of reach cost no look at theirs) */
     uint32_t ii[3];  /* the instance and its level-of-detail copies, ~0 for none */
@@ -6825,6 +7053,10 @@ static Sway *g_sway;
 static uint32_t g_sway_count, g_sway_level = ~0u;
 static const openrac_gs_sway *g_sway_from;
 static float g_sway_sine[256];
+static uint16_t *g_sway_near; /* those within reach of g_sway_eye */
+static uint32_t g_sway_near_count;
+static int g_sway_near_known;
+static float g_sway_eye[3];
 
 static void lean(Sway *s, float x, float y) {
     int k, c;
@@ -6845,9 +7077,12 @@ static void sway_begin(const openrac_gs_world *c) {
     uint32_t i, k, n[2] = {0, 0}, *of[2];
     g_sway_from = c->sway;
     g_sway_level = (uint32_t)c->level;
-    g_sway_count = 0;
+    g_sway_count = g_sway_near_count = 0;
+    g_sway_near_known = 0;
     free(g_sway);
+    free(g_sway_near);
     g_sway = NULL;
+    g_sway_near = NULL;
     if (!c->sway || c->sway_count == 0)
         return;
     for (i = 0; i < 256; ++i)
@@ -6855,6 +7090,7 @@ static void sway_begin(const openrac_gs_world *c) {
     /* The nth tie and the nth shrub, in the game's order, which the level file keeps. */
     of[0] = (uint32_t *)malloc((g_w.h.instances.count + 1) * 8);
     g_sway = (Sway *)malloc(c->sway_count * sizeof *g_sway);
+    g_sway_near = (uint16_t *)malloc(c->sway_count * sizeof *g_sway_near);
     if (!of[0] || !g_sway) {
         free(of[0]);
         return;
@@ -6904,9 +7140,32 @@ static void sway(const openrac_gs_world *c) {
                 lean(&g_sway[i], 0.0f, 0.0f);
         sway_begin(c);
     }
-    for (i = 0; i < g_sway_count; ++i) {
-        Sway *s = &g_sway[i];
+    /* Those within reach of the camera, looked for again once it has moved on a little: to go through all
+     * 2200 of Batalia's for each picture was a twentieth of the drawing thread's time (boot153). */
+    {
+        const float m[3] = {c->eye[0] - g_sway_eye[0], c->eye[1] - g_sway_eye[1], c->eye[2] - g_sway_eye[2]};
+        if (!g_sway_near_known || dot3(m, m) > SWAY_STEP * SWAY_STEP) {
+            g_sway_near_count = 0;
+            for (i = 0; g_sway_near && i < g_sway_count; ++i) {
+                Sway *s = &g_sway[i];
+                const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]};
+                __builtin_prefetch(s + 3, 0, 0);
+                if (dot3(d, d) <= (SWAY_AWAY + SWAY_STEP) * (SWAY_AWAY + SWAY_STEP))
+                    g_sway_near[g_sway_near_count++] = (uint16_t)i;
+                else if (s->leans)
+                    lean(s, 0.0f, 0.0f);
+            }
+            memcpy(g_sway_eye, c->eye, sizeof g_sway_eye);
+            g_sway_near_known = 1;
+        }
+    }
+    for (i = 0; i < g_sway_near_count; ++i) {
+        Sway *s = &g_sway[g_sway_near[i]];
         const float d[3] = {s->at[0] - c->eye[0], s->at[1] - c->eye[1], s->at[2] - c->eye[2]}, d2 = dot3(d, d);
+        const float z = dot3(d, c->forward);
+        /* Out of the view with all it may reach: as it was. */
+        if (z < -SWAY_TALL || fabsf(dot3(d, c->left)) > z * c->tan_x + SWAY_TALL * (1.0f + c->tan_x))
+            continue;
         if (d2 > SWAY_REACH) {
             if (s->leans)
                 lean(s, 0.0f, 0.0f);
