@@ -26,7 +26,24 @@ extern BYTE *d3d_device __asm__("__ZN3D3D9g_pDeviceE");
 #define D3D_TIME(d) (*(volatile DWORD *)((d) + 0x30))
 #define D3D_CHIP_TIME(d) (**(volatile DWORD *volatile *)((d) + 0x34))
 
-volatile LONG openrac_xbox_chip_waits, openrac_xbox_chip_wait_ms;
+volatile long openrac_xbox_waits[3], openrac_xbox_wait_ms[3];
+unsigned long openrac_xbox_queue_bytes[16], openrac_xbox_queue_marks, openrac_xbox_queue_dry;
+
+/* How far the thread has written since the last call (the device's first field: where it writes next). */
+void openrac_xbox_queue_mark(int part) {
+    static DWORD last;
+    const DWORD at = *(volatile DWORD *)d3d_device;
+    DWORD wrote = at - last;
+    if ((LONG)wrote < 0)
+        wrote += OPENRAC_XBOX_QUEUE; /* round its end */
+    if (last && wrote < OPENRAC_XBOX_QUEUE)
+        openrac_xbox_queue_bytes[part & 15] += wrote;
+    last = at;
+    /* Where the chip reads and how far it may (its registers): the same, it has run out. */
+    ++openrac_xbox_queue_marks;
+    if (*(volatile DWORD *)0xFD800044 == *(volatile DWORD *)0xFD800040)
+        ++openrac_xbox_queue_dry;
+}
 
 static int passed(BYTE *d, DWORD time) {
     const DWORD now = D3D_TIME(d);
@@ -35,14 +52,14 @@ static int passed(BYTE *d, DWORD time) {
 
 static void __stdcall block_on_time(DWORD time, DWORD flags) {
     BYTE *d = d3d_device;
+    const int why = flags & D3DWAIT_PUSHBUFFER ? 0 : flags & D3DWAIT_PRESENT ? 1 : 2;
     DWORD t0;
     int i;
-    (void)flags;
     if (passed(d, time))
         return;
     if (D3D_TIME(d) == time)
         d3d_set_fence(0); /* not in the ring yet: put there, and the chip told */
-    ++openrac_xbox_chip_waits;
+    ++openrac_xbox_waits[why];
     for (i = 0; i < 200; ++i) {
         if (passed(d, time))
             return;
@@ -51,7 +68,7 @@ static void __stdcall block_on_time(DWORD time, DWORD flags) {
     t0 = GetTickCount();
     while (!passed(d, time))
         Sleep(1);
-    openrac_xbox_chip_wait_ms += (LONG)(GetTickCount() - t0);
+    openrac_xbox_wait_ms[why] += (LONG)(GetTickCount() - t0);
 }
 
 /* Before the device is made: the library's function begins with a jump to the one above. */

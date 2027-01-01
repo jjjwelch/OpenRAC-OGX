@@ -1430,6 +1430,7 @@ extern "C" void openrac_gsview_frame(
             // plants off while they still showed whole.
             o.fade = 0x80;
             o.effect = 0;
+            o.simpler = 0;
             if (m.address + 0x100 <= ram_size) {
                 read_light(ram, bank, m.address, o.light);
                 const std::uint8_t* b = ram + m.address;
@@ -1441,6 +1442,14 @@ extern "C" void openrac_gsview_frame(
                 // outermost, its smoke, hid the fire in it (seen up to boot142).
                 const unsigned mode = b[0x34] | b[0x35] << 8;
                 o.effect = (mode & 0x200) != 0 ? 2u : fade && *fade >= 0x80 && (mode & 8) == 0 && b[0x23] < 0x60 ? 1u : 0u;
+                // Its level of detail (MobyProc, docs/engine/systems/MOBY_RENDERING.md, 3): the class's low
+                // packets once the near side of its sphere is deeper than +0x72 units, 192 counting as
+                // the furthest there is.
+                float sphere[4];
+                std::memcpy(sphere, b, sizeof sphere);
+                float depth = -sphere[3];
+                for (int i = 0; i < 3; ++i) depth += (sphere[i] - cam.eye[i] * 1024.0f) * cam.forward[i];
+                o.simpler = std::min(depth, 196608.0f) > static_cast<float>(b[0x72]) * 1024.0f ? 1u : 0u;
             }
         }
         begin_shadows(ram, ram_size, OPENRAC_DATA(0x001CAE00u), cam, g_world);

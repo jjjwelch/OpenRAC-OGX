@@ -86,6 +86,17 @@ struct LodClass {
     uint32_t mesh, of[3]; /* the level file's mesh, and the three that stand for it (~0: nothing to draw) */
     float near_to, mid_to, far_to, move[2], centre[3];
 };
+/* level_NN.mob (make_levels.py --mobs): the moby classes' meshes again, in place of the level file's: each
+ * with its equal vertices merged and its triangles in the chip's order, and the simpler one the PS2 draws
+ * further off. Meshes, submeshes, vertices, skins (one a vertex) and indices numbered from its own start. */
+typedef struct {
+    char magic[4]; /* OXMB */
+    uint32_t version, level, classes, textures; /* the last two the level file's */
+    struct { uint32_t count, offset; } own, meshes, submeshes, vertices, skins, indices;
+} MobHeader;
+struct MobClass {
+    uint32_t mesh, simpler, skinned; /* simpler: ~0 for none */
+};
 #pragma pack(pop)
 #define LOD_COLOURS 0xFFFFFFFEu /* an instance's first_colour, and its colour_stream_first: its colours are made
                                  * from its palette when it is drawn (tie_colours) */
@@ -122,6 +133,13 @@ static struct {
     struct LodClass *lod_classes;
     struct TieLod *lods;
     uint32_t lod_first_mesh, lod_first_sub, all_instances;
+    /* The moby classes' own file (mobs_open): its meshes come after the level's, before the ties' levels of
+     * detail; per class of the level file's the class that stands for it further off (after them in
+     * moby_classes), ~0 for none. */
+    MobHeader mh;
+    int mobs;
+    uint32_t mob_first_mesh, mob_first_sub;
+    uint32_t *simpler;
     uint8_t **sub_m;                /* per submesh: how far each vertex moves towards the next level (4 bytes) */
     D3DVertexBuffer *sub_morph;     /* their streams */
     /* What a tie's colours are made from: 64 of them per tie, each vertex's light slot, the two slots each
@@ -491,6 +509,17 @@ static DWORD g_shader_moby;
 /* The camera's rows (c4-c7) as last set: the posing shader's c90-c93 are these times the moby's. */
 static float g_cam_rows[16];
 static const float g_skin_k[4] = {255.0f, -95.75f, 0.0f, 0.0f}; /* c84: joint_row's numbers to a0 */
+/* The depths the sky is drawn at once the level is there: all of them behind it. The viewport does it, not
+ * depth_row with a number near 1: a shell's far corners round past the end of the depths, and the chip drops
+ * the whole triangle (black holes in Batalia's clouds). */
+static void sky_depths(int sky) {
+    D3DVIEWPORT8 vp;
+    D3DDevice_GetViewport(&vp);
+    vp.MinZ = sky ? 1.0f - 1.0f / 524288.0f : 0.0f;
+    vp.MaxZ = sky ? 1.0f - 1.0f / 2097152.0f : 1.0f;
+    D3DDevice_SetViewport(&vp);
+}
+
 /* The camera's third row, the depth's (c6): the sky's shells all half way, however far they are. */
 static void depth_row(int sky) {
     float row[4];
@@ -630,6 +659,7 @@ static void unload(void) {
         XPhysicalFree(g_w.sky_mem);
     free(g_w.visible);
     free(g_w.moby_classes);
+    free(g_w.simpler);
     for (i = 0; i < g_w.inst_chunks; ++i)
         XPhysicalFree(g_w.inst_mem[i]);
     free(g_w.blocks);
@@ -1528,7 +1558,8 @@ static void sky_build(void) {
 /* A submesh's own vertices: a glass one has another's. */
 static int of_lod(uint32_t k) { return g_w.lods && k >= g_w.lod_first_sub; }
 static uint32_t submesh_vertices(uint32_t k) { return g_w.submeshes[k].glass ? 0 : g_w.submeshes[k].vertices; }
-static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].glass || of_lod(k) ? 0 : g_w.submeshes[k].vertices * 24; }
+static int of_mob(uint32_t k) { return g_w.mobs && k >= g_w.mob_first_sub && !of_lod(k); }
+static uint32_t vertices_of(uint32_t k) { return g_w.submeshes[k].glass || of_lod(k) || of_mob(k) ? 0 : g_w.submeshes[k].vertices * 24; }
 static uint32_t colours_of(uint32_t k) {
     const XlvInstance *in = &g_w.instances[k];
     uint32_t s, n = 0;
@@ -1608,6 +1639,95 @@ static int chunks_fill(HANDLE f, uint32_t offset, uint8_t **places, uint32_t cou
                 places[k] = mem + (at_of(k) - from);
     }
     return 1;
+}
+
+static uint32_t mob_vertices_of(uint32_t k) { return of_mob(k) && !g_w.submeshes[k].glass ? g_w.submeshes[k].vertices * 24 : 0; }
+
+/* Opens level_NN.mob and puts its meshes and submeshes after the level's, whose own moby classes' are left
+ * empty; the classes then have these, with those for further off after them, numbered by no moby. The handle,
+ * or INVALID_HANDLE_VALUE without one (the level as it is). `f`: the level's file. */
+static HANDLE mobs_open(int number, HANDLE f) {
+    char path[64];
+    HANDLE mf;
+    XlvMesh *meshes;
+    XlvSubmesh *submeshes;
+    XlvMobyClass *classes = NULL;
+    struct MobClass *own = NULL;
+    uint32_t i, k, n = 0;
+    const uint32_t had = g_w.h.moby_classes.count;
+    _snprintf(path, sizeof path, "D:\\data\\xbox\\level_%02d.mob", number);
+    mf = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (mf == INVALID_HANDLE_VALUE) {
+        log_line("world: no D:\\data\\xbox\\level_%02d.mob: the characters whole at any distance", number, 0, 0);
+        return mf;
+    }
+    if (!read_at(mf, 0, &g_w.mh, sizeof g_w.mh) || memcmp(g_w.mh.magic, "OXMB", 4) != 0 || g_w.mh.version != 1
+        || g_w.mh.level != (uint32_t)number || g_w.mh.classes != had || g_w.mh.own.count != had
+        || g_w.mh.textures != g_w.h.textures.count || g_w.mh.skins.count != g_w.mh.vertices.count || g_w.h.version < 6) {
+        log_line("world: level_%02d.mob does not go with this level's file (left out)", number, 0, 0);
+        goto none;
+    }
+    own = (struct MobClass *)alloc_read(mf, g_w.mh.own.offset, had * sizeof *own);
+    classes = (XlvMobyClass *)malloc((had * 2 + 1) * sizeof *classes);
+    g_w.simpler = (uint32_t *)malloc((had * 2 + 1) * 4);
+    meshes = (XlvMesh *)realloc(g_w.meshes, (g_w.h.meshes.count + g_w.mh.meshes.count) * sizeof *meshes);
+    if (meshes)
+        g_w.meshes = meshes;
+    submeshes = (XlvSubmesh *)realloc(g_w.submeshes, (g_w.h.submeshes.count + g_w.mh.submeshes.count) * sizeof *submeshes);
+    if (submeshes)
+        g_w.submeshes = submeshes;
+    if (!own || !classes || !g_w.simpler || !meshes || !submeshes
+        || !read_at(f, g_w.h.moby_classes.offset, classes, had * sizeof *classes)
+        || !read_at(mf, g_w.mh.meshes.offset, meshes + g_w.h.meshes.count, g_w.mh.meshes.count * sizeof *meshes)
+        || !read_at(mf, g_w.mh.submeshes.offset, submeshes + g_w.h.submeshes.count, g_w.mh.submeshes.count * sizeof *submeshes))
+        goto none;
+    for (i = 0; i < had; ++i)
+        if (classes[i].mesh >= g_w.h.meshes.count || own[i].mesh >= g_w.mh.meshes.count
+            || (own[i].simpler != ~0u && own[i].simpler >= g_w.mh.meshes.count))
+            goto none;
+    for (i = 0; i < had; ++i)
+        for (k = 0; k < meshes[classes[i].mesh].submeshes; ++k) {
+            XlvSubmesh *sub = &submeshes[meshes[classes[i].mesh].first_submesh + k];
+            sub->vertices = sub->indices = 0;
+        }
+    g_w.mob_first_mesh = g_w.h.meshes.count;
+    g_w.mob_first_sub = g_w.h.submeshes.count;
+    for (i = 0; i < g_w.mh.meshes.count; ++i)
+        meshes[g_w.mob_first_mesh + i].first_submesh += g_w.mob_first_sub;
+    g_w.h.meshes.count += g_w.mh.meshes.count;
+    g_w.h.submeshes.count += g_w.mh.submeshes.count;
+    for (i = 0; i < had; ++i) {
+        const uint32_t mesh[2] = {own[i].mesh, own[i].simpler};
+        g_w.simpler[i] = ~0u;
+        for (k = 0; k < 2; ++k) {
+            XlvMobyClass *c = k ? &classes[had + n] : &classes[i];
+            const XlvMesh *m;
+            if (mesh[k] == ~0u)
+                continue;
+            m = &meshes[g_w.mob_first_mesh + mesh[k]];
+            if (k) {
+                *c = classes[i];
+                c->class_id |= 0x80000000u; /* (no moby's) */
+                g_w.simpler[had + n] = ~0u;
+                g_w.simpler[i] = had + n++;
+            }
+            c->mesh = g_w.mob_first_mesh + mesh[k];
+            c->first_skin = own[i].skinned && m->submeshes ? submeshes[m->first_submesh].first_vertex : 0xFFFFFFFFu;
+        }
+    }
+    g_w.moby_classes = classes;
+    g_w.h.moby_classes.count = had + n;
+    g_w.mobs = 1;
+    free(own);
+    log_line("world: %d characters and objects from a file of their own, %d with a simpler shape for further off", (int)had, (int)n, 0);
+    return mf;
+none:
+    free(own);
+    free(classes);
+    free(g_w.simpler);
+    g_w.simpler = NULL;
+    CloseHandle(mf);
+    return INVALID_HANDLE_VALUE;
 }
 
 /* ---- The ties' levels of detail (level_NN.lod) ---- */
@@ -1711,17 +1831,22 @@ none:
     return INVALID_HANDLE_VALUE;
 }
 
-/* The level's indices, less those of the ties' meshes left empty, then the levels of detail's. */
-static uint16_t *lods_indices(HANDLE f, HANDLE lf) {
+/* The level's indices, less those of the meshes left empty, then the mobys' file's, then the levels of detail's. */
+static uint16_t *level_indices(HANDLE f, HANDLE mf, HANDLE lf) {
+    const uint32_t lod_sub = g_w.lods ? g_w.lod_first_sub : g_w.h.submeshes.count;
+    const uint32_t own = g_w.mobs ? g_w.mob_first_sub : lod_sub;
+    const uint32_t mobs = g_w.mobs ? g_w.mh.indices.count : 0, lods = g_w.lods ? g_w.lh.indices.count : 0;
     uint32_t k, n = 0, at = 0, run_from = 0, run = 0;
     uint16_t *all;
-    for (k = 0; k < g_w.lod_first_sub; ++k)
+    if (!g_w.mobs && !g_w.lods)
+        return (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
+    for (k = 0; k < own; ++k)
         n += g_w.submeshes[k].indices;
-    all = (uint16_t *)malloc((size_t)(n + g_w.lh.indices.count) * 2 + 2);
+    all = (uint16_t *)malloc((size_t)(n + mobs + lods) * 2 + 2);
     if (!all)
         return NULL;
-    for (k = 0; k <= g_w.lod_first_sub; ++k) {
-        XlvSubmesh *sub = k < g_w.lod_first_sub ? &g_w.submeshes[k] : NULL;
+    for (k = 0; k <= own; ++k) {
+        XlvSubmesh *sub = k < own ? &g_w.submeshes[k] : NULL;
         if (sub && sub->indices == 0)
             continue;
         if (run && (!sub || sub->first_index != run_from + run)) {
@@ -1737,11 +1862,12 @@ static uint16_t *lods_indices(HANDLE f, HANDLE lf) {
         sub->first_index = at;
         at += sub->indices;
     }
-    if (!read_at(lf, g_w.lh.indices.offset, all + n, g_w.lh.indices.count * 2))
+    if ((mobs && !read_at(mf, g_w.mh.indices.offset, all + n, mobs * 2))
+        || (lods && !read_at(lf, g_w.lh.indices.offset, all + n + mobs, lods * 2)))
         goto bad;
-    for (k = g_w.lod_first_sub; k < g_w.h.submeshes.count; ++k)
-        g_w.submeshes[k].first_index += n;
-    g_w.h.indices.count = n + g_w.lh.indices.count;
+    for (k = own; k < g_w.h.submeshes.count; ++k)
+        g_w.submeshes[k].first_index += k < lod_sub ? n : n + mobs;
+    g_w.h.indices.count = n + mobs + lods;
     return all;
 bad:
     free(all);
@@ -1825,7 +1951,7 @@ static void normals_load(HANDLE lf) {
         const XlvSubmesh *sub = &g_w.submeshes[i];
         const uint32_t size = sub->vertices * 4;
         uint32_t *to;
-        if (!size || sub->glass || size > NORMAL_PIECE || of_lod(i) || sub->first_vertex + sub->vertices > g_w.lh.ground.count)
+        if (!size || sub->glass || size > NORMAL_PIECE || of_lod(i) || of_mob(i) || sub->first_vertex + sub->vertices > g_w.lh.ground.count)
             continue;
         if (used + size > NORMAL_PIECE) {
             if (g_w.normal_pieces == sizeof g_w.normal_mem / sizeof g_w.normal_mem[0]
@@ -1852,9 +1978,10 @@ static int mesh_morphs(uint32_t mesh) {
     return g_shader_morph && g_w.sub_morph && of_lod(si) && g_w.sub_m[si] != NULL;
 }
 
-static int chunks_load(HANDLE f, HANDLE lf) {
+static int chunks_load(HANDLE f, HANDLE mf, HANDLE lf) {
     /* Room for each block's end left empty by an item that did not fit. */
     const uint32_t cap = (g_w.h.vertices.count * 24 + g_w.h.colours.count * 4
+                          + (g_w.mobs ? g_w.mh.vertices.count * 24 : 0)
                           + (g_w.lods ? g_w.lh.vertices.count * 28 : 0)) / (16u * 1024u) + 64;
     uint32_t k;
     g_w.sub_v = (uint8_t **)calloc(g_w.h.submeshes.count + 1, sizeof *g_w.sub_v);
@@ -1865,6 +1992,7 @@ static int chunks_load(HANDLE f, HANDLE lf) {
         return 0;
     together_make();
     if (!chunks_fill(f, g_w.h.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, vertices_of, vertices_at)
+        || (g_w.mobs && !chunks_fill(mf, g_w.mh.vertices.offset, g_w.sub_v, g_w.h.submeshes.count, cap, mob_vertices_of, vertices_at))
         || !chunks_fill(f, g_w.h.colours.offset, g_w.inst_c, g_w.h.instances.count, cap, colours_of, colours_at))
         return 0;
     if (g_w.lods) {
@@ -1963,7 +2091,7 @@ static void singles_first(uint32_t si, const uint8_t *skin) {
 static int g_had_lods; /* the last load_level found the file */
 static int load_level(int number, int with_lods) {
     char path[64];
-    HANDLE f, lf = INVALID_HANDLE_VALUE;
+    HANDLE f, lf = INVALID_HANDLE_VALUE, mf = INVALID_HANDLE_VALUE;
     uint32_t i, n, colour_streams = 0;
     uint16_t *texels = NULL;
     DWORD start = GetTickCount();
@@ -2004,6 +2132,8 @@ static int load_level(int number, int with_lods) {
     g_w.submeshes = (XlvSubmesh *)alloc_read(f, g_w.h.submeshes.offset, g_w.h.submeshes.count * sizeof(XlvSubmesh));
     g_w.instances = (XlvInstance *)alloc_read(f, g_w.h.instances.offset, g_w.h.instances.count * sizeof(XlvInstance));
     g_w.all_instances = g_w.h.instances.count;
+    if (g_w.meshes && g_w.submeshes && g_w.instances)
+        mf = mobs_open(number, f);
     if (with_lods && g_w.meshes && g_w.submeshes && g_w.instances)
         lf = lods_open(number);
     g_had_lods = g_w.lods != NULL;
@@ -2146,8 +2276,7 @@ static int load_level(int number, int with_lods) {
         free(texels);
     }
 
-    g_w.indices = g_w.lods ? lods_indices(f, lf)
-                           : (uint16_t *)alloc_read(f, g_w.h.indices.offset, g_w.h.indices.count * 2);
+    g_w.indices = level_indices(f, mf, lf);
     blend_see_through();
     if (g_w.h.version == 2) {
         /* Version 2: no skins (its header ends at the classes; its classes are 12 bytes). */
@@ -2163,11 +2292,13 @@ static int load_level(int number, int with_lods) {
             g_w.moby_classes = NULL;
         }
         free(old);
-    } else {
+    } else if (!g_w.mobs) {
         g_w.moby_classes = (XlvMobyClass *)alloc_read(f, g_w.h.moby_classes.offset,
                                                       g_w.h.moby_classes.count * sizeof(XlvMobyClass));
     }
     glass_places();
+    if (g_w.mobs)
+        g_w.mob_first_sub = g_w.meshes[g_w.mob_first_mesh].first_submesh;
     if (g_w.lods) /* (the mobys' glass has its places before them) */
         g_w.lod_first_sub = g_w.meshes[g_w.lod_first_mesh].first_submesh;
     cpos_make();
@@ -2176,7 +2307,7 @@ static int load_level(int number, int with_lods) {
      * clipping looks through is made from them (write-combined memory is slow to read), and what
      * else the load needs of them. A copy of them on the side was 8 MB for Novalis. */
     if (!g_w.indices || !g_w.meshes || !g_w.submeshes || !g_w.instances || !g_w.moby_classes
-        || !g_w.cpos || !g_w.qbox || !chunks_load(f, lf)) {
+        || !g_w.cpos || !g_w.qbox || !chunks_load(f, mf, lf)) {
         /* Which piece: the memory it was in, or the file. */
         char why[200];
         _snprintf(why, sizeof why, "world: not had: vertices and colours %d (%lu blocks of them), indices %d, meshes %d/%d, instances %d, classes %d, positions %d (%lu KB), last error %lu",
@@ -2187,6 +2318,8 @@ static int load_level(int number, int with_lods) {
         CloseHandle(f);
         if (lf != INVALID_HANDLE_VALUE)
             CloseHandle(lf);
+        if (mf != INVALID_HANDLE_VALUE)
+            CloseHandle(mf);
         log_line("world: level %d did not fit or could not be read, %d KB free now", number, (int)(free_memory() / 1024), 0);
         glass_done();
         together_done();
@@ -2196,6 +2329,11 @@ static int load_level(int number, int with_lods) {
     CloseHandle(f);
     if (lf != INVALID_HANDLE_VALUE)
         CloseHandle(lf);
+    if (mf != INVALID_HANDLE_VALUE) { /* its skins are the ones */
+        g_w.skins = (uint8_t *)alloc_read(mf, g_w.mh.skins.offset, g_w.mh.skins.count * 8);
+        g_w.h.skins.count = g_w.skins ? g_w.mh.skins.count : 0;
+        CloseHandle(mf);
+    }
     {
         uint32_t whole = 0;
         for (i = 0; i < g_w.chunk_count; ++i)
@@ -2210,7 +2348,7 @@ static int load_level(int number, int with_lods) {
     /* The skinned classes: their joints and weights, and their meshes' vertices kept where the
      * processor reads them fast, to pose each frame. */
     g_w.class_vertices = (uint8_t **)calloc(g_w.h.moby_classes.count + 1, sizeof(uint8_t *));
-    if (g_w.h.skins.count) {
+    if (g_w.h.skins.count && !g_w.mobs) {
         HANDLE f2 = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (f2 != INVALID_HANDLE_VALUE) {
             g_w.skins = (uint8_t *)alloc_read(f2, g_w.h.skins.offset, g_w.h.skins.count * 8);
@@ -2951,6 +3089,7 @@ static void posed_clip(uint32_t k, const float (*joints)[12], uint32_t nj, const
  * Direct3D's own copy with it: twice for each posed moby until boot140. */
 static DWORD g_moby_vs;
 static int g_moby_loop;
+volatile int g_simpler_on = 1; /* 0 from a debugger: every moby whole */
 static int g_skin_loaded; /* the two posing programs in the chip: 0 none, else 1 + whether those that glow */
 static void moby_vs(DWORD shader) {
     if (g_moby_vs != shader) {
@@ -6495,6 +6634,15 @@ static void world_lights(const openrac_gs_world *c) {
     }
 }
 
+/* A moby's class in moby_classes: the simpler one where the PS2 draws that; their count for none. */
+static uint32_t class_of(const openrac_gs_moby *m) {
+    uint32_t k;
+    for (k = 0; k < g_w.h.moby_classes.count; ++k)
+        if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
+            return m->simpler && g_simpler_on && g_w.simpler && g_w.simpler[k] != ~0u ? g_w.simpler[k] : k;
+    return k;
+}
+
 /* The mobys that are effects (openrac_gs_moby.effect), in the game's order, over the solid world and the
  * water: a blast's balls of smoke and fire. How many. */
 static uint32_t effect_mobys(const openrac_gs_world *c) {
@@ -6505,9 +6653,7 @@ static uint32_t effect_mobys(const openrac_gs_world *c) {
         float scale, reach;
         if (!m->effect || m->fade == 0)
             continue;
-        for (k = 0; k < g_w.h.moby_classes.count; ++k)
-            if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
-                break;
+        k = class_of(m);
         if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
             continue;
         mesh = &g_w.meshes[g_w.moby_classes[k].mesh];
@@ -6573,13 +6719,13 @@ static uint32_t effect_mobys(const openrac_gs_world *c) {
 #define CHIP_MARKS 16
 #define CHIP_KEPT 4
 #define CHIP_FIRST 0x300 /* (the tests' numbers, of the library's 4096) */
-static const char *const g_chip_part[CHIP_MARKS] = {"start", "sky", "level", "shrubs", "lights", "shadows", "mobys", "clipped and shine",
+static const char *const g_chip_part[CHIP_MARKS] = {"start", "level", "sky", "shrubs", "lights", "shadows", "mobys", "clipped and shine",
                                                     "glass, solid", "strips", "glass", "effects", "particles", "2D", "then until the next picture"};
-extern volatile LONG openrac_xbox_chip_waits, openrac_xbox_chip_wait_ms; /* d3d_wait.c */
 static struct { uint16_t marked; uint8_t waiting; } g_chip_kept[CHIP_KEPT];
 static uint32_t g_chip_at, g_chip_on, g_chip_pictures;
 static uint64_t g_chip_ns[CHIP_MARKS], g_chip_pixels[CHIP_MARKS];
 
+static unsigned long g_queue_pictures;
 static void chip_read(uint32_t k) {
     uint64_t last = 0;
     int m;
@@ -6605,7 +6751,9 @@ static void chip_read(uint32_t k) {
 /* The part `m` is drawn (0: the picture starts). */
 void openrac_xbox_chip_mark(int m) {
     static uint32_t pictures;
+    openrac_xbox_queue_mark(m);
     if (m == 0) {
+        ++g_queue_pictures;
         /* (What the chip did not do between the timed picture and this: nothing, or wait for a buffer.) */
         if (g_chip_on && D3DDevice_EndVisibilityTest(CHIP_FIRST + g_chip_at * CHIP_MARKS + 14) == S_OK)
             g_chip_kept[g_chip_at].marked |= 1u << 14;
@@ -6639,11 +6787,23 @@ static void chip_report(void) {
                         (unsigned long)(g_chip_pixels[m] / g_chip_pictures / 1000));
     line[sizeof line - 1] = 0;
     openrac_xbox_log_info(line);
-    _snprintf(line, sizeof line, "chip: %lu pictures timed; the drawing thread waited for it %ld times in 10 s, %ld ms in all",
-              (unsigned long)g_chip_pictures, openrac_xbox_chip_waits, openrac_xbox_chip_wait_ms);
+    _snprintf(line, sizeof line, "chip: %lu pictures timed; its queue found empty %lu times of %lu; waited for room in it %ld times (%ld ms), "
+              "for the last picture but one %ld (%ld ms), else %ld (%ld ms)",
+              (unsigned long)g_chip_pictures, openrac_xbox_queue_dry, openrac_xbox_queue_marks, openrac_xbox_waits[0], openrac_xbox_wait_ms[0],
+              openrac_xbox_waits[1], openrac_xbox_wait_ms[1], openrac_xbox_waits[2], openrac_xbox_wait_ms[2]);
     line[sizeof line - 1] = 0;
     openrac_xbox_log_info(line);
-    openrac_xbox_chip_waits = openrac_xbox_chip_wait_ms = 0;
+    /* Each part's with the mark at its end; what comes between two pictures with the next one's start. */
+    at = _snprintf(line, sizeof line, "chip: KB of its queue a picture:");
+    for (m = 0; g_queue_pictures && m < 14 && at > 0 && at < (int)sizeof line - 40; ++m)
+        at += _snprintf(line + at, sizeof line - (size_t)at, "%s %s %lu", m ? "," : "", m ? g_chip_part[m] : "the picture's end",
+                        openrac_xbox_queue_bytes[m] / g_queue_pictures / 1024);
+    line[sizeof line - 1] = 0;
+    openrac_xbox_log_info(line);
+    openrac_xbox_queue_dry = openrac_xbox_queue_marks = g_queue_pictures = 0;
+    memset(openrac_xbox_queue_bytes, 0, sizeof openrac_xbox_queue_bytes);
+    memset((void *)openrac_xbox_waits, 0, sizeof openrac_xbox_waits);
+    memset((void *)openrac_xbox_wait_ms, 0, sizeof openrac_xbox_wait_ms);
     memset(g_chip_ns, 0, sizeof g_chip_ns);
     memset(g_chip_pixels, 0, sizeof g_chip_pixels);
     g_chip_pictures = 0;
@@ -6776,6 +6936,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
      * away, not drawn across the whole screen. */
     const float n_plane = NEAR_PLANE, f_plane = 2000.0f, q = f_plane / (f_plane - n_plane);
     uint32_t v, nvis, mobys_drawn = 0, cells_run = 0;
+    int sky_last = 0;
     static uint32_t mobys_posed;
     int current_decl = -1, use_cells, shaders, guarded;
     uint32_t drop_from;
@@ -6935,6 +7096,45 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     use_cells = g_use_cells && !g_debug && g_w.cells != NULL && shaders;
     tint(0);
     nvis = cull(c, !use_cells);
+    /* The static level: the command buffers of the cells in view, the camera in c4-c8. */
+    if (use_cells) {
+        for (v = 0; v < g_w.cell_count; ++v) {
+            const struct Cell *cell = &g_w.cells[v];
+            float d[3];
+            if (!cell->far_pb && !cell->near_pb)
+                continue;
+            if (cell->word != PVS_ALWAYS && !pvs_visible(cell->word))
+                continue;
+            if (!sphere_in_view(c, cell->centre, cell->radius))
+                continue;
+            if (cell->far_pb) {
+                PHASE("world: running a cell's buffer");
+                recording_run(cell->far_pb);
+                ++cells_run;
+            }
+            d[0] = cell->centre[0] - c->eye[0];
+            d[1] = cell->centre[1] - c->eye[1];
+            d[2] = cell->centre[2] - c->eye[2];
+            if (cell->near_pb && dot3(d, d) < (cell->reach + cell->radius) * (cell->reach + cell->radius)) {
+                recording_run(cell->near_pb);
+                ++cells_run;
+            }
+        }
+        /* What the buffers left the device holding, set again directly, so that Direct3D's
+         * idea of it is true (record_start's states, outside a recording). */
+        PART(1);
+        record_start();
+        current_decl = -1;
+
+        draw_words(c, 0, shaders);
+        PART(2);
+        openrac_xbox_chip_mark(1);
+        /* The sky comes after the ground and the buildings, where they leave it to be seen (first, until
+         * boot152: half a million pixels a picture in Batalia, most of them drawn over). What is drawn
+         * see-through comes after it, as before. */
+        D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
+        current_decl = -1;
+    }
     for (v = 0; v < nvis; ++v) {
         const uint32_t ii = g_w.visible[v];
         const XlvInstance *in = &g_w.instances[ii];
@@ -6958,7 +7158,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                 zf = D3DCMP_NEVER;
             D3DDevice_SetRenderState(D3DRS_ZFUNC, zf);
         }
-        D3DDevice_SetRenderState(D3DRS_ZENABLE, sky ? D3DZB_FALSE : D3DZB_TRUE);
+        D3DDevice_SetRenderState(D3DRS_ZENABLE, sky && !use_cells ? D3DZB_FALSE : D3DZB_TRUE);
+        if (use_cells && sky != sky_last) {
+            sky_depths(sky);
+            sky_last = sky;
+        }
         if (shaders && sky != fog_sky) {
             D3DDevice_SetVertexShaderConstant(10, sky ? g_fog_none : g_fog_k, 1);
             fog_sky = sky;
@@ -7039,8 +7243,10 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         }
         draw_mesh(mesh, own_colours ? g_w.colour_stream_first[ii] : ~0u, sky);
     }
+    if (sky_last)
+        sky_depths(0);
     PART(0);
-    openrac_xbox_chip_mark(1);
+    openrac_xbox_chip_mark(2);
     if (shaders && fog_sky)
         D3DDevice_SetVertexShaderConstant(10, g_fog_k, 1);
     if (shaders)
@@ -7048,38 +7254,11 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetRenderState(D3DRS_DEPTHCLIPCONTROL, D3DDCC_CULLPRIMITIVE);
 
-    /* The static level: the command buffers of the cells in view, the camera in c4-c8. */
     if (use_cells) {
-        for (v = 0; v < g_w.cell_count; ++v) {
-            const struct Cell *cell = &g_w.cells[v];
-            float d[3];
-            if (!cell->far_pb && !cell->near_pb)
-                continue;
-            if (cell->word != PVS_ALWAYS && !pvs_visible(cell->word))
-                continue;
-            if (!sphere_in_view(c, cell->centre, cell->radius))
-                continue;
-            if (cell->far_pb) {
-                PHASE("world: running a cell's buffer");
-                recording_run(cell->far_pb);
-                ++cells_run;
-            }
-            d[0] = cell->centre[0] - c->eye[0];
-            d[1] = cell->centre[1] - c->eye[1];
-            d[2] = cell->centre[2] - c->eye[2];
-            if (cell->near_pb && dot3(d, d) < (cell->reach + cell->radius) * (cell->reach + cell->radius)) {
-                recording_run(cell->near_pb);
-                ++cells_run;
-            }
-        }
-        /* What the buffers left the device holding, set again directly, so that Direct3D's
-         * idea of it is true (record_start's states, outside a recording). */
-        PART(1);
+        /* (What the sky left set, as record_start has it.) */
         record_start();
+        forget_state();
         current_decl = -1;
-
-        draw_words(c, 0, shaders);
-        openrac_xbox_chip_mark(2);
         draw_words(c, 1, shaders);
         openrac_xbox_chip_mark(3);
         g_shrub_pass = 0;
@@ -7117,9 +7296,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         if (m->effect && shaders)
             continue; /* effect_mobys */
         g_fade = m->fade < 0x80 ? m->fade : 0x80;
-        for (k = 0; k < g_w.h.moby_classes.count; ++k)
-            if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
-                break;
+        k = class_of(m);
         if (k == g_w.h.moby_classes.count || g_w.moby_classes[k].mesh >= g_w.h.meshes.count)
             continue;
         /* Out of view only when its whole sphere is: boot78 dropped any moby whose origin was
@@ -7210,9 +7387,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
         for (v = 0; v < nclipped; ++v) {
             const openrac_gs_moby *m = &c->mobys[clipped_mobys[v]];
             uint32_t k;
-            for (k = 0; k < g_w.h.moby_classes.count; ++k)
-                if ((int32_t)g_w.moby_classes[k].class_id == m->class_id)
-                    break;
+            k = class_of(m);
             moby_light(c, &m->light, m->matrix);
             g_clip_lit = 1;
             g_fade = m->fade < 0x80 ? m->fade : 0x80;

@@ -237,7 +237,10 @@ static DWORD WINAPI render_thread(LPVOID unused) {
     if (openrac_xbox_wide)
         pp.Flags |= D3DPRESENTFLAG_WIDESCREEN;
     openrac_xbox_d3d_wait_install();
-    Direct3D_SetPushBufferSize(256 * 1024, (256 * 1024) / 16);
+    /* Room for more than a picture's commands. In 256 KB (until boot152) a busy one's did not fit: the drawing
+     * thread waited for half of it to be drawn, the game's thread then had the processor for its 8 ms, and the
+     * chip ran out of commands meanwhile: 5 ms or so of each of Batalia's pictures. */
+    Direct3D_SetPushBufferSize(OPENRAC_XBOX_QUEUE, 16 * 1024);
     if (FAILED(Direct3D_CreateDevice(D3DADAPTER_DEFAULT, D3DDEVTYPE_HAL, NULL,
                                      D3DCREATE_HARDWARE_VERTEXPROCESSING, &pp, &dev))) {
         pp.Flags &= ~D3DPRESENTFLAG_PROGRESSIVE;

@@ -172,6 +172,7 @@ class Writer:
         self.colour_count = 0
         self.mesh_files = {}  # path -> (mesh index, slots per submesh vertex)
         self.moby_classes = []  # (class, mesh, scale, first skin)
+        self.moby_surfaces = {}  # class -> its surfaces in the export's order: (texture, alpha, triangles)
         self.mesh_skins = {}  # mesh index -> (n, 8) uint8 array over the mesh's vertices
         self.skins = []  # arrays of (n, 8) uint8
         self.skin_count = 0
@@ -623,7 +624,181 @@ def write_lods(w, disc, level, mesh_of_class, ties, ground, out):
           f"({(at + len(body)) / 2**20:.1f} MB)")
 
 
-def convert(level_dir, out_dir, disc=None, lods_only=False):
+def joined_vertices(verts, skins, tris):
+    """A piece of a character with its equal vertices made one (the disc repeats those its packets share, and
+    those alike but for a hair of the normal are one too), its triangles without the flat ones, in an order
+    that suits the chip: those whose vertices hang on one joint each first (world_d3d.c draws them by a
+    shorter program), each part for the chip's cache. The vertices, their skins and the triangles."""
+    skins = skins.copy()
+    for k in range(3):  # an unused joint's number says nothing
+        skins[:, k] = np.where(skins[:, 4 + k] > 0, skins[:, k], 0)
+    skins[:, 3] = 0
+    for a, b in ((0, 1), (1, 2), (0, 1)):  # equal weights: the lower joint first
+        swap = (skins[:, 4 + a] == skins[:, 4 + b]) & (skins[:, a] > skins[:, b]) & (skins[:, 4 + b] > 0)
+        skins[swap, a], skins[swap, b] = skins[swap, b], skins[swap, a]
+    n = len(verts)
+    normal = np.stack([(verts["c"] >> s) & 255 for s in (16, 8, 0)], 1).astype(np.float64) / 127.5 - 1.0
+    normal /= np.maximum(np.linalg.norm(normal, axis=1, keepdims=True), 1e-9)
+    groups, to = {}, np.empty(n, np.int64)
+    for i in range(n):
+        key = (verts["p"][i].tobytes(), verts["t"][i].tobytes(), skins[i].tobytes(), int(verts["c"][i]) >> 24)
+        like = groups.setdefault(key, [])
+        to[i] = next((j for j in like if normal[i] @ normal[j] > 0.98), i)
+        if to[i] == i:
+            like.append(i)
+    tris = to[tris]
+    spot = np.unique(np.concatenate([verts["p"].view("u1").reshape(n, -1), skins], 1), axis=0, return_inverse=True)[1].reshape(-1)
+    at = spot[tris]
+    return skins, tris[(at[:, 0] != at[:, 1]) & (at[:, 1] != at[:, 2]) & (at[:, 0] != at[:, 2])]
+
+
+def write_mobs(w, disc, level, out):
+    """level_NN.mob: the characters and objects again, in place of the .xlv's (world_d3d.c, mobs_open):
+      char magic[4] "OXMB", u32 version 1, level, classes (the .xlv's), textures, then (count, offset) of
+      class     u32 mesh, u32 the simpler mesh the PS2 draws further off (its low packets; ~0: it has none),
+                u32 skinned
+      mesh, submesh, vertex, skin (one per vertex), index: as the .xlv's"""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "extractor"))
+    import level as levels
+    import moby_class as mc
+
+    world = levels.load_title(disc, disc.survey()) if level == 99 else levels.load_flight(disc, disc.survey()) \
+        if level == 98 else levels.load_level(disc, disc.survey()["levels"][level])
+    lows, whole = {}, mc.moby_class
+
+    def both(data, remap, name, sequences=None, fmt=mc.games.RAC1, joints=True, mesh_file=None, packet_range=None):
+        out = whole(data, remap, name, sequences, fmt, joints, mesh_file, packet_range)
+        high, low = (mesh_file[:2] if mesh_file is not None else data[4:6])
+        if low and out.mesh is not None and packet_range is None:
+            # Its low packets glow from header byte 0xb on, counted from their own first.
+            header = bytearray(data)
+            header[0xA] = min(high + data[0xB], 255) if data[0xB] < low else 255
+            lows[int(name.split("_")[1])] = (out.mesh, whole(bytes(header), remap, name, [], fmt, False, mesh_file, (high, low)))
+        return out
+
+    mc.moby_class = both
+    try:
+        if level != 98:
+            mc.moby_classes(world)
+    finally:
+        mc.moby_class = whole
+
+    allv = np.concatenate(w.vertices)
+    alli = np.concatenate(w.indices)
+    meshes, submeshes, vertices, skins, indices, classes = [], [], [], [], [], []
+    nv = ni = 0
+    before = after = simpler = 0
+
+    seen = {-1: False}
+
+    def half_clear(texture):
+        """Whether much of a picture is: drawn blended, its triangles in the disc's order."""
+        if texture not in seen:
+            a = np.asarray(Image.open(w.textures[texture][0]).convert("RGBA"))[:, :, 3]
+            seen[texture] = bool(((a > 8) & (a < 240)).mean() > 0.2)
+        return seen[texture]
+
+    def add(pieces):
+        nonlocal nv, ni
+        first, points = len(submeshes), []
+        for verts, skin, tris, texture, alpha in pieces:
+            skin, tris = joined_vertices(verts, skin, tris)
+            if not len(tris):
+                continue
+            if alpha != 2 and not half_clear(texture):
+                lone = (skin[tris][:, :, 4] == 255).all(1)
+                tris = np.concatenate([cache_order(t) for t in (tris[lone], tris[~lone]) if len(t)]).astype(np.int64)
+            used, where, back = np.unique(tris.reshape(-1), return_index=True, return_inverse=True)
+            order = np.argsort(where)
+            rank = np.empty(len(order), np.uint32)
+            rank[order] = np.arange(len(order), dtype=np.uint32)
+            chosen = used[order]
+            submeshes.append((nv, len(chosen), ni, tris.size, texture, alpha))
+            vertices.append(verts[chosen])
+            skins.append(skin[chosen])
+            indices.append(rank[back.reshape(-1)].astype("<u2"))
+            points.append(verts["p"][chosen])
+            nv += len(chosen)
+            ni += tris.size
+        allp = np.concatenate(points) if points else np.zeros((1, 3), np.float32)
+        centre = (allp.min(0) + allp.max(0)) / 2
+        meshes.append((first, len(submeshes) - first, *centre.tolist(), float(np.sqrt(((allp - centre) ** 2).sum(1).max()))))
+        return len(meshes) - 1
+
+    surfaces = {}  # a face's texture on the disc: the .xlv's texture and alpha
+    for cls, *_ in w.moby_classes:
+        if cls in lows:
+            keys = list(lows[cls][0].faces)
+            prims = w.moby_surfaces[cls]
+            if len(keys) != len(prims) or any(len(lows[cls][0].faces[k]) != p[2] for k, p in zip(keys, prims)):
+                print(f"level {level:02d}: class {cls}: its surfaces are not in the export's order: no simpler model")
+                del lows[cls]
+                continue
+            for k, p in zip(keys, prims):
+                surfaces.setdefault(k, p[:2])
+                surfaces[cls, k] = p[:2]
+    for cls, mesh, _, _ in w.moby_classes:
+        first, count = w.meshes[mesh][:2]
+        skin = w.mesh_skins.get(mesh)
+        start = w.submeshes[first][0] if count else 0
+        pieces = []
+        for fv, n, fi, m, texture, alpha in w.submeshes[first : first + count]:
+            own = skin[fv - start : fv - start + n] if skin is not None else np.tile(np.array([0, 0, 0, 0, 255, 0, 0, 0], np.uint8), (n, 1))
+            pieces.append((allv[fv : fv + n], own, alli[fi : fi + m // 3 * 3].reshape(-1, 3).astype(np.int64), texture, alpha))
+            before += n
+        was = nv
+        high = add(pieces)
+        after += nv - was
+        low, was = 0xFFFFFFFF, nv
+        if cls in lows:
+            mesh_, hang = lows[cls][1].mesh, lows[cls][1].skins
+            if mesh_ is not None and all((cls, k) in surfaces or k in surfaces for k in mesh_.faces):
+                n = len(mesh_.positions)
+                verts = np.zeros(n, dtype=allv.dtype)
+                verts["p"], verts["t"] = mesh_.positions, mesh_.uvs
+                nb = np.clip(np.rint((np.array(mesh_.normals) + 1.0) * 127.5), 0, 255).astype(np.uint32)
+                glows = np.array(mesh_.light_slots) < -1.5
+                verts["c"] = (np.where(glows, 0, 255).astype(np.uint32) << 24) | (nb[:, 0] << 16) | (nb[:, 1] << 8) | nb[:, 2]
+                own = np.zeros((n, 8), np.uint8)
+                for i, pairs in enumerate(hang):
+                    pairs = sorted(pairs, key=lambda jw: -jw[1])[:4]
+                    eight = [round(wt * 255 / 256) for _, wt in pairs]
+                    eight[0] += 255 - sum(eight)
+                    own[i, : len(pairs)] = [j for j, _ in pairs]
+                    own[i, 4 : 4 + len(pairs)] = eight
+                pieces = []
+                for k, faces in mesh_.faces.items():
+                    texture, alpha = surfaces.get((cls, k)) or surfaces[k]
+                    faces = np.array(faces, np.uint32).reshape(-1, 3)
+                    for part in split_by_joints(faces.reshape(-1), own):
+                        used, local = np.unique(part, return_inverse=True)
+                        pieces.append((verts[used], own[used], local.reshape(-1, 3).astype(np.int64), texture, alpha))
+                low = add(pieces)
+                simpler += 1
+            else:
+                print(f"level {level:02d}: class {cls}: a surface of its simpler model has no texture here: left out")
+        classes.append((high, low, int(skin is not None)))
+
+    def joined(parts):
+        return b"".join(p.tobytes() for p in parts)
+
+    sections = [
+        (len(classes), b"".join(struct.pack("<3I", *c) for c in classes)),
+        (len(meshes), b"".join(struct.pack("<II4f", *m) for m in meshes)),
+        (len(submeshes), b"".join(struct.pack("<IIIIhBB", *s, 0) for s in submeshes)),
+        (nv, joined(vertices)), (nv, joined(skins)), (ni, joined(indices)),
+    ]
+    at = align(20 + 8 * len(sections))
+    head, body = struct.pack("<4s4I", b"OXMB", 1, level, len(classes), len(w.textures)), b""
+    for count, blob in sections:
+        head += struct.pack("<II", count, at + len(body))
+        body += blob + b"\0" * (align(len(blob)) - len(blob))
+    out.write_bytes(head + b"\0" * (at - len(head)) + body)
+    print(f"level {level:02d}: {len(classes)} characters and objects, {before} vertices now {after}, {simpler} with a simpler model "
+          f"({nv - after} vertices): {out} ({(at + len(body)) / 2**20:.1f} MB)")
+
+
+def convert(level_dir, out_dir, disc=None, lods_only=False, mobs=False):
     manifest = json.loads((level_dir / "manifest.json").read_text())
     placements = json.loads((level_dir / "placements.json").read_text())
     level = int(manifest["level"])
@@ -701,6 +876,14 @@ def convert(level_dir, out_dir, disc=None, lods_only=False):
             continue
         mesh, _ = w.class_mesh(info["mesh"], moby=True)
         w.moby_classes.append((int(cls), mesh, float(info.get("scale", 1.0)), w.skin_of(mesh)))
+        if mobs:
+            glb, prims = Glb(level_dir / info["mesh"]), []
+            for p in (p for m in glb.json["meshes"] if not m.get("name", "").endswith("_metal") for p in m["primitives"]):
+                material = glb.json["materials"][p["material"]] if "material" in p else {}
+                mode = material.get("alphaMode", "OPAQUE")
+                prims.append((w.texture(glb, material), 1 if mode == "MASK" else 2 if mode == "BLEND" else 0,
+                              glb.json["accessors"][p["indices"]]["count"] // 3))
+            w.moby_surfaces[int(cls)] = prims
 
     # The sky's shells, in drawing order.
     sky = manifest.get("sky") or {}
@@ -715,9 +898,11 @@ def convert(level_dir, out_dir, disc=None, lods_only=False):
     r, g, b = (sky.get("background") or [0, 0, 0])[:3]
     background = 0xFF000000 | (r << 16) | (g << 8) | b
 
-    if disc is not None and placed:
+    if disc is not None and placed and mobs != "only":
         write_lods(w, disc, level, tie_meshes, placed, np.concatenate(ground) if ground else np.zeros(0, "<u4"), out_dir / f"level_{level:02d}.lod")
-    if lods_only:
+    if mobs:
+        write_mobs(w, disc, level, out_dir / f"level_{level:02d}.mob")
+    if lods_only or mobs == "only":
         return
     out = out_dir / f"level_{level:02d}.xlv"
     size = w.write(out, level, background)
@@ -737,6 +922,7 @@ def main():
     parser.add_argument("--level", type=int, action="append", help="a level to convert (repeatable; default: all)")
     parser.add_argument("--lods", type=Path, metavar="DISC", help="also level_NN.lod, from the game's disc image")
     parser.add_argument("--lods-only", action="store_true", help="with --lods: only those")
+    parser.add_argument("--mobs", choices=("too", "only"), help="with --lods DISC: level_NN.mob too, or only that")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     dirs = sorted(p for p in args.export.glob("level_*") if (p / "manifest.json").exists())
@@ -751,7 +937,7 @@ def main():
 
         disc = Disc(args.lods)
     for d in dirs:
-        convert(d, args.out, disc, args.lods_only)
+        convert(d, args.out, disc, args.lods_only, args.mobs)
 
 
 if __name__ == "__main__":

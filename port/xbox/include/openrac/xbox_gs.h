@@ -24,6 +24,14 @@ extern "C" {
  * the picture the screen shows, for the draws of OPENRAC_GS_SNAPSHOT. Any thread. */
 void openrac_xbox_gs_snapshot(void);
 
+/* The bytes of Direct3D's queue of commands for the chip (console.c), and what the drawing thread waited
+ * for since the last report (platform/d3d_wait.c): [0] room in it, [1] the chip to be at most a picture
+ * behind, [2] anything else; how often and for how many ms. The queue's use, a part of a picture a call. */
+#define OPENRAC_XBOX_QUEUE (1536u * 1024u)
+extern volatile long openrac_xbox_waits[3], openrac_xbox_wait_ms[3];
+extern unsigned long openrac_xbox_queue_bytes[16], openrac_xbox_queue_marks, openrac_xbox_queue_dry; /* dry: marks with nothing left in it */
+void openrac_xbox_queue_mark(int part);
+
 typedef struct openrac_gs_vertex {
     float x, y, z, u, v, q;
     uint32_t rgba;
@@ -68,6 +76,7 @@ typedef struct openrac_gs_moby {
     uint32_t fade;     /* its distance fade times its alpha, 0x80 whole (MobyProc's), 0 not drawn */
     uint32_t effect;   /* 0: a thing. An explosion's flashes and the like, after everything solid, which
                         * leave no depth: 1 blended at `fade`, 2 added at it */
+    uint32_t simpler;  /* 1: so far off that MobyProc draws its class's simpler model, if it has one */
     openrac_gs_light light;
 } openrac_gs_moby;
 /* What stays the same of a shrub through a level (game/rac1/shrub_proc.h's ShrubStatic): its

@@ -1211,6 +1211,13 @@ int openrac_xbox_gs_quad_state(const openrac_gs_draw *state) {
     D3DDevice_SetRenderState(D3DRS_ZENABLE, D3DZB_TRUE);
     D3DDevice_SetRenderState(D3DRS_ZFUNC, D3DCMP_LESSEQUAL);
     D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
+    /* Blended by its own alpha over what is there, where that is none (or a 255th) it changes nothing: not
+     * drawn, and the picture not read and written for it (smoke's puffs are mostly their clear edges). */
+    if (state->blend && !state->alpha_test && state->a == 0 && state->c == 0 && state->d == 1) {
+        D3DDevice_SetRenderState(D3DRS_ALPHATESTENABLE, TRUE);
+        D3DDevice_SetRenderState(D3DRS_ALPHAFUNC, D3DCMP_GREATER);
+        D3DDevice_SetRenderState(D3DRS_ALPHAREF, 1);
+    }
     return 1;
 }
 
