@@ -1114,6 +1114,11 @@ static uint8_t *textures_of_mobys(void) {
         for (i = 0; i < g_w.h.instances.count; ++i)
             if (g_w.instances[i].mesh < g_w.h.meshes.count)
                 placed[g_w.instances[i].mesh] = 1;
+        /* The scenery's simpler meshes, and the whole ones they came in place of. */
+        for (i = g_w.lod_first_mesh; g_w.lods && i < g_w.h.meshes.count; ++i)
+            placed[i] = 1;
+        for (i = 0; g_w.lods && i < g_w.lh.classes.count; ++i)
+            placed[g_w.lod_classes[i].mesh] = 1;
         for (i = 0; i < g_w.h.meshes.count; ++i)
             for (k = 0; !placed[i] && k < g_w.meshes[i].submeshes; ++k) {
                 const int t = g_w.submeshes[g_w.meshes[i].first_submesh + k].texture;
@@ -1348,7 +1353,9 @@ static uint8_t *textures_of_level(void) {
         return of;
     for (i = 0; i < g_w.h.instances.count; ++i) {
         const XlvInstance *in = &g_w.instances[i];
-        const uint32_t sprite = (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
+        /* (A tie's has its number there instead: taken for a picture's, other models' textures got smaller
+         * copies, the letters round the globe among them, and were a smear from boot148 on.) */
+        const uint32_t sprite = in->kind != 2 ? 0 : (uint32_t)in->pad[0] | ((uint32_t)in->pad[1] << 8) | ((uint32_t)in->pad[2] << 16);
         if (in->kind > 2)
             continue;
         for (part = 0; part < 2; ++part) {

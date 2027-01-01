@@ -541,6 +541,10 @@ struct Translator::Impl {
     // kept of the level back, page by page, each frame): that screen's page, to be drawn as a
     // picture before the next primitive (screen_upload_draw), or ~0u.
     std::uint32_t screen_upload_page = ~0u;
+    // Where those pictures' vertices are in this frame: they cover the whole of it, and how many lines
+    // that is may only be known at its end (the first frame of a pause was drawn a fourteenth too tall, and
+    // the picture jumped down and back).
+    std::vector<std::size_t> whole_pictures;
     // The lines the game draws its picture in: the copy of the draw buffer into the display one
     // (left out) stretches them to the display's height (Ratchet & Clank: 416 to 448). Taken from
     // that copy each frame; 0 before it.
@@ -1808,9 +1812,29 @@ struct Translator::Impl {
         b.v = 1.0f;
         const std::uint32_t was = target_now;
         target_now = 0;
+        whole_pictures.push_back(out->vertices.size());
         emit_sprite(st, a, b);
         target_now = was;
         ++out->stats.screen_pictures;
+    }
+
+    // At the frame's end, its lines known: the pictures that cover it, as tall as it is.
+    void fit_whole_pictures() {
+        for (const std::size_t first : whole_pictures) {
+            if (first + 6 > out->vertices.size()) {
+                continue;
+            }
+            for (std::size_t i = first; i < first + 6; ++i) {
+                if (out->vertices[i].y > 0.0f) {
+                    out->vertices[i].y = static_cast<float>(out->height);
+                }
+            }
+            for (Draw& d : out->draws) {
+                if (d.first <= first && first < d.first + d.count) {
+                    d.state.sy1 = static_cast<std::uint16_t>(out->height - 1);
+                }
+            }
+        }
     }
 
     // A draw on the screen in a widescreen picture: the game's 4:3 one in the middle, narrower by as
@@ -2758,6 +2782,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     m->wide_band = m->wide_side = m->wide_whole = false;
     m->queued = 0;
     m->screen_upload_page = ~0u;
+    m->whole_pictures.clear();
     m->drawn_height = 0;
     out.height = 448;  // the display's; the lines drawn in, when the frame shows them, below
     m->walk_chain(ram, ram_size, tag);
@@ -2779,6 +2804,7 @@ void Translator::frame(const std::uint8_t* ram, std::uint32_t ram_size, std::uin
     if (m->drawn_height >= 200 && m->drawn_height < out.height) {
         out.height = m->drawn_height;
     }
+    m->fit_whole_pictures();
     m->out = nullptr;
     m->unseen = false;
 }
