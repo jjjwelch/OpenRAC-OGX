@@ -68,6 +68,8 @@ def main():
     ap.add_argument('--bitrate', default='4500k')
     ap.add_argument('--qmin', type=int, default=3)
     ap.add_argument('--splice', action='store_true')
+    ap.add_argument('--own-sound', action='store_true', help="the HD movie's sound, as loud as the PS2's: for one that runs at a "
+                    "slightly other speed (the making-of, half a second apart by its end)")
     ap.add_argument('--pss-audio', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'pss_audio'))
     ap.add_argument('--adpcm', default=os.path.join(os.path.dirname(os.path.abspath(__file__)), 'xbox_adpcm'))
     a = ap.parse_args()
@@ -95,6 +97,13 @@ def main():
                  '-trellis', '2', '-cmp', '2', '-subcmp', '2', '-g', '60', '-f', 'avi', avi])
         extradata, frames, fps = xmv.avi_video(avi)
         xmv.run([a.pss_audio, a.pss, raw])
+        if a.own_sound:
+            ps2 = np.fromfile(raw, np.int16).astype(np.float64)
+            own = np.frombuffer(subprocess.run(['ffmpeg', '-v', 'error', '-i', a.bik, '-map', '0:a:0', '-ar', str(xmv.RATE), '-ac', '2',
+                                                '-f', 's16le', '-'], capture_output=True).stdout, np.int16).astype(np.float64)
+            gain = np.sqrt((ps2 ** 2).mean() / (own ** 2).mean())
+            np.clip(np.rint(own * gain), -32768, 32767).astype(np.int16).tofile(raw)
+            print(f'its own sound, {20 * np.log10(gain):.1f} dB louder')
         audio = b''
         if os.path.getsize(raw) > 0:
             xmv.run([a.adpcm, str(xmv.CHANNELS), raw, wav])
