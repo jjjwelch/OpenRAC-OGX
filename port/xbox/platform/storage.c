@@ -34,6 +34,7 @@
 
 #include "openrac/games/rac1_save.h"
 #include "openrac/xbox_storage.h"
+#include "openrac/xbox_settings.h"
 #include "openrac/xbox_wide.h"
 
 void openrac_xbox_console_line(const char *text, size_t length); /* console.c */
@@ -656,32 +657,47 @@ int openrac_xbox_save_put(int slot, const void *bytes, unsigned size) {
     return ok;
 }
 
-/* The picture's shape (xbox_wide.h), in a file of one line. */
-#define DISPLAY_FILE "T:\\display.ini"
+/* The port's own options (xbox_settings.h), each in a file of one line. */
+static const struct {
+    const char *file, *key;
+} g_settings[] = {
+    {"T:\\display.ini", "widescreen="},
+    {"T:\\sound.ini", "surround="},
+    {"T:\\controls.ini", "vibration="},
+};
 
-int openrac_xbox_wide_load(void) {
-    char text[32];
+int openrac_xbox_setting_load(openrac_xbox_setting which) {
+    const size_t key = strlen(g_settings[which].key);
+    char text[32], value;
     DWORD n = 0;
-    HANDLE f = CreateFileA(DISPLAY_FILE, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    HANDLE f = CreateFileA(g_settings[which].file, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
     if (f == INVALID_HANDLE_VALUE)
         return -1;
     if (!ReadFile(f, text, sizeof text - 1, &n, NULL))
         n = 0;
     CloseHandle(f);
     text[n] = 0;
-    return strncmp(text, "widescreen=", 11) == 0 && (text[11] == '0' || text[11] == '1') ? text[11] - '0' : -1;
+    if (strncmp(text, g_settings[which].key, key) != 0)
+        return -1;
+    value = text[key];
+    return value == '0' || value == '1' ? value - '0' : -1;
 }
 
-void openrac_xbox_wide_keep(int on) {
-    const char *text = on ? "widescreen=1\r\n" : "widescreen=0\r\n";
+void openrac_xbox_setting_keep(openrac_xbox_setting which, int on) {
+    char text[32];
     DWORD n = 0;
-    HANDLE f = CreateFileA(DISPLAY_FILE, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
+    HANDLE f = CreateFileA(g_settings[which].file, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, 0, NULL);
     int kept = 0;
+    _snprintf(text, sizeof text, "%s%d\r\n", g_settings[which].key, on != 0);
     if (f != INVALID_HANDLE_VALUE) {
         kept = WriteFile(f, text, (DWORD)strlen(text), &n, NULL) && n == strlen(text);
         CloseHandle(f);
     }
-    say(on ? "display: 16:9 chosen" : "display: 4:3 chosen");
+    text[strlen(text) - 2] = 0;
+    say(text);
     if (!kept)
-        say("display: the choice could not be kept");
+        say("options: the choice could not be kept");
 }
+
+int openrac_xbox_wide_load(void) { return openrac_xbox_setting_load(OPENRAC_XBOX_WIDESCREEN); }
+void openrac_xbox_wide_keep(int on) { openrac_xbox_setting_keep(OPENRAC_XBOX_WIDESCREEN, on); }

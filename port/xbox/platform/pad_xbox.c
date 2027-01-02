@@ -18,13 +18,50 @@
 
 #include "openrac/xbox_pad.h"
 #include "openrac/xbox_console.h"
+#include "openrac/xbox_settings.h"
 #include "openrac/xbox_wide.h"
 
 
 #define PORTS 4
 
 static HANDLE g_pads[PORTS];
-static int g_ready;
+static volatile int g_ready;
+
+/* ---- The motors ----
+ *
+ * The game's thread says what the first controller's motors do and for how long (openrac_xbox_motors);
+ * the sound's thread, which runs whatever the game is waiting for, sends it, and nothing once that
+ * time is over: a level's load or a hang never leaves a controller shaking. */
+static CRITICAL_SECTION g_lock; /* g_pads[0], opened and closed on the game's thread */
+static volatile int g_large, g_small;
+static volatile DWORD g_until;
+static XINPUT_FEEDBACK g_feedback;
+static DWORD g_sent = ~0u; /* what the controller was last told: the large motor's half, the small one's */
+
+void openrac_xbox_motors(int large, int small, unsigned ms) {
+    g_large = large < 0 ? 0 : large > 255 ? 255 : large;
+    g_small = small != 0;
+    g_until = (GetTickCount() + ms) | 1;
+}
+
+void openrac_xbox_motors_run(void) {
+    const int on = openrac_xbox_vibration && g_until && (LONG)(g_until - GetTickCount()) > 0;
+    const DWORD want = on ? (DWORD)(g_large * 257) << 16 | (g_small ? 0xFFFFu : 0u) : 0;
+    DWORD r;
+    if (!g_ready || want == g_sent)
+        return;
+    EnterCriticalSection(&g_lock);
+    /* The one before has to be through first: the structure is the driver's until then. */
+    if (g_pads[0] && g_feedback.Header.dwStatus != ERROR_IO_PENDING) {
+        memset(&g_feedback, 0, sizeof g_feedback);
+        g_feedback.Rumble.wLeftMotorSpeed = (WORD)(want >> 16);
+        g_feedback.Rumble.wRightMotorSpeed = (WORD)want;
+        r = XInputSetState(g_pads[0], &g_feedback);
+        if (r == ERROR_IO_PENDING || r == ERROR_SUCCESS)
+            g_sent = want;
+    }
+    LeaveCriticalSection(&g_lock);
+}
 
 static void update_devices(void) {
     DWORD inserted, removed;
@@ -32,12 +69,17 @@ static void update_devices(void) {
 
     if (!g_ready) {
         DWORD present = XGetDevices(XDEVICE_TYPE_GAMEPAD);
+        const int kept = openrac_xbox_setting_load(OPENRAC_XBOX_VIBRATION);
+        if (kept >= 0)
+            openrac_xbox_vibration = kept;
+        InitializeCriticalSection(&g_lock);
         for (i = 0; i < PORTS; ++i)
             if (present & (1u << i))
                 g_pads[i] = XInputOpen(XDEVICE_TYPE_GAMEPAD, i, XDEVICE_NO_SLOT, NULL);
         g_ready = 1;
     }
     if (XGetDeviceChanges(XDEVICE_TYPE_GAMEPAD, &inserted, &removed)) {
+        EnterCriticalSection(&g_lock);
         for (i = 0; i < PORTS; ++i) {
             if ((removed & (1u << i)) && g_pads[i]) {
                 XInputClose(g_pads[i]);
@@ -46,6 +88,9 @@ static void update_devices(void) {
             if ((inserted & (1u << i)) && !g_pads[i])
                 g_pads[i] = XInputOpen(XDEVICE_TYPE_GAMEPAD, i, XDEVICE_NO_SLOT, NULL);
         }
+        if ((inserted | removed) & 1u)
+            g_sent = ~0u;
+        LeaveCriticalSection(&g_lock);
     }
 }
 

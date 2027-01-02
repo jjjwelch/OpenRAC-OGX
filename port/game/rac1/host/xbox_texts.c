@@ -190,6 +190,17 @@ static const message k_messages[] = {
       "Premi il tasto BACK per attivare la mappa. Con questa saprai sempre dove ti trovi."}},
     {0x7A01, /* the widescreen row of the Video page (xbox/game/wide.c) */
      {"Widescreen", "Écran 16:9", "Breitbild", "Pantalla 16:9", "Schermo 16:9"}},
+    {0x7A02, /* the Controls page of the pause menu's Options (xbox/game/controls.c) */
+     {"Vibration", "Vibration", "Vibration", "Vibración", "Vibrazione"}},
+    {0x7A03, /* its hint */
+     {"Turn controller vibration on and off", "Activer ou désactiver la vibration de la manette",
+      "Controller-Vibration ein- und ausschalten", "Activar y desactivar la vibración del mando",
+      "Attiva e disattiva la vibrazione del controller"}},
+    {0x5219, /* the Sound page's third row: stereo or mono, and 5.1 here (xbox/game/sound_page.c) */
+     {"Speakers", "Haut-parleurs", "Lautsprecher", "Altavoces", "Altoparlanti"}},
+    {RAC1_XBOX_5_1, {"5.1 SURROUND", "5.1 SURROUND", "5.1 SURROUND", "5.1 SURROUND", "5.1 SURROUND"}},
+    {RAC1_XBOX_5_1_OFF, /* the console's own Dolby Digital setting is off */
+     {"5.1 (NO DOLBY)", "5.1 (SANS DOLBY)", "5.1 (KEIN DOLBY)", "5.1 (SIN DOLBY)", "5.1 (NO DOLBY)"}},
     {0x52EB, /* the quick switch's option */
      {"Double-tap Y", "Appuyer deux fois sur Y", "Y zweimal drücken", "Pulsar dos veces Y", "Premi due volte Y"}},
 };
@@ -269,10 +280,18 @@ static int column(void) {
     return language >= 2 && language <= 5 ? language - 1 : ENGLISH;
 }
 
+static int g_stereo_says;
+
+void rac1_xbox_stereo_says(int id) { g_stereo_says = id; }
+
 gaddr rac1_xbox_text(int id) {
     static gaddr kept[MESSAGES];
     static int kept_column[MESSAGES];
     unsigned i;
+
+    if (id == 0x521B && g_stereo_says != 0) {
+        id = g_stereo_says;
+    }
 
     for (i = 0; i < MESSAGES; ++i) {
         const int now = column();

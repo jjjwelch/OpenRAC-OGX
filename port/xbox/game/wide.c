@@ -23,6 +23,7 @@
 
 int func_0021B108__game(gaddr screen); /* the Options page is entered: its list */
 int func_00221E60__game(gaddr screen); /* a list of switches, each tick */
+void openrac_xbox_controls_row(gaddr screen); /* controls.c: whose page's row is a switch too */
 
 volatile int openrac_xbox_wide;
 
@@ -105,6 +106,7 @@ int func_00221E60(gaddr screen) {
         openrac_xbox_wide = GREF(uint8_t, g_choice) != 0;
         openrac_xbox_wide_keep(openrac_xbox_wide);
     }
+    openrac_xbox_controls_row(screen);
 
     return result;
 }

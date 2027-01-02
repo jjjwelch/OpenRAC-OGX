@@ -261,6 +261,10 @@ xbox/platform/music_xbox.c
 xbox/platform/sfx_xbox.c
 xbox/game/glints.c
 xbox/game/wide.c
+xbox/game/controls.c
+xbox/game/sound_page.c
+xbox/game/rumble.cpp
+xbox/third_party/rac1-rumble/src/actuator.c
 xbox/platform/video_signal.c
 xbox/game/fastmath.c
 xbox/game/particles.c

@@ -1892,6 +1892,7 @@ static uint32_t mesh_vertices(uint32_t mesh) {
     return n;
 }
 
+#define LOD_SWELLS 0.75f /* units the furthest corner moves */
 /* What the ties' colours are made from. 1: read; 0: no memory, or the file ends. */
 static int lods_colours(HANDLE lf) {
     uint8_t *pairs;
@@ -1907,6 +1908,18 @@ static int lods_colours(HANDLE lf) {
         || !g_w.mesh_blends)
         return 0;
     memset(g_w.mesh_blends, 0xFF, g_w.lh.meshes.count * 4);
+    /* A big shape whose corners move far on the way (Batalia's rocks, 3 units of 20) did so from 10 to 30
+     * units off, as the game's tables have it: it swelled before him as he walked up to it (boot155). Such
+     * ones change further off and slower, where it is a fraction of a dot a step; 10 to 17 % more vertices
+     * in the levels that have many. */
+    for (c = 0; c < g_w.lh.classes.count; ++c) {
+        struct LodClass *k = (struct LodClass *)&g_w.lod_classes[c];
+        if (k->move[0] > LOD_SWELLS || k->move[1] > LOD_SWELLS) {
+            if (k->near_to < 30.0f) k->near_to = 30.0f;
+            if (k->mid_to < 70.0f) k->mid_to = 70.0f;
+            if (k->far_to < 130.0f) k->far_to = 130.0f;
+        }
+    }
     for (c = 0; c < g_w.lh.classes.count; ++c)
         for (d = 0; d < 3; ++d) {
             const struct LodClass *k = &g_w.lod_classes[c];

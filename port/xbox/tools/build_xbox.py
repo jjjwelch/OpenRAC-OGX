@@ -101,10 +101,15 @@ EXTRA = {"game/common/main.cpp": ["-Dmain=openrac_main"],
                                                  "-Dfunc_L00_002EB060=func_L00_002EB060__game"],
          "gen/overlays/shared/mission_conditions.c": ["-Dfunc_L00_0024F7E0=func_L00_0024F7E0__game"],
          # The Video page and its widescreen row, and the picture's shape (xbox/game/wide.c).
-         "gen/game/ui/pause.c": ["-Dfunc_0021B108=func_0021B108__game", "-Dfunc_00221E60=func_00221E60__game"],
+         "gen/game/ui/pause.c": ["-Dfunc_0021B108=func_0021B108__game", "-Dfunc_00221E60=func_00221E60__game",
+             # The Controls page (xbox/game/controls.c) and the Sound page's 5.1 (xbox/game/sound_page.c).
+             "-Dfunc_0021DB30=func_0021DB30__game",
+             "-Dfunc_0021DE08=func_0021DE08__game"],
          "game/common/program/game_host.cpp": [f"-Dopenrac_{n}=openrac_{n}__host" for n in (
              "game_picture_wider", "game_hud_side", "frame_hud_side", "frame_wide", "frame_picture_band")],
          "gen/game/render/mobyproc.c": ["-Dfunc_0020ED48=func_0020ED48__game"],
+         # Its list of pages is added to by the Controls page (xbox/game/controls.c).
+         "game/rac1/host/destinations.c": ["-Dfunc_0021BB90=func_0021BB90__host"],
          # The levels' main loop: ticks that are run and not drawn (xbox/game/level_ticks.c).
          "gen/overlays/shared/level_runtime_and_menus.c": [
              "-Dfunc_L00_00299250=openrac_xbox_level_play", "-Dfunc_L00_0029A300=openrac_xbox_level_scene",

@@ -36,6 +36,7 @@ int func_00122598(int);       /* sceGsSyncV */
 void func_00228110(void);     /* the frame clock */
 void openrac_xbox_log_info(const char* text);
 void openrac_xbox_yield_ms(unsigned ms); /* gs_d3d.c */
+void openrac_xbox_rumble_tick(uint64_t cycles); /* rumble.cpp */
 
 /* In a row, at most. A variable, for a debugger to compare with 0 (every tick drawn). */
 volatile int openrac_xbox_undrawn_most = 3;
@@ -70,6 +71,9 @@ static void update(void (*run)(void)) {
     const uint64_t t = cycles();
 
     run();
+    if (run == func_L00_00299250) {
+        openrac_xbox_rumble_tick(t);
+    }
     openrac_xbox_lt_update += cycles() - t;
 
     if (++openrac_xbox_lt_ticks % 600 == 0) {

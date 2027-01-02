@@ -19,6 +19,7 @@
 #include <string.h>
 
 #include "openrac/xbox_audio.h"
+#include "openrac/xbox_settings.h"
 
 #ifndef WAVE_FORMAT_XBOX_ADPCM
 #define WAVE_FORMAT_XBOX_ADPCM 0x0069
@@ -312,6 +313,10 @@ void openrac_xbox_sfx_free(void *data) {
     chunk_free(data);
 }
 
+/* The bins a voice goes to: the two speakers in front, and the two behind, which are silent but in
+ * 5.1 (place_around). */
+enum { LEFT, RIGHT, BACK_LEFT, BACK_RIGHT, BINS };
+
 /* Each voice of the mixer has two buffers, taken in turn: Stop only asks the chip to end a voice,
  * and a sample started on it before it has ended may be ended with it (a menu scrolled quickly
  * plays its click again and again on one voice). */
@@ -319,7 +324,7 @@ typedef struct {
     LPDIRECTSOUNDBUFFER buf;   /* the one playing, or last played */
     LPDIRECTSOUNDBUFFER other; /* the next to play */
     DWORD freq;
-    LONG left, right;
+    LONG bins[BINS];
     int playing;
     /* The voice for a side upside down (turned_take), and which sides are on it: 1 left, 2 right. */
     struct Second *second;
@@ -337,7 +342,7 @@ typedef struct {
 typedef struct Second {
     LPDIRECTSOUNDBUFFER buf;
     Turned *sample; /* NULL: free */
-    LONG left, right;
+    LONG bins[BINS];
     uint32_t stopped;
 } Second;
 static Second g_seconds[SECONDS];
@@ -423,20 +428,31 @@ static LONG to_db(float gain) {
     return v;
 }
 
-static void set_bins(LPDIRECTSOUNDBUFFER buf, LONG *was_left, LONG *was_right, LONG left, LONG right) {
-    DSMIXBINVOLUMEPAIR pairs[2];
+static const DWORD k_bins[BINS] = {DSMIXBIN_FRONT_LEFT, DSMIXBIN_FRONT_RIGHT, DSMIXBIN_BACK_LEFT, DSMIXBIN_BACK_RIGHT};
+
+static void set_bins(LPDIRECTSOUNDBUFFER buf, LONG was[BINS], LONG left, LONG right, LONG back_left, LONG back_right) {
+    const LONG now[BINS] = {left, right, back_left, back_right};
+    DSMIXBINVOLUMEPAIR pairs[BINS];
     DSMIXBINS bins;
-    if (left == *was_left && right == *was_right)
+    int i, n = 0;
+    for (i = 0; i < BINS; ++i) {
+        if (now[i] == was[i])
+            continue;
+        pairs[n].dwMixBin = k_bins[i];
+        pairs[n++].lVolume = was[i] = now[i];
+    }
+    if (!n)
         return;
-    pairs[0].dwMixBin = DSMIXBIN_FRONT_LEFT;
-    pairs[0].lVolume = left;
-    pairs[1].dwMixBin = DSMIXBIN_FRONT_RIGHT;
-    pairs[1].lVolume = right;
-    bins.dwMixBinCount = 2;
+    bins.dwMixBinCount = (DWORD)n;
     bins.lpMixBinVolumePairs = pairs;
     IDirectSoundBuffer_SetMixBinVolumes(buf, &bins);
-    *was_left = left;
-    *was_right = right;
+}
+
+/* As no volume is: the next set_bins sends all of them. */
+static void unset_bins(LONG was[BINS]) {
+    int i;
+    for (i = 0; i < BINS; ++i)
+        was[i] = 1;
 }
 
 static DWORD to_freq(float speed) {
@@ -451,8 +467,9 @@ static DWORD to_freq(float speed) {
 static LPDIRECTSOUNDBUFFER make_buffer(void) {
     LPDIRECTSOUNDBUFFER buf = NULL;
     DSBUFFERDESC desc;
-    DSMIXBINVOLUMEPAIR pairs[2] = {{DSMIXBIN_FRONT_LEFT, DSBVOLUME_MIN}, {DSMIXBIN_FRONT_RIGHT, DSBVOLUME_MIN}};
-    DSMIXBINS bins = {2, pairs};
+    DSMIXBINVOLUMEPAIR pairs[BINS] = {{DSMIXBIN_FRONT_LEFT, DSBVOLUME_MIN}, {DSMIXBIN_FRONT_RIGHT, DSBVOLUME_MIN},
+                                      {DSMIXBIN_BACK_LEFT, DSBVOLUME_MIN}, {DSMIXBIN_BACK_RIGHT, DSBVOLUME_MIN}};
+    DSMIXBINS bins = {BINS, pairs};
     if (!g_wfx.wfx.wFormatTag) {
         g_wfx.wfx.wFormatTag = WAVE_FORMAT_XBOX_ADPCM;
         g_wfx.wfx.nChannels = 1;
@@ -487,7 +504,7 @@ static Slot *slot_at(int slot) {
             s->other = make_buffer();
         if (!s->buf)
             return NULL;
-        s->left = s->right = DSBVOLUME_MIN;
+        unset_bins(s->bins);
         s->freq = 0;
     }
     return s;
@@ -526,8 +543,8 @@ static int second_ready(Slot *s) {
     if (s->looped && s->loop_bytes)
         IDirectSoundBuffer_SetLoopRegion(b->buf, s->loop_start, s->loop_bytes);
     IDirectSoundBuffer_SetFrequency(b->buf, s->freq);
-    b->left = b->right = 1;
-    set_bins(b->buf, &b->left, &b->right, DSBVOLUME_MIN, DSBVOLUME_MIN);
+    unset_bins(b->bins);
+    set_bins(b->buf, b->bins, DSBVOLUME_MIN, DSBVOLUME_MIN, DSBVOLUME_MIN, DSBVOLUME_MIN);
     s->second = b;
     s->sides = s->going = 0;
     return 1;
@@ -563,12 +580,38 @@ static int second_join(Slot *s) {
  * heard. */
 #define SIDE_HEARD 0.08f
 
+/* ---- 5.1 ----
+ *
+ * The game places a sound on the whole circle about the player, and the two sides say where: their
+ * shares how far to the left or right, and being apart (one upside down) that it is behind. With
+ * speakers behind, it goes to the two nearest of the four, each by the cosine of its angle from the
+ * sound (they stand at 45 degrees between the axes), as loud together as the two sides are. One
+ * straight ahead is as in stereo, and none is upside down. */
+static void place_around(Slot *s, float l, float r, int behind) {
+    const float power = l * l + r * r;
+    float across, ahead, k;
+    if (!(power > 0.0f)) {
+        set_bins(s->buf, s->bins, DSBVOLUME_MIN, DSBVOLUME_MIN, DSBVOLUME_MIN, DSBVOLUME_MIN);
+        return;
+    }
+    k = 0.70710678f / sqrtf(power);
+    across = (r * r - l * l) * k;
+    ahead = (behind ? -2.0f : 2.0f) * l * r * k;
+    set_bins(s->buf, s->bins, to_db(ahead - across), to_db(ahead + across), to_db(-ahead - across), to_db(across - ahead));
+}
+
 /* The sides given to the two voices. Only whether the sides agree is heard, not which of them is
  * upside down: when that changes, it is the quieter one that goes to the other voice. */
 static void set_sides(Slot *s, float left, float right, int starting) {
     const float l = left < 0.0f ? -left : left, r = right < 0.0f ? -right : right;
     const int apart = (left < 0.0f) != (right < 0.0f);
     const float quiet = l < r ? l : r, loud = l < r ? r : l;
+    if (openrac_xbox_surround_plays()) {
+        if (s->second)
+            second_stop(s);
+        place_around(s, l, r, apart);
+        return;
+    }
     if (loud > 0.0f && apart != (s->sides == 1 || s->sides == 2)) {
         /* Ready and not yet going (second_join found no moment for it): not to be used so. */
         if (apart && (s->second ? !s->going : quiet > SIDE_HEARD * loud && quiet > 0.0005f && second_ready(s))) {
@@ -583,10 +626,11 @@ static void set_sides(Slot *s, float left, float right, int starting) {
     }
     if (s->second && !starting && ((s->going ? !s->sides : !apart) || loud < 0.0002f)) /* out of hearing: given back */
         second_stop(s);
-    set_bins(s->buf, &s->left, &s->right, to_db(s->sides & 1 ? 0.0f : l), to_db(s->sides & 2 ? 0.0f : r));
+    set_bins(s->buf, s->bins, to_db(s->sides & 1 ? 0.0f : l), to_db(s->sides & 2 ? 0.0f : r), DSBVOLUME_MIN,
+             DSBVOLUME_MIN);
     if (s->second)
-        set_bins(s->second->buf, &s->second->left, &s->second->right, to_db(s->sides & 1 ? l : 0.0f),
-                 to_db(s->sides & 2 ? r : 0.0f));
+        set_bins(s->second->buf, s->second->bins, to_db(s->sides & 1 ? l : 0.0f), to_db(s->sides & 2 ? r : 0.0f),
+                 DSBVOLUME_MIN, DSBVOLUME_MIN);
 }
 
 void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t loop_start_bytes, uint32_t loop_bytes,
@@ -613,7 +657,7 @@ void openrac_xbox_sfx_play(int slot, const void *data, uint32_t bytes, uint32_t 
         IDirectSoundBuffer_SetLoopRegion(s->buf, loop_start_bytes, loop_bytes);
     s->freq = to_freq(speed);
     IDirectSoundBuffer_SetFrequency(s->buf, s->freq);
-    s->left = s->right = 1; /* forces the volumes out */
+    unset_bins(s->bins); /* forces the volumes out */
     set_sides(s, left, right, 1);
     IDirectSoundBuffer_SetCurrentPosition(s->buf, 0);
     if (s->second)

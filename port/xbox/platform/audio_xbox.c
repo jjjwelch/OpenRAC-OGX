@@ -19,6 +19,8 @@
 #include <string.h>
 
 #include "openrac/xbox_audio.h"
+#include "openrac/xbox_pad.h"
+#include "openrac/xbox_settings.h"
 
 void openrac_sound_render(int16_t *interleaved, size_t frames); /* lib/sound_engine.cpp */
 void openrac_sound_advance_hardware(size_t frames);              /* lib/sound_engine.cpp */
@@ -43,8 +45,12 @@ static volatile LONG g_started;
 /* The PS2's levels. Its chip adds its voices up at the volumes the game gives them, and stops at
  * full scale; the sound library here takes 6 dB off every voice (its headroom) and 6 dB more off
  * what the voices add up to (the mix bins'). Every buffer and stream gives up the first as it is
- * made; the second goes here, for the two bins the port plays into. */
+ * made; the second goes here, for the four bins the port plays into (the two behind in 5.1). */
 static LPDIRECTSOUND g_sound;
+
+volatile int openrac_xbox_surround, openrac_xbox_dolby_digital;
+
+int openrac_xbox_surround_plays(void) { return openrac_xbox_surround && openrac_xbox_dolby_digital; }
 
 void openrac_xbox_audio_levels(void) {
     static volatile LONG done;
@@ -57,6 +63,15 @@ void openrac_xbox_audio_levels(void) {
     }
     IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_LEFT, 0);
     IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_FRONT_RIGHT, 0);
+    IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_BACK_LEFT, 0);
+    IDirectSound_SetMixBinHeadroom(ds, DSMIXBIN_BACK_RIGHT, 0);
+    {
+        const int kept = openrac_xbox_setting_load(OPENRAC_XBOX_SURROUND);
+        openrac_xbox_dolby_digital = (XGetAudioFlags() & XC_AUDIO_FLAGS_ENABLE_AC3) != 0;
+        openrac_xbox_surround = kept < 0 ? openrac_xbox_dolby_digital : kept;
+        openrac_xbox_log_info(openrac_xbox_dolby_digital ? "audio: Dolby Digital is on in the dashboard"
+                                                         : "audio: Dolby Digital is off in the dashboard: no 5.1");
+    }
     /* Not released: the settings are the object's, which lives as long as someone holds it. */
     g_sound = ds;
 }
@@ -124,6 +139,7 @@ static DWORD WINAPI audio_thread(LPVOID unused) {
     for (;;) {
         int fed = 0, free_slots = 0;
         DirectSoundDoWork();
+        openrac_xbox_motors_run();
         QueryPerformanceCounter(&pass_at);
         {
             double gap = (double)(pass_at.QuadPart - last_pass.QuadPart) / (double)freq.QuadPart;
