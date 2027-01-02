@@ -37,6 +37,7 @@ void func_00228110(void);     /* the frame clock */
 void openrac_xbox_log_info(const char* text);
 void openrac_xbox_yield_ms(unsigned ms); /* gs_d3d.c */
 void openrac_xbox_rumble_tick(uint64_t cycles); /* rumble.cpp */
+void openrac_xbox_builtin_mods(void);           /* builtin_mods.c */
 
 /* In a row, at most. A variable, for a debugger to compare with 0 (every tick drawn). */
 volatile int openrac_xbox_undrawn_most = 3;
@@ -70,6 +71,7 @@ static void update(void (*run)(void)) {
     static unsigned drawn_told;
     const uint64_t t = cycles();
 
+    openrac_xbox_builtin_mods();
     run();
     if (run == func_L00_00299250) {
         openrac_xbox_rumble_tick(t);

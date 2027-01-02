@@ -266,6 +266,8 @@ xbox/game/controls.c
 xbox/game/sound_page.c
 xbox/game/rumble.cpp
 xbox/third_party/rac1-rumble/src/actuator.c
+xbox/game/builtin_mods.c
+xbox/third_party/ryno-ammo-drops/src/ryno_ammo_drops.c
 xbox/platform/video_signal.c
 xbox/game/fastmath.c
 xbox/game/particles.c

@@ -139,6 +139,9 @@ for _f in ["src/xmvcore.c", "src/wmv2_tables.c", "src/wmv2_vlc.c", "src/wmv2dec.
     EXTRA["xbox/third_party/libxmv/" + _f] = ["-D_WIN32=1", "-I", str(PORT / "xbox/third_party/libxmv/decoder"),
                                                "-I", str(PORT / "xbox/third_party/libxmv/src"),
                                                "-I", str(PORT / "xbox/third_party/libxmv/inc")]
+# A mod built in (xbox/game/builtin_mods.c): not a library, so nothing of it is exported.
+EXTRA["xbox/third_party/ryno-ammo-drops/src/ryno_ammo_drops.c"] = [
+    "-Dopenrac_mod_load=ryno_ammo_drops_load", "-Dopenrac_mod_query=ryno_ammo_drops_query", "-D__declspec(x)="]
 EXTRA["xbox/platform/xmv_movie.c"] += ["-I", str(PORT / "xbox/third_party/libxmv/decoder"),
                                        "-I", str(PORT / "xbox/third_party/libxmv/src")]
 
