@@ -4,9 +4,9 @@ Ratchet & Clank (PAL v2.00, `SCES_509.16`) on the original Xbox, built from Open
 same hostgen C, runtime and library replacements as the PC build, with an Xbox platform layer and a
 Direct3D 8 renderer in place of SDL3 and OpenGL/Vulkan. Branch: `xbox-port`.
 
-Target: a modded Xbox with **128 MB** RAM; video follows the console's setting (50 Hz on PAL,
-60 Hz otherwise). Toolchain: Team-Resurgent's RXDK (clang/lld fork, `i686-pc-windows-gnu`,
-`-march=pentium3`, RXDK SDK); the known-good build recipe is
+Target: a stock Xbox with **64 MB** RAM, and a modded Xbox with **128 MB**. Video follows the
+console's setting (50 Hz on PAL, 60 Hz otherwise). Toolchain: Team-Resurgent's RXDK (clang/lld
+fork, `i686-pc-windows-gnu`, `-march=pentium3`, RXDK SDK); the known-good build recipe is
 [jjjwelch/rxdk-hello](https://github.com/jjjwelch/rxdk-hello).
 
 Game data comes from the player's own disc, as for the PC build; nothing from it is committed.
@@ -20,6 +20,14 @@ Game data comes from the player's own disc, as for the PC build; nothing from it
 | On hardware (`boot11`, 128 MB console) | **boots, runs the menus and plays level 0 at 60 fps** (headless: no picture yet); controller input works; saves in U:, settings/logs in T:; **44 MB free in level 0** (7 MB before the memory work) |
 | Picture (`boot12`) | **the game's 2D path drawn with Direct3D 8**: title, menus, dialogs, text, HUD, fades (`xbox/gfx`, below). The 3D world (VU1 microcode) is not drawn yet. Sound: not yet |
 | Memory | level loads decompress straight into game memory (no large transient buffers); the port's regions (32 MB, ~20 KB used) are committed on first touch by the fault handler; decoded sounds kept 16-bit; the sector map keeps relative names; a failed allocation logs its size and caller. Left on the heap if more is needed: the level program copies (3.5 MB), a whole decoded music track (2.5 MB), bank files kept for snapshots (1.7 MB) |
+
+The graphics chip can be given contiguous memory only from the first 64 MB. On 128 MB the game's
+32 MB of RAM is placed above that, and the caches that used to grow until about 4 MB was left
+now stop at 20 triangle-list chunks (2.5 MB) and 96 command-block pieces (6 MB). On a stock
+64 MB console that high placement does not exist: the search for it is skipped (it used to hold
+almost every free page, which is what ran a stock machine out of memory before the first movie),
+the 32 MB is placed in the top half of the 64 MB so the bottom stays free for the chip, and the
+caches stop at 12 list chunks and 48 block pieces.
 
 ### What the Xbox build changes
 

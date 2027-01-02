@@ -2891,6 +2891,8 @@ volatile int g_no_lists; /* from a debugger */
 uint32_t g_lists_run[2]; /* drawn from a copy; copied by Direct3D */
 static uint32_t g_block_picture, g_block_done; /* the scenery's blocks' */
 static uint32_t free_memory(void);
+static uint32_t list_chunk_limit(void);
+static uint32_t inst_piece_limit(void);
 static uint32_t chip_address(const void *p);
 
 /* The chip is idle. */
@@ -2911,7 +2913,7 @@ static struct ListCopy *list_make(const uint16_t *idx, uint32_t n, uint16_t *hea
     if (!g_lists && !(g_lists = (struct ListCopy *)malloc(LIST_MOST * sizeof *g_lists)))
         return NULL;
     if (!g_list_chunks || g_list_at + bytes > LIST_CHUNK) {
-        if (g_list_chunks == LIST_CHUNKS || free_memory() < LIST_FLOOR
+        if (g_list_chunks == list_chunk_limit() || free_memory() < LIST_FLOOR
             || !(g_list_mem[g_list_chunks] = (uint8_t *)XPhysicalAlloc(LIST_CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)))
             return NULL;
         ++g_list_chunks;
@@ -4063,6 +4065,26 @@ static uint32_t free_memory(void) {
     return (uint32_t)ms.dwAvailPhys;
 }
 
+/* A stock console has 64 MB. The caches used to grow until a few megabytes were left, which
+ * filled a 128 MB test machine and left a stock machine nothing. The limits keep the speed
+ * path for the models that need it and stop there. */
+static int console_stock(void) {
+    MEMORYSTATUS ms;
+    GlobalMemoryStatus(&ms);
+    return ms.dwTotalPhys <= 80u * 1024u * 1024u;
+}
+
+static uint32_t list_chunk_limit(void) {
+    const uint32_t most = console_stock() ? 12u : 20u;
+    return most < LIST_CHUNKS ? most : LIST_CHUNKS;
+}
+
+static uint32_t inst_piece_limit(void) {
+    const uint32_t most = console_stock() ? 48u : 96u; /* 3 MB, or 6 MB, of 64 KB pieces */
+    const uint32_t room = (uint32_t)(sizeof g_w.inst_mem / sizeof g_w.inst_mem[0]);
+    return most < room ? most : room;
+}
+
 static uint32_t chip_address(const void *p) { return (uint32_t)(uintptr_t)p & 0x0FFFFFFFu; }
 
 /* A model as an instance draws it: with its own colours or the instance's, among the shrubs or not. */
@@ -4130,7 +4152,7 @@ static uint8_t *piece_room(uint32_t bytes, uint32_t align) {
                              ? piece_idle(bytes, BLOCK_IDLE) : ~0u;
         if (piece == ~0u) {
             uint8_t *mem = NULL;
-            if (g_w.inst_chunks < sizeof g_w.inst_mem / sizeof g_w.inst_mem[0] && free_memory() >= size + INST_FREE_FLOOR)
+            if (g_w.inst_chunks < inst_piece_limit() && free_memory() >= size + INST_FREE_FLOOR)
                 mem = (uint8_t *)XPhysicalAlloc(size, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE);
             if (mem) {
                 piece = g_w.inst_chunks++;

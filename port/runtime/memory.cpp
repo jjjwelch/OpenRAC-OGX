@@ -198,6 +198,16 @@ bool take_high_frames(std::uint32_t* frames, std::uint32_t count) {
     constexpr std::uint32_t kFrames = 32;  // of 128 MB
     constexpr std::uint32_t kPagesAFrame = kLargePage / kPage;
     constexpr std::uint32_t kReserve = 0x07000000u;
+
+    // A stock 64 MB console has nothing above the chip's 64 MB. The search holds almost
+    // every free page until 1 MB is left, which is what ran the game out of memory
+    // before the first movie.
+    xbox_memory_status total{};
+    total.length = sizeof total;
+    GlobalMemoryStatus(&total);
+    if (total.total_phys <= kChipMemoryEnd) {
+        return false;
+    }
     // Clear of game memory's views and of the port's regions.
     auto* hold = static_cast<std::uint8_t*>(
         VirtualAlloc(nullptr, kReserve, XBOX_MEM_RESERVE | XBOX_MEM_TOP_DOWN, XBOX_PAGE_READWRITE)
@@ -353,9 +363,27 @@ void Memory::map_all() {
     const std::uint32_t count = ram_bytes / kLargePage;
     std::array<std::uint32_t, 32> frames{};
 
-    // Above what the chip can be given, when the console has it; else one block anywhere.
+    // Above what the chip can be given, when the console has it.
     if (count > frames.size() || !take_high_frames(frames.data(), count)) {
-        void* block = MmAllocateContiguousMemoryEx(ram_bytes, 0, 0xFFFFFFFFu, kLargePage, XBOX_PAGE_READWRITE);
+        xbox_memory_status mem{};
+        mem.length = sizeof mem;
+        GlobalMemoryStatus(&mem);
+
+        void* block = nullptr;
+        // Stock 64 MB: the top half, so the bottom stays one run the chip can still be given.
+        // Anywhere in the chip's 64 MB if that half is already taken.
+        if (mem.total_phys <= kChipMemoryEnd && ram_bytes <= kChipMemoryEnd / 2) {
+            block = MmAllocateContiguousMemoryEx(
+                ram_bytes, kChipMemoryEnd - ram_bytes, kChipMemoryEnd - 1, kLargePage, XBOX_PAGE_READWRITE
+            );
+        }
+        if (block == nullptr && mem.total_phys > kChipMemoryEnd) {
+            block = MmAllocateContiguousMemoryEx(ram_bytes, kChipMemoryEnd, 0xFFFFFFFFu, kLargePage, XBOX_PAGE_READWRITE);
+        }
+        if (block == nullptr) {
+            const std::uint32_t highest = mem.total_phys <= kChipMemoryEnd ? kChipMemoryEnd - 1 : 0xFFFFFFFFu;
+            block = MmAllocateContiguousMemoryEx(ram_bytes, 0, highest, kLargePage, XBOX_PAGE_READWRITE);
+        }
 
         // Without main RAM the game cannot run.
         if (block == nullptr || count > frames.size()) {

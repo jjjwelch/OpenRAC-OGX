@@ -1,8 +1,10 @@
 # Testing the Xbox build in xemu
 
 The Xbox build runs in [xemu](https://github.com/xemu-project/xemu) with the user's Cerbios BIOS
-(Cerbios V3.1.0 Generic) as a 128 MB console: with a stock BIOS xemu's kernel manages only 64 MB
-and the game runs out of memory before the first movie. Nothing game-derived is kept here.
+(Cerbios V3.1.0 Generic). A 128 MB console places the game's RAM above the 64 MB the graphics
+chip can read. A stock BIOS leaves xemu's kernel 64 MB: the high-memory search is skipped there,
+and the game's RAM is placed in the top half of that 64 MB. Whether the boot working set then
+fits has to be checked on that machine; nothing game-derived is kept here.
 
 - Build xemu from source (`./build.sh`), with keycodemapdb and the berkeley-softfloat/testfloat
   wraps pointed at QEMU's GitHub mirrors and the system's libxxhash, nlohmann-json and
