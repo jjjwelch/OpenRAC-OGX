@@ -134,6 +134,8 @@ struct Strip {
     DrawState state;
     bool fogged = false;  // PRIM.FGE
     float sphere[4] = {};  // Its middle and its reach round it.
+    std::uint32_t sheet = 0;  // Not 0: no vertices here, the kept sheet (xbox_sheets.h) of this number less 1,
+    float du = 0.0f, dv = 0.0f;  // its texture scrolled so far.
 };
 
 // What a frame left out or found, for the log.

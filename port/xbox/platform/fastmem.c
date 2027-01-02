@@ -135,6 +135,17 @@ void *memcpy(void *dst, const void *src, size_t n) {
             *t++ = *f++;
         return dst;
     }
+    /* A longer one, which has most likely to come from the main memory: a kilobyte asked for at once, then
+     * moved, rather than each line waited for in its turn. (No registers but the plain ones: any level.) */
+    while (n >= 256) {
+        const size_t piece = n < 1024 ? n & ~31u : 1024;
+        const unsigned char *f = (const unsigned char *)s, *end = f + piece;
+        size_t moved = piece >> 2;
+        for (; f < end; f += 32)
+            __asm__ __volatile__("prefetchnta (%0)" : : "r"(f));
+        __asm__ __volatile__("cld\n\trep movsl" : "+D"(d), "+S"(s), "+c"(moved) : : "memory");
+        n -= piece;
+    }
     size_t words = n >> 2, rest = n & 3;
 
     __asm__ __volatile__("cld\n\t"
@@ -207,6 +218,18 @@ typedef small_u32 loose_u32;
 int memcmp(const void *a, const void *b, size_t n) {
     const unsigned char *p = (const unsigned char *)a, *q = (const unsigned char *)b;
 
+    /* A long one a line at a time, the next ones of both asked for meanwhile: most of these are the
+     * game's pictures against the copies of the last tick's, the same, and neither in the cache. */
+    while (n >= 64) {
+        const loose_u32 *x = (const loose_u32 *)p, *y = (const loose_u32 *)q;
+        __asm__ __volatile__("prefetchnta 128(%0)\n\tprefetchnta 128(%1)" : : "r"(p), "r"(q));
+        if ((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3]) | (x[4] ^ y[4]) | (x[5] ^ y[5]) | (x[6] ^ y[6])
+            | (x[7] ^ y[7]))
+            break;
+        p += 32;
+        q += 32;
+        n -= 32;
+    }
     /* Whole words while they agree; the first difference is then found byte by byte. */
     while (n >= 4 && *(const loose_u32 *)p == *(const loose_u32 *)q) {
         p += 4;

@@ -21,6 +21,10 @@
 #include "renderer/direct/gs.h"
 #include "renderer/textures/texture.h"
 #include "openrac/xbox_wide.h"
+#if defined(OPENRAC_XBOX)
+#include "openrac/guest.h"
+#include "openrac/xbox_sheets.h"
+#endif
 #include "xbox/gfx/icons.h"
 
 namespace openrac::gsview {
@@ -2540,17 +2544,12 @@ struct Translator::Impl {
         }
     }
 
-    void strip_draw() {
-        const bool whole = strip.tag && strip.st != nullptr && strip.rgba != nullptr && strip.xyz != nullptr;
-        strip.tag = false;
-        if (!whole || unseen || out->strip_vertices.count + strip.count > kStripVertices || out->strips.size() >= kStrips) {
-            return;
-        }
+    // The state the GS has for a strip with this PRIM; false: not one of the world's.
+    bool strip_state(Strip& s, std::uint32_t with) {
         const u64 prim_was = prim;
         const std::uint32_t target_was = target_now;
-        prim = strip.prim;
+        prim = with;
         bool skip = false;
-        Strip s;
         s.state = state_now(skip);
         const auto te = gs::Test::decode(context().test);
         const auto zb = gs::Zbuf::decode(context().zbuf);
@@ -2560,7 +2559,7 @@ struct Translator::Impl {
         prim = prim_was;
         target_now = target_was;
         if (skip || !screen || (s.state.texture & kTargetTexture) != 0) {
-            return;
+            return false;
         }
         // Its depth: not written where the alpha test always fails and then keeps the colour alone
         // (the pools), written by a sea (blended by a FIX past three quarters: effects.cpp's
@@ -2569,6 +2568,43 @@ struct Translator::Impl {
                                  && (static_cast<int>(te.afail) == 1 || static_cast<int>(te.afail) == 3);
         const bool sea = al.a == 0 && al.b == 1 && al.c == 2 && al.d == 1 && al.fix > 0x60;
         s.state.depth_write = !colour_only && !zb.zmsk && (sea || !s.state.blend);
+        return true;
+    }
+
+#if defined(OPENRAC_XBOX)
+    // A kept sheet, drawn by the next program start: its corners are not in the list.
+    void sheet_draw(std::uint32_t use) {
+        const openrac_xbox_sheet_use u = openrac_xbox_sheet_uses[use % OPENRAC_XBOX_SHEET_USES];
+        const openrac_xbox_sheet& sheet = openrac_xbox_sheets[u.sheet % OPENRAC_XBOX_SHEETS];
+        if (sheet.v == nullptr) {
+            return;
+        }
+        // What a second layer that sends its texture's places alone finds in VU1's memory.
+        strip = {};
+        strip.count = sheet.count;
+        strip.rgba = reinterpret_cast<const std::uint32_t*>(G(sheet.rgba));
+        strip.xyz = reinterpret_cast<const std::uint32_t*>(G(sheet.xyz));
+        Strip s;
+        if (unseen || out->strips.size() >= kStrips || !strip_state(s, u.prim)) {
+            return;
+        }
+        s.sheet = u.sheet + 1;
+        s.count = sheet.count;
+        s.du = u.du;
+        s.dv = u.dv;
+        std::memcpy(s.sphere, sheet.sphere, sizeof s.sphere);
+        out->strips.push_back(s);
+    }
+#endif
+
+    void strip_draw() {
+        const bool whole = strip.tag && strip.st != nullptr && strip.rgba != nullptr && strip.xyz != nullptr;
+        strip.tag = false;
+        Strip s;
+        if (!whole || unseen || out->strip_vertices.count + strip.count > kStripVertices || out->strips.size() >= kStrips
+            || !strip_state(s, strip.prim)) {
+            return;
+        }
         s.first = out->strip_vertices.count;
         s.count = strip.count;
         StripVertex* v = out->strip_vertices.more(s.count + (s.count & 1));  // the next one's start stays even
@@ -2663,6 +2699,7 @@ struct Translator::Impl {
         }
         std::stable_sort(seen.begin(), seen.end(), [](const Mark& a, const Mark& b) { return a.word < b.word; });
         std::size_t next_mark = 0;
+        std::uint32_t sheet = ~0u;  // the kept sheet the next program start draws
         while (i < n) {
             while (next_mark < seen.size() && i >= seen[next_mark].word && gif.mode < 0) {
                 draw_mark(seen[next_mark++]);
@@ -2695,6 +2732,12 @@ struct Translator::Impl {
                         out->first_vu = static_cast<int>(out->draws.size());
                         split_next = true;
                     }
+#if defined(OPENRAC_XBOX)
+                    if (sheet != ~0u) {
+                        sheet_draw(sheet);
+                        sheet = ~0u;
+                    } else
+#endif
                     if (strip.tag) {
                         strip_draw();
                     } else {
@@ -2702,6 +2745,13 @@ struct Translator::Impl {
                     }
                     ++out->stats.vu_calls;
                     break;
+#if defined(OPENRAC_XBOX)
+                case 0x07:
+                    if ((w & 0xFFFF0000u) == OPENRAC_XBOX_SHEET_MARK) {
+                        sheet = imm;
+                    }
+                    break;
+#endif
                 case 0x20:
                     i += 1;
                     break;

@@ -34,6 +34,7 @@
 
 #if defined(OPENRAC_XBOX)
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_sheets.h"
 #if defined(OPENRAC_XBOX)
 #include "scene/moby_pose.h"
 #include "scene/moby_pose_quick.h"
@@ -903,6 +904,10 @@ void hand_over(State& s, bool submit) {
     g_world.strip_count = g_world.valid != 0 ? static_cast<std::uint32_t>(s.frame.strips.size()) : 0;
     g_world.strip_vertex_count = g_world.strip_count != 0 ? s.frame.strip_vertices.count : 0;
     static_assert(sizeof(StripVertex) == sizeof(openrac_gs_strip_vertex) && kStrips == OPENRAC_GS_STRIPS);
+    if (g_world.strip_count != 0 && s.frame.strip_vertices.at == nullptr) {  // sheets alone (and none is taken for no strips)
+        s.frame.strip_vertices.more(2);
+        s.frame.strip_vertices.count = 0;
+    }
     g_world.strip_vertices = reinterpret_cast<const openrac_gs_strip_vertex*>(s.frame.strip_vertices.at);
     for (std::uint32_t i = 0; i < g_world.strip_count; ++i) {
         const Strip& d = s.frame.strips[i];
@@ -913,6 +918,7 @@ void hand_over(State& s, bool submit) {
         o.count = d.count;
         o.own = d.fogged ? 1 : 0;
         std::memcpy(g_world.strip_spheres[i], d.sphere, sizeof d.sphere);
+        g_world.strip_sheets[i] = {d.sheet, d.du, d.dv};
     }
     openrac_xbox_gs_submit(
         s.frame.width, s.frame.height,
@@ -1105,15 +1111,15 @@ extern "C" void openrac_gsview_quad(const openrac_game_quad* quad) {
     }
 }
 
-// Whether none of the `count` places (three floats each, the game's units) can be in the view the game has
-// now: its water, before it is put in its list. With room to spare for a list shown a tick later.
+// Whether a box (the game's units) is wholly out of the view the game has now: its water, before it is put in
+// its list. With room to spare for a list shown a tick later.
 std::uint32_t g_unseen_strips, g_seen_strips;
-extern "C" int openrac_gsview_unseen(const float* places, int count) {
+extern "C" int openrac_gsview_unseen_box(const float low[3], const float high[3]) {
     static Camera cam;
     static int of = -2;
     static std::uint8_t was[0x3C];
     const int level = openrac_game_loaded_overlay();
-    if (level < 0 || count <= 0) {
+    if (level < 0) {
         return 0;
     }
     const auto& a = openrac::game::rac1::rac1_addresses("rac1-pal", level);
@@ -1128,19 +1134,6 @@ extern "C" int openrac_gsview_unseen(const float* places, int count) {
     }
     if (!cam.valid) {
         return 0;
-    }
-    float low[4], high[4];
-    {
-        // The last alone: four floats are read of each of the others.
-        const float* end = places + 3 * (count - 1);
-        __m128 l = _mm_setr_ps(end[0], end[1], end[2], 0.0f), h = l;
-        for (const float* p = places; p < end; p += 3) {
-            const __m128 at = _mm_loadu_ps(p);
-            l = _mm_min_ps(at, l);
-            h = _mm_max_ps(at, h);
-        }
-        _mm_storeu_ps(low, l);
-        _mm_storeu_ps(high, h);
     }
     float d[3], half[3];
     for (int i = 0; i < 3; ++i) {
@@ -1170,6 +1163,25 @@ extern "C" int openrac_gsview_unseen(const float* places, int count) {
     }
     ++g_seen_strips;
     return 0;
+}
+
+// The same of `count` places, three floats each.
+extern "C" int openrac_gsview_unseen(const float* places, int count) {
+    if (count <= 0) {
+        return 0;
+    }
+    float low[4], high[4];
+    // The last alone: four floats are read of each of the others.
+    const float* end = places + 3 * (count - 1);
+    __m128 l = _mm_setr_ps(end[0], end[1], end[2], 0.0f), h = l;
+    for (const float* p = places; p < end; p += 3) {
+        const __m128 at = _mm_loadu_ps(p);
+        l = _mm_min_ps(at, l);
+        h = _mm_max_ps(at, h);
+    }
+    _mm_storeu_ps(low, l);
+    _mm_storeu_ps(high, h);
+    return openrac_gsview_unseen_box(low, high);
 }
 
 extern "C" void openrac_gsview_particle(
@@ -1242,6 +1254,15 @@ static void take_own(State& s, bool keep) {
 }
 #endif
 
+#if defined(OPENRAC_XBOX)
+// How long a list waits for the picture to take the one before it, in milliseconds (for a debugger); the
+// lists thrown away since the last report.
+extern "C" {
+volatile int openrac_xbox_list_patience = 5;
+}
+static unsigned g_lists_lost;
+#endif
+
 extern "C" void openrac_gsview_frame(
     const std::uint8_t* ram, std::uint32_t ram_size, std::uint32_t tag, long frame_number
 ) {
@@ -1261,6 +1282,14 @@ extern "C" void openrac_gsview_frame(
         static std::chrono::steady_clock::time_point since;
         static bool waiting = false;
         const auto now = std::chrono::steady_clock::now();
+        // The list is built: thrown away, its tenth of a tick was for nothing, and in a fight one in four was
+        // (boot156: 550 lists for 410 pictures). The drawing thread is often about to take the one waiting: a
+        // few milliseconds are given it, which are its own to finish in.
+        for (int ms = 0; behind && !waiting && ms < openrac_xbox_list_patience; ++ms) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            behind = openrac_xbox_gs_waiting() != 0;
+        }
+        g_lists_lost += behind ? 1 : 0;
         if (!behind) {
             waiting = false;
         } else if (!waiting) {
@@ -1313,9 +1342,11 @@ extern "C" void openrac_gsview_frame(
         );
         // At 733 MHz (the Xbox's Pentium III): microseconds a frame for each part.
         openrac::log::info(
-            "picture: {} us a frame translating ({} chain words), {} reading the world, {} handing over",
-            g_spent_translate / 733 / 600, s.frame.stats.chain_words, g_spent_world / 733 / 600, g_spent_hand / 733 / 600
+            "picture: {} us a frame translating ({} chain words), {} reading the world, {} handing over; {} lists of 600 never drawn",
+            g_spent_translate / 733 / 600, s.frame.stats.chain_words, g_spent_world / 733 / 600, g_spent_hand / 733 / 600,
+            g_lists_lost
         );
+        g_lists_lost = 0;
         g_spent_translate = g_spent_world = g_spent_hand = 0;
 #if defined(OPENRAC_XBOX)
         // The shrubs: what the game's own renderer drew of them, and what it has hidden.

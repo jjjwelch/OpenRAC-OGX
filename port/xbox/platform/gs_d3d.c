@@ -212,6 +212,8 @@ static uint32_t g_snap_capsv;
 /* Room for `need` strip vertices, what was there not kept: by the thousand, not doubled as grow does
  * (there are four of these, and Gaspar has under a megabyte free). */
 static int strip_room(openrac_gs_strip_vertex **sv, uint32_t *cap, uint32_t need) {
+    if (need == 0) /* the kept sheets alone: some place all the same, none is for no strips */
+        need = 1;
     if (need <= *cap)
         return 1;
     free(*sv);
@@ -267,6 +269,7 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
     LIST(looks, from->look_count < OPENRAC_GS_LOOKS ? from->look_count : OPENRAC_GS_LOOKS);
     LIST(strips, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
     LIST(strip_spheres, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
+    LIST(strip_sheets, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
     memcpy(at, from_at, (size_t)((const char *)(from + 1) - from_at));
 #undef LIST
 #undef COPY_TO
@@ -297,6 +300,7 @@ static struct {
     int level;
     openrac_gs_draw strips[OPENRAC_GS_STRIPS];
     float spheres[OPENRAC_GS_STRIPS][4];
+    char sheets[sizeof ((openrac_gs_world *)0)->strip_sheets];
 } g_strips_kept;
 static uint32_t g_submits;
 #define STRIPS_KEPT 30 /* frames */
@@ -310,6 +314,7 @@ static void keep_strips(const openrac_gs_world *coming) {
     memcpy(g_strips_kept.sv, last->strip_vertices, last->strip_vertex_count * sizeof *g_strips_kept.sv);
     memcpy(g_strips_kept.strips, last->strips, last->strip_count * sizeof last->strips[0]);
     memcpy(g_strips_kept.spheres, last->strip_spheres, last->strip_count * sizeof last->strip_spheres[0]);
+    memcpy(g_strips_kept.sheets, last->strip_sheets, last->strip_count * sizeof last->strip_sheets[0]);
     g_strips_kept.count = last->strip_count;
     g_strips_kept.vertices = last->strip_vertex_count;
     g_strips_kept.level = last->level;
@@ -324,6 +329,7 @@ static void snap_strips(void) {
     memcpy(g_snap_sv, g_strips_kept.sv, g_strips_kept.vertices * sizeof *g_snap_sv);
     memcpy(g_snap_world.strips, g_strips_kept.strips, g_strips_kept.count * sizeof g_strips_kept.strips[0]);
     memcpy(g_snap_world.strip_spheres, g_strips_kept.spheres, g_strips_kept.count * sizeof g_strips_kept.spheres[0]);
+    memcpy(g_snap_world.strip_sheets, g_strips_kept.sheets, g_strips_kept.count * sizeof g_snap_world.strip_sheets[0]);
     g_snap_world.strip_count = g_strips_kept.count;
     g_snap_world.strip_vertex_count = g_strips_kept.vertices;
     g_snap_world.strip_vertices = g_snap_sv;

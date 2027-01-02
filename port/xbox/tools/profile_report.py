@@ -44,6 +44,23 @@ def read_symbols(path):
     return syms
 
 
+# What the sampler (from boot157 on) marks an address with when it is not where the thread was but who had
+# called what it was in.
+CALLED_KERNEL, CALLED_MEMORY = 0x40000000, 0x20000000
+
+
+def name_of(a, syms, starts):
+    if a >= 0x80000000:
+        return "(the kernel: interrupts, the scheduler, DPCs)"
+    i = bisect.bisect_right(starts, a & 0x1FFFFFFF) - 1
+    name = syms[i][1] if i >= 0 else "?"
+    if a & CALLED_KERNEL:
+        return "(the kernel, from) " + name
+    if a & CALLED_MEMORY:
+        return "(copying or comparing, for) " + name
+    return name
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("profile")
@@ -65,11 +82,7 @@ def main():
         frames.append(frame)
         for a in samples:
             total += 1
-            if a >= 0x80000000:
-                by_function["(the kernel: interrupts, the scheduler, DPCs)"] += 1
-                continue
-            i = bisect.bisect_right(starts, a) - 1
-            by_function[syms[i][1] if i >= 0 else "?"] += 1
+            by_function[name_of(a, syms, starts)] += 1
     if total == 0:
         raise SystemExit("no samples in that range")
     print(f"{total} samples, chunks at frames {frames[0]}..{frames[-1]}")

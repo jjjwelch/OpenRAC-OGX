@@ -261,6 +261,7 @@ xbox/platform/music_xbox.c
 xbox/platform/sfx_xbox.c
 xbox/game/glints.c
 xbox/game/wide.c
+xbox/game/sheets.c
 xbox/game/controls.c
 xbox/game/sound_page.c
 xbox/game/rumble.cpp

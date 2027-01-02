@@ -118,6 +118,8 @@ void func_L17_002F2BD8(unsigned int moby) {
 #if defined(OPENRAC_XBOX)
 /* Whether none of `count` places can be in the game's view (xbox/gfx/gs_hooks.cpp). */
 int openrac_gsview_unseen(const float* places, int count);
+/* Draws the sheet from the port's own copy of it (xbox/game/sheets.c); 0 when it has none. */
+int openrac_xbox_sheet_draw(int count, uint32_t vertices, uint32_t colours, uint32_t uv, int mode);
 #endif
 
 /* draw_env_overlay_mesh: inside a Fleet pool's draw, only the first scroll pass. */
@@ -135,6 +137,10 @@ void func_L00_001FDE48(
     }
 
 #if defined(OPENRAC_XBOX)
+    if (openrac_xbox_sheet_draw(count, vertices, colours, uv, mode)) {
+        return;
+    }
+
     /* One wholly out of view (most of a sea) is not copied into the list and out of it again: in its
      * place a program start with nothing sent before it, after which the packets of a second layer that
      * bring texture places alone find no strip of theirs to go with. */

@@ -47,6 +47,7 @@ static struct {
     gaddr list, hints, pictures;         /* the Options page's, with Controls in them */
     gaddr page, title, switches, choice; /* the page, its title, its part with the row; the row; its byte */
     gaddr part;
+    int title_moves; /* the number of how the Options page's title comes to its place */
 } g;
 
 static int is_data(gaddr a) { return a >= 0x100000u && a < 0x2000000u && (a & 3u) == 0; }
@@ -142,11 +143,13 @@ static gaddr controls_picture(gaddr options) {
     return 0;
 }
 
-/* The page, from the game's Subtitles page. */
-static void make_page(gaddr subtitles) {
+/* The page, from the game's Subtitles page; its title in the middle as the Options page's is (the first of a
+ * page's numbers is how the box of its first part moves there), where the others have theirs to the left. */
+static void make_page(gaddr subtitles, gaddr options) {
     const gaddr part = GREF(gaddr, subtitles + PAGE_FOCUS), title = subtitles + PAGE;
 
     memcpy(G(g.page), G(subtitles), PAGE);
+    GREF(int, g.page) = g.title_moves = GREF(int, options);
     memcpy(G(g.part), G(part), PART);
     memcpy(G(g.title), G(title), PART);
     for (gaddr at = PAGE_FOCUS; at < PAGE_PARTS + 4u * PARTS; at += 4u) {
@@ -204,7 +207,7 @@ static void options_page(gaddr page) {
         g.switches = openrac_guest_static(2 * SWITCH);
         g.choice = openrac_guest_static(16);
     }
-    make_page(subtitles);
+    make_page(subtitles, page);
 
     const int at = camera + 1;
 
@@ -237,6 +240,30 @@ int func_0021BB90(gaddr screen) {
     }
 
     return func_0021BB90__host(screen);
+}
+
+/* A menu's box given its movement as a page comes or goes, one call for each of a page's parts in turn
+ * (pause_menu.c calls this for MobySetAnimation). Between the Options page and this one the title's box is to
+ * stay where it is, and the game would have it come to its place again, or go back from it: it is put at the
+ * movement's end, and, as the game says backwards only after the call, sent forwards again by the next. */
+#define MENUS OPENRAC_LDATA(0, 0x001BA070u) /* +4 the page shown, +8 the one coming */
+#define BOXES OPENRAC_LDATA(0, 0x001BA220u)
+#define BOX_SPEED 0x58u
+void func_00213D28(gaddr moby, int movement, int frame);
+void openrac_xbox_menu_box(gaddr moby, int movement, int frame) {
+    static int again;
+    const gaddr first = GREF(gaddr, BOXES);
+
+    if (again && is_data(first)) {
+        GREF(float, first + BOX_SPEED) = 1.0f;
+    }
+    again = 0;
+    if (g.page != 0 && moby == first && (GREF(gaddr, MENUS + 4u) == g.page || GREF(gaddr, MENUS + 8u) == g.page)) {
+        movement = g.title_moves;
+        frame = 0x7FFF; /* the last there is */
+        again = 1;
+    }
+    func_00213D28(moby, movement, frame);
 }
 
 /* After the game's tick of a list of switches (wide.c): the row may have been switched. */

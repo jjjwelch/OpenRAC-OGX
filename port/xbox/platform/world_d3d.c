@@ -26,6 +26,7 @@
 #include "openrac/xbox_wide.h"
 #include "openrac/xbox_console.h"
 #include "openrac/xbox_gs.h"
+#include "openrac/xbox_sheets.h"
 #include "openrac/xbox_textures.h"
 
 #pragma pack(push, 1)
@@ -324,6 +325,8 @@ static const char kShaderLean[] =
     "mov oD0, v3\n"
     "mov oT0, v9\n";
 static DWORD g_shader_lean;
+/* kShader for the kept sheets (xbox_sheets.h): how far the texture has scrolled is in c3. */
+static DWORD g_shader_sheet;
 /* The point lights on the level (world_lights): the same places to the bit as kShader's and kShaderMorph's,
  * and for colour the light's (c13) as far as the vertex's normal (v2) is turned to it, up to what the PS2
  * clamps the sum at (c11.x) less what the surface has already (v3). The ground: from the light's place (c12),
@@ -553,6 +556,7 @@ static void shine_load(int number);
 static void shine_reserve(void);
 static void lit_forget(void);
 static uint32_t *g_shrub_means, g_shrub_means_of; /* per shrub: its billboard's colour, once wanted */
+static void sheets_free(void);
 static void unload(void) {
     uint32_t i;
     lit_forget();
@@ -577,6 +581,7 @@ static void unload(void) {
         D3DDevice_SetIndices(NULL, 0);
     }
     PHASE("world: letting a level go, freeing");
+    sheets_free();
     shine_unload();
     if (g_w.textures) {
         for (i = 0; i < g_w.h.textures.count; ++i)
@@ -3738,6 +3743,23 @@ static int make_shaders(void) {
         code = errors = NULL;
     }
     if (ok) {
+        /* (Its last step alone is another.) */
+        static const char last[] = "mov oT0, v9\n";
+        static char text[sizeof kShader + 16];
+        memcpy(text, kShader, sizeof kShader - sizeof last);
+        strcpy(text + sizeof kShader - sizeof last, "add oT0, v9, c3\n");
+        if (FAILED(XGAssembleShader("sheet.vsh", text, strlen(text), 0, NULL, &code, &errors, NULL, NULL, NULL, NULL)) || !code
+            || FAILED(D3DDevice_CreateVertexShader(kDeclOwn, (const DWORD *)XGBuffer_GetBufferPointer(code), &g_shader_sheet, 0))) {
+            log_line("world: no shader for the sheets of water: they go the slow way", 0, 0, 0);
+            g_shader_sheet = 0;
+        }
+        if (code)
+            XGBuffer_Release(code);
+        if (errors)
+            XGBuffer_Release(errors);
+        code = errors = NULL;
+    }
+    if (ok) {
         int lit;
         for (lit = 0; lit < 3; ++lit) {
             static char text[1024];
@@ -5965,8 +5987,47 @@ static void world_quads(const openrac_gs_world *c) {
  * through the shader where no corner is one it drops (its fog is the world's, on where the game's
  * is), else the triangles clipped here. */
 static void clip_shader(void);
+
+/* The kept sheets (xbox_sheets.h) where the chip reads them, each put there as it is first drawn. */
+#define SHEET_CHUNK (64u * 1024u)
+#define SHEET_CHUNKS 16
+static struct {
+    uint8_t *mem[SHEET_CHUNKS];
+    uint32_t chunks, at; /* how far the last one is filled */
+    D3DVertexBuffer stream[OPENRAC_XBOX_SHEETS];
+    const openrac_gs_strip_vertex *of[OPENRAC_XBOX_SHEETS]; /* the copy it was made from; NULL: not there */
+} g_sheets;
+
+/* The chip is idle. */
+static void sheets_free(void) {
+    while (g_sheets.chunks)
+        XPhysicalFree(g_sheets.mem[--g_sheets.chunks]);
+    memset(&g_sheets, 0, sizeof g_sheets);
+}
+
+static D3DVertexBuffer *sheet_stream(uint32_t n) {
+    const openrac_xbox_sheet *s = &openrac_xbox_sheets[n];
+    const uint32_t bytes = s->count * sizeof *s->v;
+    if (g_sheets.of[n] == s->v)
+        return &g_sheets.stream[n];
+    if (!g_sheets.chunks || g_sheets.at + bytes > SHEET_CHUNK) {
+        if (g_sheets.chunks == SHEET_CHUNKS || free_memory() < 1024u * 1024u
+            || !(g_sheets.mem[g_sheets.chunks] = (uint8_t *)XPhysicalAlloc(SHEET_CHUNK, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)))
+            return NULL;
+        ++g_sheets.chunks;
+        g_sheets.at = 0;
+    }
+    memcpy(g_sheets.mem[g_sheets.chunks - 1] + g_sheets.at, s->v, bytes);
+    XGSetVertexBufferHeader(bytes, 0, 0, 0, &g_sheets.stream[n], g_sheets.at);
+    D3DResource_Register((D3DResource *)&g_sheets.stream[n], g_sheets.mem[g_sheets.chunks - 1]);
+    g_sheets.at += bytes;
+    g_sheets.of[n] = s->v;
+    return &g_sheets.stream[n];
+}
+
 static void world_strips(const openrac_gs_world *c) {
     Corner at[3];
+    int scrolling = 0; /* the sheets' shader is set */
     uint32_t i, k;
     ViewQuick quick;
     clip_flush(NULL, 0);
@@ -5976,9 +6037,12 @@ static void world_strips(const openrac_gs_world *c) {
     view_quick(&quick);
     for (i = 0; i < c->strip_count; ++i) {
         const openrac_gs_draw *s = &c->strips[i];
-        const openrac_gs_strip_vertex *v = c->strip_vertices + s->first;
+        const uint32_t kept = c->strip_sheets[i].sheet;
+        const openrac_gs_strip_vertex *v = kept ? openrac_xbox_sheets[(kept - 1) % OPENRAC_XBOX_SHEETS].v : c->strip_vertices + s->first;
+        const float scroll[4] = {kept ? c->strip_sheets[i].du : 0.0f, kept ? c->strip_sheets[i].dv : 0.0f, 0.0f, 0.0f};
+        D3DVertexBuffer *stream;
         int all = 31, any = 0;
-        if (s->first + s->count > c->strip_vertex_count
+        if (!v || (!kept && s->first + s->count > c->strip_vertex_count)
             || !sphere_in_view(c, c->strip_spheres[i], c->strip_spheres[i][3] + 0.01f))
             continue;
         /* The chip cuts what reaches past the view's sides. One that crosses the near plane, a ship's trail
@@ -6006,7 +6070,21 @@ static void world_strips(const openrac_gs_world *c) {
             continue; /* wholly past one side, or its texture is not here yet */
         D3DDevice_SetRenderState(D3DRS_ZWRITEENABLE, s->depth_write);
         D3DDevice_SetRenderState(D3DRS_FOGENABLE, g_fog_on && s->own);
-        if (!any) {
+        if (kept && !any && g_shader_sheet && (stream = sheet_stream((kept - 1) % OPENRAC_XBOX_SHEETS)) != NULL) {
+            if (!scrolling)
+                D3DDevice_SetVertexShader(g_shader_sheet);
+            scrolling = 1;
+            D3DDevice_SetVertexShaderConstant(3, scroll, 1);
+            D3DDevice_SetStreamSource(0, stream, sizeof *v);
+            D3DDevice_FlushVertexCache();
+            D3DDevice_DrawVertices(D3DPT_TRIANGLESTRIP, 0, s->count);
+            ++g_draws;
+            continue;
+        }
+        if (scrolling)
+            D3DDevice_SetVertexShader(g_shader_own);
+        scrolling = 0;
+        if (!any && !kept) {
             D3DDevice_DrawVerticesUP(D3DPT_TRIANGLESTRIP, s->count, v, sizeof *v);
             ++g_draws;
             continue;
@@ -6015,6 +6093,8 @@ static void world_strips(const openrac_gs_world *c) {
             int n;
             for (n = 0; n < 3; ++n) {
                 memcpy(&at[n].v, &v[k + n], sizeof at[n].v);
+                at[n].v.u += scroll[0];
+                at[n].v.v += scroll[1];
                 to_view(&at[n]);
             }
             clip_corners(at, NULL, 0);

@@ -35,6 +35,36 @@ volatile DWORD openrac_xbox_hook_thread2;
 volatile DWORD openrac_xbox_hook_next2;
 volatile DWORD openrac_xbox_hook_samples2[SAMPLES];
 
+/* Who called: where the kernel has been entered from, or the copying and comparing (fastmem.c), is more than
+ * that they run. For a sample in either, the first address of this program's code on the thread's stack goes
+ * down in place of its own, with a bit to say so: profile_report.py tells them apart. */
+#define CALLED_KERNEL 0x40000000u
+#define CALLED_MEMORY 0x20000000u
+static DWORD g_code_low, g_code_high;
+extern char openrac_xbox_at_memcpy[] __asm__("_memcpy"), openrac_xbox_at_memset[] __asm__("_memset"),
+    openrac_xbox_at_memcmp[] __asm__("_memcmp");
+/* memcpy, memmove and memset lie one after another; memcmp somewhere else. */
+static __inline int in_memory(DWORD at) {
+    return (at >= (DWORD)openrac_xbox_at_memcpy && at < (DWORD)openrac_xbox_at_memset + 0x80u)
+           || (at >= (DWORD)openrac_xbox_at_memcmp && at < (DWORD)openrac_xbox_at_memcmp + 0xC0u);
+}
+
+DWORD __cdecl openrac_xbox_sample_of(const DWORD *frame) { /* eip, cs, eflags, then the stack as it was */
+    const DWORD eip = frame[0];
+    const int kernel = eip >= 0x80000000u, memory = in_memory(eip);
+    int i;
+    if (!kernel && !memory)
+        return eip;
+    for (i = 3; i < (memory ? 12 : 90); ++i) {
+        const DWORD v = frame[i];
+        if (((DWORD)&frame[i] & 0xFFFu) == 0 && i > 3) /* never into the next page: it may not be there */
+            break;
+        if (v >= g_code_low && v < g_code_high && !in_memory(v))
+            return v | (kernel ? CALLED_KERNEL : CALLED_MEMORY);
+    }
+    return eip;
+}
+
 void openrac_xbox_clock_hook(void);
 __asm__(
     ".text\n"
@@ -45,7 +75,13 @@ __asm__(
     "    movl %fs:0x28, %eax\n"
     "    cmpl _openrac_xbox_hook_thread, %eax\n"
     "    jne 2f\n"
-    "    movl 8(%esp), %eax\n"
+    "    pushl %edx\n"
+    "    leal 12(%esp), %eax\n"
+    "    cld\n"
+    "    pushl %eax\n"
+    "    call _openrac_xbox_sample_of\n"
+    "    addl $4, %esp\n"
+    "    popl %edx\n"
     "    movl _openrac_xbox_hook_next, %ecx\n"
     "    andl $16383, %ecx\n"
     "    movl %eax, _openrac_xbox_hook_samples(,%ecx,4)\n"
@@ -54,7 +90,13 @@ __asm__(
     "2:\n"
     "    cmpl _openrac_xbox_hook_thread2, %eax\n"
     "    jne 1f\n"
-    "    movl 8(%esp), %eax\n"
+    "    pushl %edx\n"
+    "    leal 12(%esp), %eax\n"
+    "    cld\n"
+    "    pushl %eax\n"
+    "    call _openrac_xbox_sample_of\n"
+    "    addl $4, %esp\n"
+    "    popl %edx\n"
     "    movl _openrac_xbox_hook_next2, %ecx\n"
     "    andl $16383, %ecx\n"
     "    movl %eax, _openrac_xbox_hook_samples2(,%ecx,4)\n"
@@ -63,8 +105,6 @@ __asm__(
     "    popl %ecx\n"
     "    popl %eax\n"
     "    jmp *_openrac_xbox_hook_original\n");
-
-static DWORD g_code_low, g_code_high;
 
 /* The XBE's executable sections, from its header in memory (the image starts at 0x10000). */
 static void find_code(void) {

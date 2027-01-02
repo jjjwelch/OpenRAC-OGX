@@ -192,6 +192,9 @@ typedef struct openrac_gs_world {
     uint32_t strip_count, strip_vertex_count;
     openrac_gs_draw strips[OPENRAC_GS_STRIPS];
     float strip_spheres[OPENRAC_GS_STRIPS][4]; /* each one's middle and its reach round it */
+    /* One of the kept sheets (xbox_sheets.h) has its number + 1 here and how far its texture has scrolled, and
+     * no vertices in the list; the others 0. */
+    struct { uint32_t sheet; float du, dv; } strip_sheets[OPENRAC_GS_STRIPS];
     const openrac_gs_strip_vertex *strip_vertices;
     uint32_t shadow_count, capsule_count;
     openrac_gs_shadow shadows[OPENRAC_GS_SHADOWS];
