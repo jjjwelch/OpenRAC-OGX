@@ -85,6 +85,9 @@ static_assert(sizeof(openrac_gs_vertex) == sizeof(Vertex), "the mailbox's vertex
 std::vector<openrac_gs_draw> g_draws;
 void drop_evicted(State& s);
 extern "C" int rac1_in_flight(void);  // game/rac1/host/boot.c
+// The first of the quads and joints it hands over (swapped with the picture's each time).
+openrac_gs_quad g_first_quads[OPENRAC_GS_QUADS];
+float g_first_joints[OPENRAC_GS_JOINTS][12];
 openrac_gs_world g_world;
 std::vector<openrac_gs_target> g_targets;
 
@@ -1307,6 +1310,10 @@ extern "C" void openrac_gsview_frame(
     }
 #endif
     const std::uint64_t t0 = cycles();
+    if (g_world.quads == nullptr) {
+        g_world.quads = g_first_quads;
+        g_world.joints = g_first_joints;
+    }
 #if defined(OPENRAC_XBOX)
     set_marks(s);
     s.translator.frame(ram, ram_size, tag, s.frame, behind);

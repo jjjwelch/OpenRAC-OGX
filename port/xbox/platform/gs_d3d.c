@@ -60,6 +60,9 @@ static Frame *g_next_p = &g_frame_a, *g_now_p = &g_frame_b;
 #define g_next (*g_next_p)
 #define g_now (*g_now_p)
 static int g_next_fresh;
+/* Their worlds' quads and joints (and, below, the kept picture's). */
+static openrac_gs_quad g_quads_of[3][OPENRAC_GS_QUADS];
+static float g_joints_of[3][OPENRAC_GS_JOINTS][12];
 /* The picture has nothing to draw: it waits for a frame (fresh_wait). */
 static volatile LONG g_idle;
 /* When it took its frame, and how long one takes it (from one to where it looks for the next). */
@@ -76,6 +79,10 @@ static void box_init(void) {
     if (InterlockedCompareExchange((LONG *)&g_box_ready, 2, 0) == 0) {
         InitializeCriticalSection(&g_box);
         g_fresh_event = CreateEvent(NULL, FALSE, FALSE, NULL);
+        g_frame_a.world.quads = g_quads_of[0];
+        g_frame_a.world.joints = g_joints_of[0];
+        g_frame_b.world.quads = g_quads_of[1];
+        g_frame_b.world.joints = g_joints_of[1];
         InterlockedExchange((LONG *)&g_box_ready, 1);
     }
     while (g_box_ready != 1)
@@ -254,6 +261,8 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
 #define COPY_TO(field) memcpy(at, from_at, (size_t)((const char *)from->field - from_at))
     char *at = (char *)to;
     const char *from_at = (const char *)from;
+    openrac_gs_quad *const quads = to->quads ? to->quads : g_quads_of[2];
+    float (*const joints)[12] = to->joints ? to->joints : g_joints_of[2];
 #define LIST(field, count)                                                                                             \
     do {                                                                                                               \
         COPY_TO(field);                                                                                                \
@@ -262,10 +271,8 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
         from_at = (const char *)from->field + sizeof from->field;                                                      \
     } while (0)
     LIST(mobys, from->moby_count < OPENRAC_GS_MOBYS ? from->moby_count : OPENRAC_GS_MOBYS);
-    LIST(joints, from->joint_count < OPENRAC_GS_JOINTS ? from->joint_count : OPENRAC_GS_JOINTS);
     LIST(shrub_alpha, from->shrub_count < OPENRAC_GS_SHRUBS ? from->shrub_count : OPENRAC_GS_SHRUBS);
     LIST(own, from->own_count < OPENRAC_GS_OWN ? from->own_count : OPENRAC_GS_OWN);
-    LIST(quads, from->quad_count < OPENRAC_GS_QUADS ? from->quad_count : OPENRAC_GS_QUADS);
     LIST(looks, from->look_count < OPENRAC_GS_LOOKS ? from->look_count : OPENRAC_GS_LOOKS);
     LIST(strips, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
     LIST(strip_spheres, from->strip_count < OPENRAC_GS_STRIPS ? from->strip_count : OPENRAC_GS_STRIPS);
@@ -273,6 +280,18 @@ static void world_copy(openrac_gs_world *to, const openrac_gs_world *from, openr
     memcpy(at, from_at, (size_t)((const char *)(from + 1) - from_at));
 #undef LIST
 #undef COPY_TO
+    /* The particles and the poses, most of it all: taken, and the old ones given back to be written over
+     * (gs_hooks.cpp makes both anew for every frame it hands over). */
+    if (given) {
+        openrac_gs_world *giver = (openrac_gs_world *)from;
+        giver->quads = quads;
+        giver->joints = joints;
+    } else {
+        to->quads = quads;
+        to->joints = joints;
+        copy_far(quads, from->quads, (size_t)(from->quad_count < OPENRAC_GS_QUADS ? from->quad_count : OPENRAC_GS_QUADS) * sizeof *quads);
+        copy_far(joints, from->joints, (size_t)(from->joint_count < OPENRAC_GS_JOINTS ? from->joint_count : OPENRAC_GS_JOINTS) * sizeof *joints);
+    }
     to->strip_vertices = NULL;
     if (from->strip_count && from->strip_vertices && given && *given == from->strip_vertices) {
         openrac_gs_strip_vertex *was = *sv;

@@ -557,6 +557,7 @@ static void shine_reserve(void);
 static void lit_forget(void);
 static uint32_t *g_shrub_means, g_shrub_means_of; /* per shrub: its billboard's colour, once wanted */
 static void sheets_free(void);
+static void lean_free(void);
 static void unload(void) {
     uint32_t i;
     lit_forget();
@@ -582,6 +583,7 @@ static void unload(void) {
     }
     PHASE("world: letting a level go, freeing");
     sheets_free();
+    lean_free();
     shine_unload();
     if (g_w.textures) {
         for (i = 0; i < g_w.h.textures.count; ++i)
@@ -2875,7 +2877,7 @@ static void submesh_state(const XlvSubmesh *sub, int sky) {
  * has finished that picture. Another is made where a model is there more than once, as far as there is
  * room; what has none free is drawn as before. (The chip's own call and return do not work on the Xbox.) */
 #define LIST_CHUNK (128u * 1024u)
-#define LIST_CHUNKS 10u
+#define LIST_CHUNKS 28u /* (10 until boot157: full before the first fight on Batalia, and the rest copied) */
 #define LIST_MOST 3072u
 #define LIST_LEAST 150u  /* indices; shorter ones are as quick copied */
 #define LIST_MADE 24u    /* written out in one picture at most */
@@ -2944,8 +2946,9 @@ static struct ListCopy *list_make(const uint16_t *idx, uint32_t n, uint16_t *hea
     return l;
 }
 
+/* `idx`: the level's, there unchanged until it is let go (lists_free). */
 static void draw_list(uint32_t n, const uint16_t *idx) {
-    if (n >= LIST_LEAST && !g_recording && !g_no_lists && idx >= g_w.indices) {
+    if (n >= LIST_LEAST && !g_recording && !g_no_lists) {
         uint16_t *const head = &g_list_heads[((uintptr_t)idx >> 1) * 2654435761u >> 22];
         struct ListCopy *l = NULL;
         uint32_t i;
@@ -5810,13 +5813,66 @@ typedef struct {
     DWORD colour;
     float u, v, lean;
 } LeanVertex;
-static LeanVertex g_lean[4 * 256];
-static uint32_t g_lean_count;
+/* Written where the chip reads them: a fight's are 200 KB a picture, which Direct3D copied into its queue.
+ * One of four places a picture, free once the chip has finished the picture that used it; without, as
+ * before. */
+#define LEAN_PLACES 4
+#define LEAN_MOST (4u * OPENRAC_GS_QUADS) /* vertices: a picture's at most */
+static LeanVertex g_lean_few[4 * 256], *g_lean = g_lean_few;
+static uint32_t g_lean_count, g_lean_room = 4 * 256, g_lean_from; /* of them, already drawn */
+static struct { LeanVertex *at; uint32_t used; D3DVertexBuffer stream; } g_lean_place[LEAN_PLACES];
+static int g_lean_far; /* in one of those */
+volatile int g_no_lean_far; /* from a debugger */
+/* The chip is idle. */
+static void lean_free(void) {
+    int i;
+    for (i = 0; i < LEAN_PLACES; ++i)
+        if (g_lean_place[i].at)
+            XPhysicalFree(g_lean_place[i].at);
+    memset(g_lean_place, 0, sizeof g_lean_place);
+    g_lean = g_lean_few;
+    g_lean_room = 4 * 256;
+    g_lean_count = g_lean_from = 0;
+    g_lean_far = 0;
+}
+/* A picture's quads begin. */
+static void lean_begin(void) {
+    const uint32_t bytes = LEAN_MOST * sizeof(LeanVertex);
+    int i;
+    g_lean = g_lean_few;
+    g_lean_room = 4 * 256;
+    g_lean_count = g_lean_from = 0;
+    g_lean_far = 0;
+    for (i = 0; i < LEAN_PLACES && !g_no_lean_far; ++i) {
+        if (!g_lean_place[i].at) {
+            if (free_memory() < LIST_FLOOR
+                || !(g_lean_place[i].at = (LeanVertex *)XPhysicalAlloc(bytes, MAXULONG_PTR, 0, PAGE_READWRITE | PAGE_WRITECOMBINE)))
+                return;
+            XGSetVertexBufferHeader(bytes, 0, 0, 0, &g_lean_place[i].stream, 0);
+            D3DResource_Register((D3DResource *)&g_lean_place[i].stream, g_lean_place[i].at);
+        } else if ((int32_t)(g_lean_place[i].used - g_block_done) > 0) {
+            continue;
+        }
+        g_lean_place[i].used = g_block_picture;
+        g_lean = g_lean_place[i].at;
+        g_lean_room = LEAN_MOST;
+        g_lean_far = i + 1;
+        return;
+    }
+}
 static void lean_flush(void) {
-    if (g_lean_count)
-        D3DDevice_DrawVerticesUP(D3DPT_QUADLIST, g_lean_count, g_lean, sizeof(LeanVertex));
-    g_clip_tris += g_lean_count / 2;
-    g_lean_count = 0;
+    const uint32_t n = g_lean_count - g_lean_from;
+    g_clip_tris += n / 2;
+    if (!g_lean_far) {
+        if (n)
+            D3DDevice_DrawVerticesUP(D3DPT_QUADLIST, n, g_lean, sizeof(LeanVertex));
+        g_lean_count = 0;
+    } else if (n) {
+        D3DDevice_SetStreamSource(0, &g_lean_place[g_lean_far - 1].stream, sizeof(LeanVertex));
+        D3DDevice_FlushVertexCache();
+        D3DDevice_DrawVertices(D3DPT_QUADLIST, g_lean_from, n);
+        g_lean_from = g_lean_count;
+    }
 }
 static void lean_shader(void) {
     const float k[4] = {-2000.0f / (2000.0f - NEAR_PLANE) * NEAR_PLANE, 1.0f, 0.0f, 0.0f};
@@ -5831,8 +5887,11 @@ static __inline void quad_corners(const openrac_gs_quad *q) {
     int k;
     if (g_shader_lean) {
         LeanVertex *l;
-        if (g_lean_count == sizeof g_lean / sizeof g_lean[0])
+        if (g_lean_count == g_lean_room) {
             lean_flush();
+            if (g_lean_count == g_lean_room) /* (never: there is room for all there are) */
+                return;
+        }
         l = &g_lean[g_lean_count];
         g_lean_count += 4;
         for (k = 0; k < 4; ++k, ++l) {
@@ -5871,6 +5930,7 @@ static void world_quads(const openrac_gs_world *c) {
     uint32_t i, look = ~0u;
     int k, ready = 0;
     ViewQuick quick;
+    lean_begin();
     clip_flush(NULL, 0);
     g_fade = 0x80;
     fade_state();
@@ -7569,7 +7629,7 @@ void openrac_xbox_world_render(const openrac_gs_world *c) {
                     if (p)
                         D3DDevice_FlushVertexCache(); /* the last piece's vertices, by index */
                     submesh_state(&g_w.submeshes[piece->sub], 1);
-                    D3DDevice_DrawIndexedVertices(D3DPT_TRIANGLELIST, piece->count, piece->indices);
+                    draw_list(piece->count, piece->indices);
                     ++g_draws;
                 }
                 continue;

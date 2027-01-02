@@ -59,7 +59,12 @@ DWORD __cdecl openrac_xbox_sample_of(const DWORD *frame) { /* eip, cs, eflags, t
         const DWORD v = frame[i];
         if (((DWORD)&frame[i] & 0xFFFu) == 0 && i > 3) /* never into the next page: it may not be there */
             break;
-        if (v >= g_code_low && v < g_code_high && !in_memory(v))
+        /* (After a call: E8 and its distance, or FF and up to six bytes of where. What lies between the
+         * sections is data, and its addresses are on the stack too.) */
+        if (v >= g_code_low && v < g_code_high && !in_memory(v)
+            && MmIsAddressValid((void *)(v - 6)) && MmIsAddressValid((void *)(v - 1))
+            && (((const unsigned char *)v)[-5] == 0xE8 || ((const unsigned char *)v)[-6] == 0xFF
+                || ((const unsigned char *)v)[-2] == 0xFF || ((const unsigned char *)v)[-3] == 0xFF))
             return v | (kernel ? CALLED_KERNEL : CALLED_MEMORY);
     }
     return eip;

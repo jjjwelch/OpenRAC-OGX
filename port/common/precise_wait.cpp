@@ -121,6 +121,22 @@ void relax() {
 }  // namespace
 
 void until(Clock::time_point deadline) {
+#if defined(OPENRAC_XBOX)
+    // One processor: the last part of the wait, spun, was the drawing thread's (boot157: 0.55 s of every
+    // 10 in a fight, most of it in the kernel, whose clock is slow to read). Slept to the nearest
+    // millisecond, the clock's step; the deadlines are a row of their own, so none of it adds up.
+    for (;;) {
+        const auto left = deadline - Clock::now();
+        if (left < std::chrono::microseconds(500)) {
+            return;
+        }
+        // (A sleep ends at the first step past its time: one shorter than a step at the next step.)
+        const auto whole = std::chrono::duration_cast<std::chrono::milliseconds>(left - std::chrono::microseconds(500));
+        std::this_thread::sleep_for(
+            whole.count() > 0 ? std::chrono::nanoseconds(whole) : std::chrono::nanoseconds(std::chrono::microseconds(100))
+        );
+    }
+#endif
     thread_local Margin margin;
     // The spin at the end is a wait: no work for the simulated slow processor to pad, and not the
     // game's hot functions in a capture.

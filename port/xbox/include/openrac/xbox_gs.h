@@ -163,7 +163,7 @@ typedef struct openrac_gs_world {
     uint16_t palette_first[OPENRAC_GS_MOBYS];
     uint16_t palette_joints[OPENRAC_GS_MOBYS];
     uint32_t joint_count;
-    float joints[OPENRAC_GS_JOINTS][12];
+    float (*joints)[12]; /* OPENRAC_GS_JOINTS of them; swapped with the picture's as a frame is handed over */
     /* What the game's shrub renderer (ShrubProc, game/rac1/shrub_proc.h) draws of each shrub this
      * frame, in the level's order (the level file's shrubs, in turn): 0 not drawn (culled, hidden
      * by the game, its class left out), 0x80 drawn whole, between them its fading alpha.
@@ -184,7 +184,7 @@ typedef struct openrac_gs_world {
     uint32_t own_count;
     openrac_gs_own own[OPENRAC_GS_OWN];
     uint32_t quad_count, look_count;
-    openrac_gs_quad quads[OPENRAC_GS_QUADS];
+    openrac_gs_quad *quads; /* OPENRAC_GS_QUADS of them; swapped as the joints are */
     openrac_gs_draw looks[OPENRAC_GS_LOOKS];
     /* The game's own triangle strips in its world: water, seas, lava, overlays with scrolling
      * textures (gfx/gs_view.h's Strip). Each its state, `count` vertices from `first`, own 1 when

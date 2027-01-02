@@ -282,6 +282,10 @@ void func_00218B10(void) {
     for (int i = 0; i <= high && i < 2048; ++i) {
         const uint8_t* r = G(pool + (gaddr)i * 0x40);
 
+#if defined(OPENRAC_XBOX)
+        /* A cache line each and most of them free: fetched ahead, or each is waited for. */
+        __builtin_prefetch(r + 6 * 0x40);
+#endif
         /* Byte 1 bit 7 marks a free record: nothing to draw. */
         if ((r[1] & 0x80) != 0) {
             continue;
